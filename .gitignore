@@ -1,0 +1,11 @@
+# 临时产物——见 AGENTS.md「临时产物进 tmp/」
+tmp/
+
+# 本地票与探索地图——见 AGENTS.md「票平时不被追踪，slug 做完才归档」
+.scratch/
+
+# 常见噪声
+node_modules/
+*.log
+.DS_Store
+Thumbs.db

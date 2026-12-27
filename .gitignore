@@ -9,3 +9,8 @@ node_modules/
 *.log
 .DS_Store
 Thumbs.db
+/dist/
+/build/
+/.mygo/
+mygo_windows_*.syso
+.agents

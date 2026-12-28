@@ -26,12 +26,14 @@ type Stage struct {
 // StageFromInheritedHandle duplicates fd, validates that it is a real
 // directory with expected identity, and returns a write-only stage owning the
 // duplicate. The caller keeps ownership of fd and may close it after this
-// call; on error fd is not taken over.
+// call; on error fd is not taken over. On Windows, entries created through the
+// returned stage receive the private staging DACL even though the inherited
+// handle only carries the staging directory identity.
 func StageFromInheritedHandle(fd uintptr, expected FileIdentity) (*Stage, error) {
 	if expected.isZero() {
 		return nil, failf("open inherited stage", "", ErrInvalidIdentity, "expected identity is zero")
 	}
-	d, err := inheritDir(fd)
+	d, err := inheritDir(fd, true)
 	if err != nil {
 		return nil, err
 	}

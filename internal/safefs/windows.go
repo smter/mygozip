@@ -25,7 +25,8 @@ const winShare = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FI
 const winOpenReparse = windows.FILE_OPEN_REPARSE_POINT | windows.FILE_OPEN_FOR_BACKUP_INTENT | windows.FILE_SYNCHRONOUS_IO_NONALERT
 
 type winDir struct {
-	h windows.Handle
+	h       windows.Handle
+	private bool
 }
 
 type winAttrTagInfo struct {
@@ -128,19 +129,50 @@ func winValidateDir(h windows.Handle) error {
 	return nil
 }
 
+// privateStageSD builds the initial security descriptor for a staging tree
+// entry. The current token user owns it and a protected DACL grants full
+// control to that user and SYSTEM. Directories carry OI|CI so descendants
+// inherit the protection; every descendant created through a private handle
+// also receives the descriptor at creation, so the guarantee does not depend
+// on inheritance.
+var privateStageSD = buildPrivateStageSD
+
+func buildPrivateStageSD(inherit bool) (*windows.SECURITY_DESCRIPTOR, error) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return nil, fmt.Errorf("read current token user: %w", err)
+	}
+	if user.User.Sid == nil {
+		return nil, errors.New("current token user has no SID")
+	}
+	sid := user.User.Sid.String()
+	flags := ""
+	if inherit {
+		flags = "OICI"
+	}
+	sddl := "O:" + sid + "D:P(A;" + flags + ";FA;;;SY)(A;" + flags + ";FA;;;" + sid + ")"
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return nil, fmt.Errorf("build private staging descriptor: %w", err)
+	}
+	return sd, nil
+}
+
 // ntOpen creates or opens one relative entry below parent. Object names are
 // single validated components and OBJ_DONT_REPARSE prevents component
-// traversal through reparse points.
-func ntOpen(parent windows.Handle, name string, access, disposition, options uint32) (windows.Handle, error) {
+// traversal through reparse points. A non-nil sd becomes the initial security
+// descriptor of a newly created entry.
+func ntOpen(parent windows.Handle, name string, access, disposition, options uint32, sd *windows.SECURITY_DESCRIPTOR) (windows.Handle, error) {
 	ntName, err := windows.NewNTUnicodeString(name)
 	if err != nil {
 		return 0, fail("open relative entry", name, ErrInvalidPath, err)
 	}
 	oa := windows.OBJECT_ATTRIBUTES{
-		Length:        uint32(unsafe.Sizeof(windows.OBJECT_ATTRIBUTES{})),
-		RootDirectory: parent,
-		ObjectName:    ntName,
-		Attributes:    windows.OBJ_CASE_INSENSITIVE | windows.OBJ_DONT_REPARSE,
+		Length:             uint32(unsafe.Sizeof(windows.OBJECT_ATTRIBUTES{})),
+		RootDirectory:      parent,
+		ObjectName:         ntName,
+		Attributes:         windows.OBJ_CASE_INSENSITIVE | windows.OBJ_DONT_REPARSE,
+		SecurityDescriptor: sd,
 	}
 	var iosb windows.IO_STATUS_BLOCK
 	var h windows.Handle
@@ -152,7 +184,7 @@ func ntOpen(parent windows.Handle, name string, access, disposition, options uin
 }
 
 func winOpenObject(parent windows.Handle, name string, access uint32) (windows.Handle, error) {
-	return ntOpen(parent, name, access|windows.SYNCHRONIZE, windows.FILE_OPEN, winOpenReparse)
+	return ntOpen(parent, name, access|windows.SYNCHRONIZE, windows.FILE_OPEN, winOpenReparse, nil)
 }
 
 func openRootDir(path string, opts RootOptions) (dirHandle, error) {
@@ -181,7 +213,7 @@ func openRootDir(path string, opts RootOptions) (dirHandle, error) {
 	return &winDir{h: h}, nil
 }
 
-func inheritDir(fd uintptr) (dirHandle, error) {
+func inheritDir(fd uintptr, private bool) (dirHandle, error) {
 	if !winSupported() {
 		return nil, fail("open inherited handle", "", ErrUnsupported, nil)
 	}
@@ -197,7 +229,7 @@ func inheritDir(fd uintptr) (dirHandle, error) {
 		windows.CloseHandle(dup)
 		return nil, err
 	}
-	return &winDir{h: dup}, nil
+	return &winDir{h: dup, private: private}, nil
 }
 
 func symlinkUnsupported() bool { return true }
@@ -220,12 +252,12 @@ func (d *winDir) dupDir() (dirHandle, error) {
 	if err := windows.DuplicateHandle(cur, d.h, cur, &dup, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
 		return nil, fail("duplicate directory", "", nil, err)
 	}
-	return &winDir{h: dup}, nil
+	return &winDir{h: dup, private: d.private}, nil
 }
 
 func (d *winDir) openDir(name string) (dirHandle, error) {
 	h, err := ntOpen(d.h, name, winDirAccess, windows.FILE_OPEN,
-		windows.FILE_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT)
+		windows.FILE_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -233,12 +265,25 @@ func (d *winDir) openDir(name string) (dirHandle, error) {
 		windows.CloseHandle(h)
 		return nil, err
 	}
-	return &winDir{h: h}, nil
+	return &winDir{h: h, private: d.private}, nil
+}
+
+// createSD returns the initial security descriptor for a child of d, or nil
+// for the target tree where normal inherited security applies.
+func (d *winDir) createSD(inherit bool) (*windows.SECURITY_DESCRIPTOR, error) {
+	if !d.private {
+		return nil, nil
+	}
+	return privateStageSD(inherit)
 }
 
 func (d *winDir) mkdir(name string, mode os.FileMode) error {
+	sd, err := d.createSD(true)
+	if err != nil {
+		return fail("make directory", name, ErrUnsupported, err)
+	}
 	h, err := ntOpen(d.h, name, winDirAccess, windows.FILE_CREATE,
-		windows.FILE_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT)
+		windows.FILE_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT, sd)
 	if err != nil {
 		return err
 	}
@@ -248,10 +293,27 @@ func (d *winDir) mkdir(name string, mode os.FileMode) error {
 	return nil
 }
 
+func (d *winDir) createPrivateDir(name string) (dirHandle, error) {
+	sd, err := privateStageSD(true)
+	if err != nil {
+		return nil, fail("create private directory", name, ErrUnsupported, err)
+	}
+	h, err := ntOpen(d.h, name, winDirAccess, windows.FILE_CREATE,
+		windows.FILE_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT, sd)
+	if err != nil {
+		return nil, err
+	}
+	return &winDir{h: h, private: true}, nil
+}
+
 func (d *winDir) createFile(name string, mode os.FileMode) (fileHandle, error) {
 	access := uint32(windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE | windows.DELETE | windows.SYNCHRONIZE)
+	sd, err := d.createSD(false)
+	if err != nil {
+		return nil, fail("create file", name, ErrUnsupported, err)
+	}
 	h, err := ntOpen(d.h, name, access, windows.FILE_CREATE,
-		windows.FILE_NON_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT)
+		windows.FILE_NON_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT, sd)
 	if err != nil {
 		return nil, err
 	}

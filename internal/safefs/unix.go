@@ -51,7 +51,7 @@ func openRootDir(path string, opts RootOptions) (dirHandle, error) {
 	return &unixDir{fd: fd}, nil
 }
 
-func inheritDir(fd uintptr) (dirHandle, error) {
+func inheritDir(fd uintptr, _ bool) (dirHandle, error) {
 	raw := int(fd)
 	if raw < 0 || uintptr(raw) != fd {
 		return nil, failf("open inherited handle", "", ErrInvalidIdentity, "invalid file descriptor")
@@ -118,6 +118,18 @@ func (d *unixDir) mkdir(name string, mode os.FileMode) error {
 		return unixPathErr("make directory", name, err)
 	}
 	return nil
+}
+
+func (d *unixDir) createPrivateDir(name string) (dirHandle, error) {
+	if err := unix.Mkdirat(d.fd, name, 0o700); err != nil {
+		return nil, unixPathErr("make private directory", name, err)
+	}
+	fd, err := unix.Openat(d.fd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		unix.Unlinkat(d.fd, name, unix.AT_REMOVEDIR)
+		return nil, unixPathErr("open private directory", name, err)
+	}
+	return &unixDir{fd: fd}, nil
 }
 
 func (d *unixDir) createFile(name string, mode os.FileMode) (fileHandle, error) {

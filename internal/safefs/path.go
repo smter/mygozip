@@ -131,9 +131,9 @@ func validateLinkTarget(linkPath RelativePath, target string) error {
 	return err
 }
 
-// resolveLinkTarget returns the canonical component stack the target resolves
-// to, relative to the root. An empty stack means the root directory itself.
-func resolveLinkTarget(linkPath RelativePath, target string) ([]string, error) {
+// linkTargetComponents validates a raw link target and returns its components
+// in traversal order, keeping "." and ".." at their position.
+func linkTargetComponents(linkPath RelativePath, target string) ([]string, error) {
 	if target == "" {
 		return nil, failf("validate link target", linkPath.String(), ErrInvalidPath, "empty link target")
 	}
@@ -151,16 +151,41 @@ func resolveLinkTarget(linkPath RelativePath, target string) ([]string, error) {
 	if strings.HasPrefix(target, "/") {
 		return nil, failf("validate link target", linkPath.String(), ErrInvalidPath, "link target is absolute")
 	}
-	linkComps := linkPath.components()
-	if len(linkComps) == 0 {
+	if len(linkPath.components()) == 0 {
 		return nil, failf("validate link target", linkPath.String(), ErrInvalidPath, "link path is empty")
 	}
+	parts := strings.Split(target, "/")
+	for _, comp := range parts {
+		if comp == "" {
+			return nil, failf("validate link target", linkPath.String(), ErrInvalidPath, "link target has an empty component")
+		}
+		if comp == "." || comp == ".." {
+			continue
+		}
+		if strings.HasSuffix(comp, ".") || strings.HasSuffix(comp, " ") {
+			return nil, failf("validate link target", linkPath.String(), ErrInvalidPath, "link target has a trailing dot or space")
+		}
+		if err := validateComponent(comp); err != nil {
+			return nil, failf("validate link target", linkPath.String(), ErrInvalidPath, "link target component %q is invalid", comp)
+		}
+	}
+	return parts, nil
+}
+
+// resolveLinkTarget returns the canonical component stack the target resolves
+// to purely lexically, relative to the root. An empty stack means the root
+// directory itself. It is the static safety check; commit also walks the raw
+// target against the current target tree.
+func resolveLinkTarget(linkPath RelativePath, target string) ([]string, error) {
+	parts, err := linkTargetComponents(linkPath, target)
+	if err != nil {
+		return nil, err
+	}
+	linkComps := linkPath.components()
 	stack := make([]string, 0, len(linkComps))
 	stack = append(stack, linkComps[:len(linkComps)-1]...)
-	for _, comp := range strings.Split(target, "/") {
+	for _, comp := range parts {
 		switch comp {
-		case "":
-			return nil, failf("validate link target", linkPath.String(), ErrInvalidPath, "link target has an empty component")
 		case ".":
 			continue
 		case "..":
@@ -169,12 +194,6 @@ func resolveLinkTarget(linkPath RelativePath, target string) ([]string, error) {
 			}
 			stack = stack[:len(stack)-1]
 		default:
-			if strings.HasSuffix(comp, ".") || strings.HasSuffix(comp, " ") {
-				return nil, failf("validate link target", linkPath.String(), ErrInvalidPath, "link target has a trailing dot or space")
-			}
-			if err := validateComponent(comp); err != nil {
-				return nil, failf("validate link target", linkPath.String(), ErrInvalidPath, "link target component %q is invalid", comp)
-			}
 			stack = append(stack, comp)
 		}
 	}

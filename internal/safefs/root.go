@@ -52,7 +52,7 @@ func RootFromInheritedHandle(fd uintptr, expected FileIdentity) (*Root, error) {
 	if expected.isZero() {
 		return nil, failf("open inherited root", "", ErrInvalidIdentity, "expected identity is zero")
 	}
-	d, err := inheritDir(fd)
+	d, err := inheritDir(fd, false)
 	if err != nil {
 		return nil, err
 	}
@@ -84,8 +84,9 @@ func (r *Root) InheritHandle() (*os.File, error) {
 }
 
 // Stage creates a private staging directory below the root and returns its
-// handle. The staging directory is mode 0700 and lives on the same filesystem
-// as the target root.
+// handle. On Unix the staging directory is mode 0700; on Windows it is created
+// with a protected DACL for the current token user and SYSTEM. It lives on the
+// same filesystem as the target root.
 func (r *Root) Stage() (*Stage, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -98,15 +99,11 @@ func (r *Root) Stage() (*Stage, error) {
 			return nil, fail("create stage", "", nil, err)
 		}
 		name := ".mygozip-staging-" + hex.EncodeToString(raw[:])
-		if err := r.dir.mkdir(name, 0o700); err != nil {
+		d, err := r.dir.createPrivateDir(name)
+		if err != nil {
 			if errors.Is(err, ErrExists) {
 				continue
 			}
-			return nil, fail("create stage", name, nil, err)
-		}
-		d, err := r.dir.openDir(name)
-		if err != nil {
-			r.dir.rmdir(name)
 			return nil, fail("create stage", name, nil, err)
 		}
 		id, err := d.identity()

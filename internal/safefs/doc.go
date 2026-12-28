@@ -21,6 +21,14 @@
 // immediately before the atomic replace and returns [ErrPathChanged] when the
 // target is missing, is no longer a regular file, or has a different identity.
 //
+// A symbolic link target is checked in its raw traversal order against the
+// current target tree. Each existing component before the final one must be a
+// real directory opened without following links, and an existing final entry
+// may not be a link or reparse point. A missing component makes the link
+// dangling, except that a later ".." is rejected when it would depend on how
+// the missing path is created (for example by a link published later in the
+// same commit); the stored target text is never rewritten.
+//
 // This is application-layer protection, not an OS sandbox. A same-user
 // process can still write anywhere that user can write. Three limits follow
 // from POSIX and Windows filesystem APIs and are not claimed away:
@@ -44,7 +52,17 @@
 // Symlink creation is supported on Darwin and Linux only; Windows returns
 // [ErrUnsupported]. Other platforms return [ErrUnsupported].
 //
+// On Unix, a staging directory is mode 0700 and staged files use 0644; created
+// target directories use 0755, subject to the process umask. On Windows, a
+// staging directory and every descendant created through a staging handle are
+// created with an initial protected DACL that grants full control to the
+// current token user and SYSTEM (directories with OI|CI inheritance), so the
+// target directory's ACL is not inherited into staging. If that descriptor
+// cannot be built, staging creation fails with [ErrUnsupported] instead of
+// creating an inheriting directory. Files published from staging keep the
+// staging DACL because commit renames the staged object; restoring target
+// ACLs is metadata restoration and is not part of this unit.
+//
 // Permissions, timestamps, ownership, and other metadata restoration are not
-// part of this unit. Staged files use 0644 and created directories use 0755,
-// subject to the process umask.
+// part of this unit beyond the staging protections above.
 package safefs

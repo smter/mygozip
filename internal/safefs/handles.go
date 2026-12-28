@@ -12,6 +12,10 @@ type dirHandle interface {
 	dupDir() (dirHandle, error)
 	openDir(name string) (dirHandle, error)
 	mkdir(name string, mode os.FileMode) error
+	// createPrivateDir creates a new private staging directory (mode 0700 on
+	// Unix, a protected current-user plus SYSTEM DACL on Windows) and returns
+	// its opened handle.
+	createPrivateDir(name string) (dirHandle, error)
 	createFile(name string, mode os.FileMode) (fileHandle, error)
 	inspect(name string) (Existing, error)
 	readLink(name string) (string, error)

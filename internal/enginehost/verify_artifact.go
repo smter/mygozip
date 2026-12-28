@@ -360,6 +360,20 @@ func applyExtractOverwrite(root *safefs.Root, rootPath string, policy archive.Ov
 // no CRC, and decoded-content binding is done separately against the actual
 // source. It returns the summed regular-file bytes.
 func verifyExtractTree(approved []guardedEntry, raw map[uint32]rawItem, tree *stagedTree) (int64, *Error) {
+	return verifyExtractTreeMode(approved, raw, tree, false)
+}
+
+// verifyExtractTreeContentBound is the production extraction check. Raw
+// single-stream formats and some image handlers expose neither a source size
+// nor a CRC in the index; for those entries the per-entry metadata check only
+// enforces kind and any metadata that is present, and the mandatory decoded
+// content binding (kind, size and SHA-256 against an independent decode of the
+// source) proves the actual bytes. It never weakens kind, link or path checks.
+func verifyExtractTreeContentBound(approved []guardedEntry, raw map[uint32]rawItem, tree *stagedTree) (int64, *Error) {
+	return verifyExtractTreeMode(approved, raw, tree, true)
+}
+
+func verifyExtractTreeMode(approved []guardedEntry, raw map[uint32]rawItem, tree *stagedTree, allowMissingMetadata bool) (int64, *Error) {
 	allowed := make(map[string]safefs.OutputKind, len(approved)*2)
 	for _, e := range approved {
 		allowed[e.Path.String()] = e.Kind
@@ -416,10 +430,8 @@ func verifyExtractTree(approved []guardedEntry, raw map[uint32]rawItem, tree *st
 				if staged.CRC32 != item.CRC {
 					return 0, verificationError("verify", path, fmt.Sprintf("staged CRC-32 %08x differs from the source index CRC %08x", staged.CRC32, item.CRC))
 				}
-			} else {
-				if !item.HasSize {
-					return 0, verificationError("verify", path, "the source index exposes neither size nor CRC for this file; the staged content can't be verified")
-				}
+			} else if !item.HasSize && !allowMissingMetadata {
+				return 0, verificationError("verify", path, "the source index exposes neither size nor CRC for this file; the staged content can't be verified")
 			}
 			bytes += staged.Size
 			expFiles++
@@ -629,6 +641,13 @@ type createdArchiveSpec struct {
 	ExplicitCodec archive.Codec
 	AllowedCodecs []archive.Codec
 	Encrypted     bool
+	// SingleStream marks the raw single-file handlers: they expose neither a
+	// stored entry name nor (for most of them) a size or method in the produced
+	// archive index, so those metadata checks are replaced by the mandatory
+	// decoded-content binding against the real input; the expected path is
+	// derived from the actual output name (or stored input name where the
+	// handler records it). Container formats keep every metadata check strict.
+	SingleStream bool
 }
 
 // verifyCreatedArchive compares the real Inspect index and Core test result of
@@ -675,8 +694,12 @@ func verifyCreatedArchive(raw rawListing, test TestResult, spec createdArchiveSp
 		if exp.LinkTarget != "" {
 			rawLinks++
 		}
-		if item.HasSize && item.Size != uint64(exp.Size) || !item.HasSize && exp.Size != 0 {
-			return 0, verificationError("verify", item.Path, fmt.Sprintf("the produced archive entry size %d differs from the input size %d", item.Size, exp.Size))
+		if item.HasSize {
+			if item.Size != uint64(exp.Size) {
+				return 0, verificationError("verify", item.Path, fmt.Sprintf("the produced archive entry size %d differs from the input size %d", item.Size, exp.Size))
+			}
+		} else if !spec.SingleStream && exp.Size != 0 {
+			return 0, verificationError("verify", item.Path, fmt.Sprintf("the produced archive entry has no size; want %d bytes", exp.Size))
 		}
 		if item.HasCRC {
 			if item.CRC != exp.CRC32 {
@@ -698,7 +721,7 @@ func verifyCreatedArchive(raw rawListing, test TestResult, spec createdArchiveSp
 			return 0, verificationError("verify", item.Path, "the produced archive uses an unrecognized compression method")
 		}
 		if strings.TrimSpace(item.Method) == "" {
-			if item.Size > 0 && len(spec.AllowedCodecs) > 0 {
+			if !spec.SingleStream && item.Size > 0 && len(spec.AllowedCodecs) > 0 {
 				return 0, verificationError("verify", item.Path, "a compressed file has no method in the produced archive")
 			}
 			continue
@@ -728,7 +751,7 @@ func verifyCreatedArchive(raw rawListing, test TestResult, spec createdArchiveSp
 	if test.Files != rawFiles || test.Folders != rawDirs {
 		return 0, verificationError("verify", "", fmt.Sprintf("the Core test counts (%d files, %d directories) do not match the produced archive tree (%d files, %d directories)", test.Files, test.Folders, rawFiles, rawDirs))
 	}
-	if spec.ExplicitCodec != "" && nonEmptyFiles > 0 && !explicitSeen {
+	if spec.ExplicitCodec != "" && nonEmptyFiles > 0 && !explicitSeen && !spec.SingleStream {
 		return 0, verificationError("verify", "", fmt.Sprintf("the produced archive does not use the requested method %q", spec.ExplicitCodec))
 	}
 	return rawFiles, nil

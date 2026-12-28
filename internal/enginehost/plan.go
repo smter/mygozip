@@ -21,6 +21,10 @@ import (
 const (
 	warnEmptyArchive = "emptyArchive"
 	warnTargetExists = "targetExists"
+	// warnRawEntryNameDerived tells the caller that a raw single-stream format
+	// does not store the input name: the only entry is named from the output
+	// archive name and verified by content, not by pretending metadata parity.
+	warnRawEntryNameDerived = "rawEntryNameDerived"
 )
 
 func invalidPlan(msg string) *Error {
@@ -485,11 +489,24 @@ func (e *Engine) planCreate(req archive.Request, overwrite archive.OverwritePoli
 	if name, terr = validateOutputName(name); terr != nil {
 		return archive.OperationPlan{}, terr
 	}
+	if verr := e.validateSingleStreamCreate(format, req.Inputs, targetDir, "plan"); verr != nil {
+		return archive.OperationPlan{}, verr
+	}
+	if verr := e.validateBrotliOutputName(format, name, "plan"); verr != nil {
+		return archive.OperationPlan{}, verr
+	}
 	fp, ferr := buildFingerprint(archive.OperationCreate, nil, req.Inputs, targetDir, rootID, false)
 	if ferr != nil {
 		return archive.OperationPlan{}, ferr
 	}
 	warnings := copyWarnings(sel.Warnings)
+	if e.singleStream(format) && !e.singleStreamStoresName(format) {
+		derived := rawDerivedEntryName(name)
+		warnings = append(warnings, archive.Warning{
+			Code:    warnRawEntryNameDerived,
+			Message: fmt.Sprintf("%s does not store the input file name; the only archive entry will be named %q from the output name %q and verified by its content", format, derived, name),
+		})
+	}
 	if root != nil {
 		conflicts, cerr := targetConflicts(root, []string{name})
 		if cerr != nil {

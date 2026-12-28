@@ -745,28 +745,60 @@ var (
 	_ = context.Background
 )
 
-func TestRunExtractUnverifiedFormatIsExplicitUnsupported(t *testing.T) {
+func TestRunExtractGZipSupportedAndGateClosed(t *testing.T) {
 	if !stagedWriteSupported() {
 		t.Skip("staged extraction is only implemented on macOS")
 	}
 	fx := newPublishFixtures(t)
-	e := openPublishEngine(t, publishWriteGates())
 	ctx := shortCtx(t)
-	target := t.TempDir()
-	ref := publishRef(t, fx.gzipPath)
-	plan, err := e.Plan(ctx, archive.Request{Operation: archive.OperationExtract, Archive: &ref, TargetDir: target, Layout: archive.ExtractSmart})
-	if err != nil {
-		t.Fatalf("Plan gzip: %v", err)
-	}
-	if _, err := e.Run(ctx, plan, archive.RunOptions{}); err == nil {
-		t.Fatalf("unverified gzip extract succeeded")
-	} else if code, _ := ErrorCodeOf(err); code != CodeUnsupported {
-		t.Fatalf("code = %s, want Unsupported (%v)", code, err)
-	}
-	if entries, _ := os.ReadDir(target); len(entries) != 0 {
-		t.Fatalf("unverified format wrote entries: %v", entries)
-	}
-	publishAssertNoStaging(t, target)
+
+	t.Run("gzip smart extract publishes the decoded file", func(t *testing.T) {
+		e := openPublishEngine(t, publishWriteGates())
+		target := t.TempDir()
+		ref := publishRef(t, fx.gzipPath)
+		plan, err := e.Plan(ctx, archive.Request{Operation: archive.OperationExtract, Archive: &ref, TargetDir: target, Layout: archive.ExtractSmart})
+		if err != nil {
+			t.Fatalf("Plan gzip: %v", err)
+		}
+		res, err := e.Run(ctx, plan, archive.RunOptions{})
+		if err != nil {
+			t.Fatalf("Run gzip extract: %v", err)
+		}
+		if res.Status != archive.RunCompleted || res.Files != 1 || res.Directories != 0 || len(res.Artifacts) != 1 {
+			t.Fatalf("gzip extract result = %+v", res)
+		}
+		want := filepath.Join(target, "hello.txt")
+		if len(res.Artifacts) != 1 || res.Artifacts[0] != want {
+			t.Fatalf("artifacts = %v, want [%s]", res.Artifacts, want)
+		}
+		got, err := os.ReadFile(want)
+		if err != nil {
+			t.Fatalf("read extracted gzip content: %v", err)
+		}
+		if string(got) != "hello mygozip" {
+			t.Fatalf("extracted gzip content = %q", got)
+		}
+		publishAssertNoStaging(t, target)
+	})
+
+	t.Run("extract gate off stays unsupported with zero writes", func(t *testing.T) {
+		e := openPublishEngine(t, archive.StageGates{archive.GateRead: true})
+		target := t.TempDir()
+		ref := publishRef(t, fx.gzipPath)
+		plan, err := e.Plan(ctx, archive.Request{Operation: archive.OperationExtract, Archive: &ref, TargetDir: target, Layout: archive.ExtractSmart})
+		if err != nil {
+			t.Fatalf("Plan gzip under read-only gates: %v", err)
+		}
+		if _, err := e.Run(ctx, plan, archive.RunOptions{}); err == nil {
+			t.Fatalf("gzip extract succeeded without the verified extract gate")
+		} else if code, _ := ErrorCodeOf(err); code != CodeUnsupported {
+			t.Fatalf("code = %s, want Unsupported (%v)", code, err)
+		}
+		if entries, _ := os.ReadDir(target); len(entries) != 0 {
+			t.Fatalf("closed extract gate wrote entries: %v", entries)
+		}
+		publishAssertNoStaging(t, target)
+	})
 }
 
 func TestRunExtractTarContentBindingRejectsSameSizeTamper(t *testing.T) {

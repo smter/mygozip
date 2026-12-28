@@ -58,17 +58,11 @@ func (e *Engine) Run(ctx context.Context, plan archive.OperationPlan, opts archi
 		if !e.gates.Verified(archive.GateExtractSafe) {
 			return archive.RunResult{}, unsupportedRun("extraction", plan)
 		}
-		if !stagedFormatVerified(plan.Format) {
-			return archive.RunResult{}, stagedFormatUnsupported("extraction", plan.Format, path)
-		}
 		return e.runExtract(ctx, plan, opts)
 	case archive.OperationCreate:
 		profile, ok := e.catalog.FormatProfile(plan.Format)
 		if !ok || !profile.Writable || !e.gates.Verified(profile.WriteGate) {
 			return archive.RunResult{}, unsupportedRun("archive creation", plan)
-		}
-		if !stagedFormatVerified(plan.Format) {
-			return archive.RunResult{}, stagedFormatUnsupported("archive creation", plan.Format, plan.Target.Root)
 		}
 		return e.runCreate(ctx, plan, opts)
 	case archive.OperationHash:
@@ -78,25 +72,6 @@ func (e *Engine) Run(ctx context.Context, plan archive.OperationPlan, opts archi
 		return e.runHash(ctx, plan, opts)
 	}
 	return archive.RunResult{}, &Error{Code: CodeUnsupported, Stage: "run", Path: path, Message: "operation is not available in this build", ExitCode: -1}
-}
-
-// stagedFormatVerified lists the formats whose staged write verification is
-// implemented and tested in this unit: the main 7z/ZIP/TAR profile. Every
-// other real format stays explicitly Unsupported until its own verification
-// order is complete; it is never reported as a fake success.
-func stagedFormatVerified(format archive.Format) bool {
-	switch format {
-	case archive.Format7z, archive.FormatZip, archive.FormatTar:
-		return true
-	}
-	return false
-}
-
-func stagedFormatUnsupported(kind string, format archive.Format, path string) *Error {
-	return &Error{
-		Code: CodeUnsupported, Stage: "run", Path: path, ExitCode: -1,
-		Message: fmt.Sprintf("%s for format %q is not verified in this build; no files were written or published", kind, format),
-	}
 }
 
 func unsupportedRun(kind string, plan archive.OperationPlan) *Error {

@@ -387,8 +387,9 @@ func TestEngineGatesFailClosedAndWriteCapabilityHardcap(t *testing.T) {
 	}
 
 	// Explicit write gates are honored only when this platform actually
-	// implements the staged write bridge; NativeExtension stays off until its
-	// own verification.
+	// implements the staged write bridge. Every catalog-writable format whose
+	// handler reports CanUpdate and whose encoder is compiled into the runtime
+	// becomes writable; read-only formats never gain write fields.
 	writeGates := archive.StageGates{
 		archive.GateRead: true, archive.GateCreate: true, archive.GateNativeExtension: true, archive.GateExtractSafe: true,
 	}
@@ -397,26 +398,53 @@ func TestEngineGatesFailClosedAndWriteCapabilityHardcap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, fc := range caps.Formats {
-		nativeExtension := fc.Format == archive.FormatZstd || fc.Format == archive.FormatBrotli ||
-			fc.Format == archive.FormatLZ4 || fc.Format == archive.FormatLZ5 || fc.Format == archive.FormatLizard
-		if stagedWriteSupported() {
-			mainProfile := fc.Format == archive.Format7z || fc.Format == archive.FormatZip || fc.Format == archive.FormatTar
-			if !mainProfile {
-				if fc.Write {
-					t.Fatalf("unverified format write advertised for %s (nativeExtension=%v): %+v", fc.Format, nativeExtension, fc)
-				}
-				continue
-			}
-			if !fc.Write || fc.WriteLevels == 0 {
-				t.Fatalf("explicit verified write gate did not advertise %s: %+v", fc.Format, fc)
-			}
-			if fc.Format != archive.FormatTar && len(fc.WriteCodecs) == 0 {
-				t.Fatalf("verified write format %s advertises no codec: %+v", fc.Format, fc)
-			}
-		} else if fc.Write || fc.WriteLevels != 0 || len(fc.WriteCodecs) > 0 || len(fc.WriteEncryption) > 0 {
-			t.Fatalf("unsupported platform advertised write for %s: %+v", fc.Format, fc)
+	cat := archive.DefaultCatalog()
+	runtimeCanUpdate := map[archive.Format]bool{}
+	for _, rf := range e.manifest.Capabilities.Formats {
+		f, ok := archive.FormatForRuntimeName(rf.Name)
+		if ok {
+			runtimeCanUpdate[f] = rf.CanUpdate
 		}
+	}
+	writable := map[archive.Format]bool{}
+	for _, fc := range caps.Formats {
+		profile, hasProfile := cat.FormatProfile(fc.Format)
+		if !stagedWriteSupported() {
+			if fc.Write || fc.WriteLevels != 0 || len(fc.WriteCodecs) > 0 || len(fc.WriteEncryption) > 0 {
+				t.Fatalf("unsupported platform advertised write for %s: %+v", fc.Format, fc)
+			}
+			continue
+		}
+		wantWrite := hasProfile && profile.Writable && runtimeCanUpdate[fc.Format] && writeGates.Verified(profile.WriteGate)
+		if fc.Write != wantWrite {
+			t.Fatalf("write capability for %s = %v, want %v (profile=%v canUpdate=%v): %+v", fc.Format, fc.Write, wantWrite, hasProfile, runtimeCanUpdate[fc.Format], fc)
+		}
+		if !wantWrite {
+			continue
+		}
+		writable[fc.Format] = true
+		if fc.WriteLevels == 0 {
+			t.Fatalf("verified write format %s advertises no levels: %+v", fc.Format, fc)
+		}
+		if len(profile.Methods) > 0 && len(fc.WriteCodecs) == 0 {
+			t.Fatalf("verified write format %s advertises no method: %+v", fc.Format, fc)
+		}
+		if len(profile.Encryption) > 0 && len(fc.WriteEncryption) == 0 {
+			t.Fatalf("verified write format %s advertises no encryption: %+v", fc.Format, fc)
+		}
+	}
+	if stagedWriteSupported() {
+		for _, required := range []archive.Format{archive.Format7z, archive.FormatZip, archive.FormatGZip, archive.FormatBZip2, archive.FormatXZ, archive.FormatTar, archive.FormatWim} {
+			if runtimeCanUpdate[required] && !writable[required] {
+				t.Fatalf("verified write gate did not advertise writable %s", required)
+			}
+		}
+		if runtimeCanUpdate[archive.FormatZstd] && !writable[archive.FormatZstd] {
+			t.Fatalf("verified native extension gate did not advertise writable zstd")
+		}
+	}
+	if writable[archive.FormatRar] || writable[archive.FormatRar5] {
+		t.Fatalf("read-only RAR formats advertised write: %+v", writable)
 	}
 	out2 := filepath.Join(t.TempDir(), "out")
 	if err := os.MkdirAll(out2, 0o755); err != nil {
@@ -1250,7 +1278,7 @@ func TestEngineCreatePlanNativeLevelsSyntheticRuntime(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := &Engine{
-		catalog: archive.DefaultCatalog(), build: build, snapshot: snapshot, gates: gates,
+		catalog: archive.DefaultCatalog(), manifest: manifest, build: build, snapshot: snapshot, gates: gates,
 		caps: caps, writeCaps: writeCaps, plans: make(map[string]*planState),
 	}
 	ctx := shortCtx(t)
@@ -1262,17 +1290,18 @@ func TestEngineCreatePlanNativeLevelsSyntheticRuntime(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(inDir, "a.txt"), []byte("a"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	single := filepath.Join(inDir, "a.txt")
 	out := filepath.Join(root, "out")
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	// Native Lizard accepts 10..49 only; level 49 resolves to x=49.
-	plan, err := e.Plan(ctx, archive.Request{Operation: archive.OperationCreate, Inputs: []string{inDir}, TargetDir: out, Format: archive.FormatLizard, Level: plannerLevel(t, 49)})
+	plan, err := e.Plan(ctx, archive.Request{Operation: archive.OperationCreate, Inputs: []string{single}, TargetDir: out, Format: archive.FormatLizard, Level: plannerLevel(t, 49)})
 	if err != nil {
 		t.Fatalf("Plan Lizard 49: %v", err)
 	}
-	if plan.Format != archive.FormatLizard || plan.Target.Name != "in.liz" {
+	if plan.Format != archive.FormatLizard || plan.Target.Name != "a.liz" {
 		t.Fatalf("lizard plan = %+v", plan)
 	}
 	if props, _ := resolvedProperties(t, plan); !reflect.DeepEqual(props, map[string]string{"x": "49"}) {
@@ -1288,8 +1317,8 @@ func TestEngineCreatePlanNativeLevelsSyntheticRuntime(t *testing.T) {
 		t.Fatalf("synthetic Run wrote output: %v", entries)
 	}
 	// Brotli 0..11; 12 is rejected. Lizard 9 is rejected. 7z 49 is rejected.
-	planBrotli, err := e.Plan(ctx, archive.Request{Operation: archive.OperationCreate, Inputs: []string{inDir}, TargetDir: out, Format: archive.FormatBrotli, Level: plannerLevel(t, 11)})
-	if err != nil || planBrotli.Target.Name != "in.br" {
+	planBrotli, err := e.Plan(ctx, archive.Request{Operation: archive.OperationCreate, Inputs: []string{single}, TargetDir: out, Format: archive.FormatBrotli, Level: plannerLevel(t, 11)})
+	if err != nil || planBrotli.Target.Name != "a.br" {
 		t.Fatalf("brotli 11 plan = %+v err=%v", planBrotli, err)
 	}
 	if props, _ := resolvedProperties(t, planBrotli); !reflect.DeepEqual(props, map[string]string{"x": "11"}) {
@@ -1299,8 +1328,9 @@ func TestEngineCreatePlanNativeLevelsSyntheticRuntime(t *testing.T) {
 		name string
 		req  archive.Request
 	}{
-		{"Brotli 12", archive.Request{Operation: archive.OperationCreate, Inputs: []string{inDir}, TargetDir: out, Format: archive.FormatBrotli, Level: plannerLevel(t, 12)}},
-		{"Lizard 9", archive.Request{Operation: archive.OperationCreate, Inputs: []string{inDir}, TargetDir: out, Format: archive.FormatLizard, Level: plannerLevel(t, 9)}},
+		{"Brotli 12", archive.Request{Operation: archive.OperationCreate, Inputs: []string{single}, TargetDir: out, Format: archive.FormatBrotli, Level: plannerLevel(t, 12)}},
+		{"Lizard 9", archive.Request{Operation: archive.OperationCreate, Inputs: []string{single}, TargetDir: out, Format: archive.FormatLizard, Level: plannerLevel(t, 9)}},
+		{"Lizard directory", archive.Request{Operation: archive.OperationCreate, Inputs: []string{inDir}, TargetDir: out, Format: archive.FormatLizard, Level: plannerLevel(t, 49)}},
 		{"7z 49", archive.Request{Operation: archive.OperationCreate, Inputs: []string{inDir}, TargetDir: out, Format: archive.Format7z, Level: plannerLevel(t, 49)}},
 		{"7z uncompiled method", archive.Request{Operation: archive.OperationCreate, Inputs: []string{inDir}, TargetDir: out, Format: archive.Format7z, Codec: archive.CodecBZip2, Level: plannerMax(t)}},
 	} {
@@ -1328,8 +1358,8 @@ func TestEngineCreatePlanNativeLevelsSyntheticRuntime(t *testing.T) {
 		t.Fatalf("7z Zstd props = %v", zstdProps)
 	}
 	// Native Zstd Maximum is x=7 on the native format too.
-	planNativeZstd, err := e.Plan(ctx, archive.Request{Operation: archive.OperationCreate, Inputs: []string{inDir}, TargetDir: out, Format: archive.FormatZstd, Level: plannerMax(t)})
-	if err != nil || planNativeZstd.Target.Name != "in.zst" {
+	planNativeZstd, err := e.Plan(ctx, archive.Request{Operation: archive.OperationCreate, Inputs: []string{single}, TargetDir: out, Format: archive.FormatZstd, Level: plannerMax(t)})
+	if err != nil || planNativeZstd.Target.Name != "a.zst" {
 		t.Fatalf("native zstd plan = %+v err=%v", planNativeZstd, err)
 	}
 	if props, _ := resolvedProperties(t, planNativeZstd); !reflect.DeepEqual(props, map[string]string{"x": "7"}) {
@@ -1343,11 +1373,11 @@ func plannerSyntheticCapabilities() RawCapabilities {
 	codec := func(name string) RawCodec {
 		return RawCodec{Name: name, NumStreams: 1, CanEncode: true, CanDecode: true}
 	}
-	format := func(name string) RawFormat {
-		return RawFormat{Name: name, CanExtract: true, CanUpdate: true}
+	format := func(name string, extensions ...string) RawFormat {
+		return RawFormat{Name: name, Extensions: extensions, CanExtract: true, CanUpdate: true}
 	}
 	return RawCapabilities{
-		Formats: []RawFormat{format("7z"), format("zip"), format("zstd"), format("brotli"), format("lizard")},
+		Formats: []RawFormat{format("7z", "7z"), format("zip", "zip"), format("zstd", "zst", "zstd"), format("brotli", "br", "brotli", "tbr"), format("lizard", "liz")},
 		Codecs:  []RawCodec{codec("LZMA2"), codec("Deflate"), codec("Copy"), codec("ZSTD"), codec("BROTLI"), codec("LIZARD")},
 		Hashers: []RawHasher{{Name: "CRC32", DigestSize: 4}},
 	}

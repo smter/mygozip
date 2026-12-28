@@ -31,6 +31,9 @@ func (e *Engine) runCreate(ctx context.Context, plan archive.OperationPlan, opts
 	if plan.Source.Archive != nil || len(plan.Source.Inputs) == 0 || plan.Parameters == nil {
 		return archive.RunResult{}, &Error{Code: CodeInvalidRequest, Stage: "run", Path: plan.Target.Root, Message: "create plan is incomplete", ExitCode: -1}
 	}
+	if verr := e.validateSingleStreamCreate(plan.Format, plan.Source.Inputs, plan.Target.Root, "run"); verr != nil {
+		return archive.RunResult{}, verr
+	}
 	sel, serr := enginePropertiesFromPlan(e.catalog, plan)
 	if serr != nil {
 		return archive.RunResult{}, archivePlanError("run", plan.Target.Root, serr)
@@ -72,6 +75,15 @@ func (e *Engine) runCreate(ctx context.Context, plan archive.OperationPlan, opts
 	rel, perr := safefs.ParseRelativePath(plan.Target.Name)
 	if perr != nil {
 		return archive.RunResult{}, &Error{Code: CodeInvalidRequest, Stage: "run", Path: finalPath, Message: "the output name is not a safe path segment", ExitCode: -1}
+	}
+	if verr := e.validateBrotliOutputName(plan.Format, plan.Target.Name, "run"); verr != nil {
+		return archive.RunResult{}, verr
+	}
+	singleStream := e.singleStream(plan.Format)
+	if singleStream {
+		if rerr := e.remapSingleStreamExpected(expected, plan.Format, plan.Source.Inputs[0], plan.Target.Name); rerr != nil {
+			return archive.RunResult{}, rerr
+		}
 	}
 	stage, sterr := root.Stage()
 	if sterr != nil {
@@ -186,6 +198,16 @@ func (e *Engine) runCreate(ctx context.Context, plan archive.OperationPlan, opts
 			err = &cp
 		}
 	}()
+	// A raw single-stream archive's only entry name (and brotli's handler
+	// detection) is derived from the archive file name. The fresh reader must
+	// see the same base name as the final output, never a generic snapshot name.
+	if filepath.Base(snapshotPath) != plan.Target.Name {
+		named := filepath.Join(filepath.Dir(snapshotPath), plan.Target.Name)
+		if rerr := os.Rename(snapshotPath, named); rerr != nil {
+			return archive.RunResult{}, &Error{Code: CodeIO, Stage: "verify", Path: finalPath, Message: "the private verification snapshot could not be prepared", ExitCode: -1}
+		}
+		snapshotPath = named
+	}
 	if digest.Size != entry.Size {
 		return archive.RunResult{}, verificationError("verify", finalPath, "the copied archive snapshot size differs from the staged archive")
 	}
@@ -222,7 +244,7 @@ func (e *Engine) runCreate(ctx context.Context, plan archive.OperationPlan, opts
 	spec := createdArchiveSpec{
 		Format: plan.Format, Expected: expected, Receipt: receipt.Counts,
 		ExplicitCodec: plan.Parameters.Codec, AllowedCodecs: append([]archive.Codec(nil), fc.WriteCodecs...),
-		Encrypted: encrypted,
+		Encrypted: encrypted, SingleStream: singleStream,
 	}
 	if _, verr := verifyCreatedArchive(raw, test, spec); verr != nil {
 		return archive.RunResult{}, verr
@@ -390,4 +412,167 @@ func hasPropertyKey(properties []archive.Property, key string) bool {
 		}
 	}
 	return false
+}
+
+// archiveCatalog returns the engine's catalog or the default shared catalog.
+func (e *Engine) archiveCatalog() *archive.Catalog {
+	if e != nil && e.catalog != nil {
+		return e.catalog
+	}
+	return archive.DefaultCatalog()
+}
+
+// singleStream reports the explicit catalog shape fact; it is never inferred
+// from a format's method count or GUI grouping.
+func (e *Engine) singleStream(format archive.Format) bool {
+	return e.archiveCatalog().SingleStream(format)
+}
+
+// singleStreamStoresName reports whether a raw single-stream handler records
+// the input basename itself (gzip); other raw handlers derive the entry name
+// from the output archive name.
+func (e *Engine) singleStreamStoresName(format archive.Format) bool {
+	return e.archiveCatalog().SingleStreamStoresName(format)
+}
+
+// validateSingleStreamCreate enforces the raw single-file input shape before
+// any worker or staging work: exactly one regular file, never a directory,
+// symlink, special file or multiple inputs.
+func (e *Engine) validateSingleStreamCreate(format archive.Format, inputs []string, targetRoot, stage string) *Error {
+	if !e.singleStream(format) {
+		return nil
+	}
+	if len(inputs) != 1 {
+		return &Error{
+			Code: CodeUnsupported, Stage: stage, Path: targetRoot, ExitCode: -1,
+			Message: fmt.Sprintf("format %q creates a single-stream archive from exactly one regular file; multiple inputs are not supported", format),
+		}
+	}
+	input := inputs[0]
+	info, err := os.Lstat(input)
+	if err != nil {
+		code := CodeSourceUnavailable
+		if stage == "run" {
+			code = CodePlanStale
+		}
+		return &Error{Code: code, Stage: stage, Path: input, Message: "the single create input is unavailable", ExitCode: -1}
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return &Error{Code: CodeUnsupported, Stage: stage, Path: input, Message: fmt.Sprintf("format %q creates a single-stream archive from one regular file; symbolic-link inputs are not supported", format), ExitCode: -1}
+	}
+	if !info.Mode().IsRegular() {
+		kind := "non-regular input"
+		if info.IsDir() {
+			kind = "directory input"
+		}
+		return &Error{Code: CodeUnsupported, Stage: stage, Path: input, Message: fmt.Sprintf("format %q creates a single-stream archive from one regular file; %s is not supported", format, kind), ExitCode: -1}
+	}
+	return nil
+}
+
+// rawDerivedEntryName mirrors the Core single-stream default name derivation:
+// strip the final dot-extension when its dot is not the first character (after
+// trailing-space trimming), otherwise append '~'. It is used only for formats
+// whose catalog truth says the input name is not stored.
+func rawDerivedEntryName(outputName string) string {
+	base := filepath.Base(outputName)
+	if i := strings.LastIndexByte(base, '.'); i > 0 {
+		return strings.TrimRight(base[:i], " ")
+	}
+	return strings.TrimRight(base, " ") + "~"
+}
+
+// rawStoredEntryName is the entry name a stored-name raw handler records: the
+// original input basename (gzip FNAME).
+func rawStoredEntryName(input string) string {
+	return filepath.Base(input)
+}
+
+// remapSingleStreamExpected binds the single input tree to the actual entry
+// name the produced archive will report: the stored input basename for gzip,
+// or the output-derived name for raw handlers that do not store a name. The
+// content hash and size remain those of the real input file.
+func (e *Engine) remapSingleStreamExpected(expected map[string]expectedCreateEntry, format archive.Format, input, outputName string) *Error {
+	if len(expected) != 1 {
+		return &Error{Code: CodeUnsupported, Stage: "verify", Path: outputName, Message: "a single-stream create plan must have exactly one regular-file input", ExitCode: -1}
+	}
+	var oldPath string
+	var entry expectedCreateEntry
+	for path, value := range expected {
+		oldPath, entry = path, value
+	}
+	if entry.Directory || entry.LinkTarget != "" {
+		return &Error{Code: CodeUnsupported, Stage: "verify", Path: outputName, Message: "a single-stream create plan must have exactly one regular-file input", ExitCode: -1}
+	}
+	var newPath string
+	if e.singleStreamStoresName(format) {
+		newPath = rawStoredEntryName(input)
+	} else {
+		newPath = rawDerivedEntryName(outputName)
+	}
+	if newPath == oldPath {
+		return nil
+	}
+	if _, err := safefs.ParseRelativePath(newPath); err != nil {
+		return &Error{Code: CodeUnsupported, Stage: "verify", Path: outputName, Message: "the derived single-stream entry name is not a safe relative path in this build", ExitCode: -1}
+	}
+	delete(expected, oldPath)
+	entry.Path = newPath
+	expected[newPath] = entry
+	return nil
+}
+
+// formatRuntimeExtensions returns the live handler extension tokens for format
+// from the verified worker manifest, lowercased without leading dots.
+func (e *Engine) formatRuntimeExtensions(format archive.Format) []string {
+	var out []string
+	if e == nil {
+		return out
+	}
+	for _, rf := range e.manifest.Capabilities.Formats {
+		f, ok := archive.FormatForRuntimeName(rf.Name)
+		if !ok || f != format {
+			continue
+		}
+		for _, ext := range rf.Extensions {
+			ext = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), "."))
+			if ext != "" {
+				out = append(out, ext)
+			}
+		}
+		break
+	}
+	return out
+}
+
+// validateBrotliOutputName enforces a live extension for the only raw format
+// whose stream has no magic signature: brotli. A brotli archive without a
+// recognised extension cannot be reopened even by the same Core, so Plan
+// rejects it instead of silently renaming the output; no guessed extension is
+// ever used when the live handler reports none. The other seven raw formats
+// carry magic signatures and accept custom names (the actual derived entry
+// name is verified by content).
+func (e *Engine) validateBrotliOutputName(format archive.Format, name, stage string) *Error {
+	if format != archive.FormatBrotli {
+		return nil
+	}
+	exts := e.formatRuntimeExtensions(format)
+	if len(exts) == 0 {
+		return &Error{
+			Code: CodeUnsupported, Stage: stage, Path: name, ExitCode: -1,
+			Message: "brotli raw streams have no magic signature and the live handler reports no recognised extension; the output name cannot be verified as reopenable and was not renamed",
+		}
+	}
+	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(filepath.Base(name)), "."))
+	if ext != "" {
+		for _, allowed := range exts {
+			if ext == allowed {
+				return nil
+			}
+		}
+	}
+	return &Error{
+		Code: CodeUnsupported, Stage: stage, Path: name, ExitCode: -1,
+		Message: fmt.Sprintf("brotli raw streams have no magic signature; the output name must end with a live handler extension (%s) so the archive can be verified and reopened; the name was not renamed", strings.Join(exts, ", ")),
+	}
 }

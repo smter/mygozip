@@ -151,7 +151,7 @@ func (e *Engine) runExtract(ctx context.Context, plan archive.OperationPlan, opt
 			return writeInterrupted(ctx, plan, lerr)
 		}
 		tree = publishTree
-		bytes, verr := verifyExtractTree(approved, rawByIndex, tree)
+		bytes, verr := verifyExtractTreeContentBound(approved, rawByIndex, tree)
 		if verr != nil {
 			return archive.RunResult{}, verr
 		}

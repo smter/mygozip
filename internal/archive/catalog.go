@@ -148,7 +148,16 @@ type FormatSourceTruth struct {
 	NativeWrite     bool     // handler can create/update
 	ReadOnly        bool     // product rule: read-only format
 	HandlerName     string   // handler name reported by the engine runtime
-	Source          string   // fact citation
+	// SingleStream marks a raw single-file handler: one stream with exactly one
+	// regular-file entry. Container handlers (7z, Zip, Tar, WIM) are false even
+	// when they expose no or one selectable method. Read-only formats are false.
+	SingleStream bool
+	// SingleStreamStoresName marks a raw handler that records the original
+	// input basename in the archive itself (gzip FNAME). Other single-stream
+	// handlers derive the only entry path from the output archive name; they do
+	// not preserve the input name as metadata.
+	SingleStreamStoresName bool
+	Source                 string // fact citation
 }
 
 // CodecSourceTruth is the static source record for one codec. MethodName is
@@ -194,18 +203,18 @@ func levelRange(lo, hi CompressionLevel) LevelSet {
 var formatSourceTruths = []FormatSourceTruth{
 	{Format: Format7z, GUIFormat: true, GUILevels: levelRange(0, 9), GUIMethods: []Codec{CodecLZMA2, CodecLZMA, CodecPPMd, CodecBZip2}, ExternalMethods: []Codec{CodecZstd, CodecBrotli, CodecLZ4, CodecLZ5, CodecLizard, CodecKanzi}, NativeHandler: true, NativeRead: true, NativeWrite: true, HandlerName: "7z", Source: srcGUI},
 	{Format: FormatZip, GUIFormat: true, GUILevels: levelSetOf(0, 1, 3, 5, 7, 9), GUIMethods: []Codec{CodecDeflate, CodecDeflate64, CodecBZip2, CodecLZMA, CodecPPMd}, NativeHandler: true, NativeRead: true, NativeWrite: true, HandlerName: "zip", Source: srcGUI},
-	{Format: FormatGZip, GUIFormat: true, GUILevels: levelSetOf(1, 5, 7, 9), GUIMethods: []Codec{CodecDeflate}, NativeHandler: true, NativeRead: true, NativeWrite: true, HandlerName: "gzip", Source: srcGUI},
-	{Format: FormatBZip2, GUIFormat: true, GUILevels: levelSetOf(1, 3, 5, 7, 9), GUIMethods: []Codec{CodecBZip2}, NativeHandler: true, NativeRead: true, NativeWrite: true, HandlerName: "bzip2", Source: srcGUI},
-	{Format: FormatXZ, GUIFormat: true, GUILevels: levelRange(1, 9), GUIMethods: []Codec{CodecLZMA2}, NativeHandler: true, NativeRead: true, NativeWrite: true, HandlerName: "xz", Source: srcGUI},
+	{Format: FormatGZip, GUIFormat: true, GUILevels: levelSetOf(1, 5, 7, 9), GUIMethods: []Codec{CodecDeflate}, NativeHandler: true, NativeRead: true, NativeWrite: true, HandlerName: "gzip", SingleStream: true, SingleStreamStoresName: true, Source: srcGUI + "; GzHandler.cpp kName/FNAME"},
+	{Format: FormatBZip2, GUIFormat: true, GUILevels: levelSetOf(1, 3, 5, 7, 9), GUIMethods: []Codec{CodecBZip2}, NativeHandler: true, NativeRead: true, NativeWrite: true, HandlerName: "bzip2", SingleStream: true, Source: srcGUI},
+	{Format: FormatXZ, GUIFormat: true, GUILevels: levelRange(1, 9), GUIMethods: []Codec{CodecLZMA2}, NativeHandler: true, NativeRead: true, NativeWrite: true, HandlerName: "xz", SingleStream: true, Source: srcGUI},
 	{Format: FormatTar, GUIFormat: true, GUILevels: levelSetOf(0), NativeHandler: true, NativeRead: true, NativeWrite: true, HandlerName: "tar", Source: srcGUI},
 	{Format: FormatWim, GUIFormat: true, GUILevels: levelSetOf(0), NativeHandler: true, NativeRead: true, NativeWrite: true, HandlerName: "wim", Source: srcGUI},
 	{Format: FormatRar, NativeHandler: true, NativeRead: true, ReadOnly: true, HandlerName: "Rar", Source: srcRar},
 	{Format: FormatRar5, NativeHandler: true, NativeRead: true, ReadOnly: true, HandlerName: "Rar5", Source: srcRar},
-	{Format: FormatZstd, NativeHandler: true, NativeRead: true, NativeWrite: true, HandlerName: "zstd", Source: srcExtension},
-	{Format: FormatBrotli, NativeHandler: true, NativeRead: true, NativeWrite: true, HandlerName: "brotli", Source: srcExtension},
-	{Format: FormatLZ4, NativeHandler: true, NativeRead: true, NativeWrite: true, HandlerName: "lz4", Source: srcExtension},
-	{Format: FormatLZ5, NativeHandler: true, NativeRead: true, NativeWrite: true, HandlerName: "lz5", Source: srcExtension},
-	{Format: FormatLizard, NativeHandler: true, NativeRead: true, NativeWrite: true, HandlerName: "lizard", Source: srcExtension},
+	{Format: FormatZstd, NativeHandler: true, NativeRead: true, NativeWrite: true, HandlerName: "zstd", SingleStream: true, Source: srcExtension},
+	{Format: FormatBrotli, NativeHandler: true, NativeRead: true, NativeWrite: true, HandlerName: "brotli", SingleStream: true, Source: srcExtension + "; brotli raw stream has no magic; Core opens .br/.brotli/.tbr by extension"},
+	{Format: FormatLZ4, NativeHandler: true, NativeRead: true, NativeWrite: true, HandlerName: "lz4", SingleStream: true, Source: srcExtension},
+	{Format: FormatLZ5, NativeHandler: true, NativeRead: true, NativeWrite: true, HandlerName: "lz5", SingleStream: true, Source: srcExtension},
+	{Format: FormatLizard, NativeHandler: true, NativeRead: true, NativeWrite: true, HandlerName: "lizard", SingleStream: true, Source: srcExtension},
 }
 
 var codecSourceTruths = []CodecSourceTruth{
@@ -938,6 +947,24 @@ func (c *Catalog) FormatProfile(format Format) (FormatProfile, bool) {
 // SourceTruth returns one format's static source record.
 func (c *Catalog) SourceTruth(format Format) (FormatSourceTruth, bool) {
 	return catalogFormatSourceTruth(format)
+}
+
+// SingleStream reports whether format is a raw single-file handler: one
+// stream, exactly one regular-file entry. Container formats (7z, Zip, Tar,
+// WIM) and read-only formats are always false; shape is never derived from the
+// number of selectable methods.
+func (c *Catalog) SingleStream(format Format) bool {
+	truth, ok := catalogFormatSourceTruth(format)
+	return ok && truth.SingleStream
+}
+
+// SingleStreamStoresName reports whether a raw single-stream handler records
+// the original input basename inside the archive itself (gzip FNAME). Raw
+// handlers that return false derive the only entry path from the output
+// archive name and do not preserve the input name as metadata.
+func (c *Catalog) SingleStreamStoresName(format Format) bool {
+	truth, ok := catalogFormatSourceTruth(format)
+	return ok && truth.SingleStreamStoresName
 }
 
 // FormatSourceTruths returns all format source records.

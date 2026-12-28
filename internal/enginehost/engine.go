@@ -18,8 +18,11 @@ type EngineOptions struct {
 	// Gates are the independently verified stage gates. A nil map means the
 	// verified read checkpoint only (GateRead). Write gates are honored only
 	// when the platform implements the safe staging bridge; on Windows and
-	// other platforms they are forced false. Passing a write gate true never
-	// skips the staging, host verification or cleanup steps.
+	// other platforms they are forced false. GateNativeExtension is a caller
+	// verification decision too: it is never enabled by interop evidence or
+	// runtime capabilities alone, and the product composition keeps it off
+	// until the native write unit is independently verified. Passing a write
+	// gate true never skips the staging, host verification or cleanup steps.
 	Gates archive.StageGates
 	// Catalog defaults to archive.DefaultCatalog().
 	Catalog *archive.Catalog
@@ -105,11 +108,6 @@ func OpenEngine(ctx context.Context, opts EngineOptions) (*Engine, error) {
 		_ = client.Close()
 		return nil, werr
 	}
-	// Only the verified main-profile formats may advertise or plan a staged
-	// write in this unit; other real formats stay read-only/explicit
-	// Unsupported until their own verification order completes.
-	caps = restrictStagedCapabilities(caps)
-	writeCaps = restrictStagedCapabilities(writeCaps)
 	catalog := opts.Catalog
 	if catalog == nil {
 		catalog = archive.DefaultCatalog()
@@ -121,27 +119,12 @@ func OpenEngine(ctx context.Context, opts EngineOptions) (*Engine, error) {
 	}, nil
 }
 
-// restrictStagedCapabilities clears the write fields of formats whose staged
-// write path is not verified in this unit, so capabilities and create planning
-// never advertise a write that Run would refuse.
-func restrictStagedCapabilities(caps archive.Capabilities) archive.Capabilities {
-	out := copyCapabilities(caps)
-	for i := range out.Formats {
-		if stagedFormatVerified(out.Formats[i].Format) {
-			continue
-		}
-		out.Formats[i].Write = false
-		out.Formats[i].WriteLevels = 0
-		out.Formats[i].WriteCodecs = nil
-		out.Formats[i].WriteEncryption = nil
-	}
-	return out
-}
-
 // engineGates returns the effective published gates. A nil map means the
 // verified read checkpoint. Write gates are honored from caller input only
 // when this platform implements the safe staging bridge; otherwise they are
 // forced off so an unsupported platform can never advertise or run a write.
+// GateNativeExtension stays closed unless the caller explicitly verified it;
+// it is never derived from interop checks or live capabilities alone.
 func engineGates(passed archive.StageGates) archive.StageGates {
 	out := make(archive.StageGates, len(passed)+1)
 	if passed == nil {
@@ -154,10 +137,8 @@ func engineGates(passed archive.StageGates) archive.StageGates {
 	if !stagedWriteSupported() {
 		out[archive.GateExtractSafe] = false
 		out[archive.GateCreate] = false
+		out[archive.GateNativeExtension] = false
 	}
-	// Extended native handlers are a separate verification unit; their write
-	// gate stays closed until that path is independently verified.
-	out[archive.GateNativeExtension] = false
 	return out
 }
 

@@ -512,7 +512,7 @@ func TestRunCreateExtensionGateStaysClosed(t *testing.T) {
 	ctx := shortCtx(t)
 	target := t.TempDir()
 	plan, err := e.Plan(ctx, archive.Request{
-		Operation: archive.OperationCreate, Inputs: []string{fx.inDir}, TargetDir: target,
+		Operation: archive.OperationCreate, Inputs: []string{filepath.Join(fx.src, "hello.txt")}, TargetDir: target,
 		Format: archive.FormatZstd,
 	})
 	if err != nil {
@@ -642,28 +642,94 @@ func TestRunCreateTamperedStagingIsRejected(t *testing.T) {
 	publishAssertNoStaging(t, target)
 }
 
-func TestRunCreateUnverifiedFormatIsExplicitUnsupported(t *testing.T) {
+func TestRunCreateGZipSingleStreamRulesAndGate(t *testing.T) {
 	if !stagedWriteSupported() {
 		t.Skip("staged creation is only implemented on macOS")
 	}
 	fx := newPublishFixtures(t)
-	e := openPublishEngine(t, publishWriteGates())
 	ctx := shortCtx(t)
-	target := t.TempDir()
-	plan, err := e.Plan(ctx, archive.Request{Operation: archive.OperationCreate, Inputs: []string{fx.inDir}, TargetDir: target, Format: archive.FormatGZip, Level: plannerLevel(t, 5)})
-	if err != nil {
-		if code, _ := ErrorCodeOf(err); code != CodeUnsupported {
-			t.Fatalf("Plan gzip code = %s, want Unsupported (%v)", code, err)
+	single := filepath.Join(fx.src, "hello.txt")
+
+	t.Run("single regular file creates zip-named gzip with stored input name", func(t *testing.T) {
+		e := openPublishEngine(t, publishWriteGates())
+		target := t.TempDir()
+		plan, err := e.Plan(ctx, archive.Request{Operation: archive.OperationCreate, Inputs: []string{single}, TargetDir: target, Format: archive.FormatGZip, Level: plannerLevel(t, 5)})
+		if err != nil {
+			t.Fatalf("Plan gzip: %v", err)
 		}
-	} else if _, err := e.Run(ctx, plan, archive.RunOptions{}); err == nil {
-		t.Fatalf("unverified GZip create succeeded")
-	} else if code, _ := ErrorCodeOf(err); code != CodeUnsupported {
-		t.Fatalf("code = %s, want Unsupported (%v)", code, err)
-	}
-	if entries, _ := os.ReadDir(target); len(entries) != 0 {
-		t.Fatalf("unverified format wrote entries: %v", entries)
-	}
-	publishAssertNoStaging(t, target)
+		if plan.Target.Name != "hello.gz" {
+			t.Fatalf("default gzip output name = %q, want hello.gz", plan.Target.Name)
+		}
+		res, err := e.Run(ctx, plan, archive.RunOptions{})
+		if err != nil {
+			t.Fatalf("Run gzip create: %v", err)
+		}
+		final := filepath.Join(target, "hello.gz")
+		if res.Status != archive.RunCompleted || res.Files != 1 || res.Directories != 0 || len(res.Artifacts) != 1 || res.Artifacts[0] != final {
+			t.Fatalf("gzip create result = %+v", res)
+		}
+		runOracle(t, "", "t", final)
+		listing, err := e.Inspect(ctx, archive.ArchiveRef{Path: final}, archive.InspectOptions{})
+		if err != nil {
+			t.Fatalf("Inspect created gzip: %v", err)
+		}
+		if listing.Format != archive.FormatGZip || len(listing.Entries) != 1 || listing.Entries[0].Path != "hello.txt" || listing.Entries[0].Directory {
+			t.Fatalf("created gzip listing = %+v", listing)
+		}
+		publishAssertNoStaging(t, target)
+	})
+
+	t.Run("directory input is unsupported before staging", func(t *testing.T) {
+		e := openPublishEngine(t, publishWriteGates())
+		target := t.TempDir()
+		if _, err := e.Plan(ctx, archive.Request{Operation: archive.OperationCreate, Inputs: []string{fx.inDir}, TargetDir: target, Format: archive.FormatGZip, Level: plannerLevel(t, 5)}); err == nil {
+			t.Fatalf("Plan gzip accepted a directory input")
+		} else if code, _ := ErrorCodeOf(err); code != CodeUnsupported {
+			t.Fatalf("directory code = %s, want Unsupported (%v)", code, err)
+		}
+		if entries, _ := os.ReadDir(target); len(entries) != 0 {
+			t.Fatalf("rejected gzip directory input wrote entries: %v", entries)
+		}
+		publishAssertNoStaging(t, target)
+	})
+
+	t.Run("multiple inputs and encryption are unsupported before staging", func(t *testing.T) {
+		e := openPublishEngine(t, publishWriteGates())
+		target := t.TempDir()
+		second := filepath.Join(fx.src, "other", "other.txt")
+		if _, err := e.Plan(ctx, archive.Request{Operation: archive.OperationCreate, Inputs: []string{single, second}, TargetDir: target, Format: archive.FormatGZip, Level: plannerLevel(t, 5)}); err == nil {
+			t.Fatalf("Plan gzip accepted two inputs")
+		} else if code, _ := ErrorCodeOf(err); code != CodeUnsupported {
+			t.Fatalf("multiple inputs code = %s, want Unsupported (%v)", code, err)
+		}
+		if _, err := e.Plan(ctx, archive.Request{Operation: archive.OperationCreate, Inputs: []string{single}, TargetDir: target, Format: archive.FormatGZip, Level: plannerLevel(t, 5), Encryption: archive.Encryption{Mode: archive.EncryptionAES256}}); err == nil {
+			t.Fatalf("Plan gzip accepted AES-256 encryption")
+		} else if code, _ := ErrorCodeOf(err); code != CodeUnsupported {
+			t.Fatalf("encryption code = %s, want Unsupported (%v)", code, err)
+		}
+		if entries, _ := os.ReadDir(target); len(entries) != 0 {
+			t.Fatalf("rejected gzip options wrote entries: %v", entries)
+		}
+		publishAssertNoStaging(t, target)
+	})
+
+	t.Run("create gate off stays unsupported with zero writes", func(t *testing.T) {
+		e := openPublishEngine(t, archive.StageGates{archive.GateRead: true})
+		target := t.TempDir()
+		plan, err := e.Plan(ctx, archive.Request{Operation: archive.OperationCreate, Inputs: []string{single}, TargetDir: target, Format: archive.FormatGZip, Level: plannerLevel(t, 5)})
+		if err != nil {
+			t.Fatalf("Plan gzip under read-only gates: %v", err)
+		}
+		if _, err := e.Run(ctx, plan, archive.RunOptions{}); err == nil {
+			t.Fatalf("gzip create succeeded without the verified create gate")
+		} else if code, _ := ErrorCodeOf(err); code != CodeUnsupported {
+			t.Fatalf("code = %s, want Unsupported (%v)", code, err)
+		}
+		if entries, _ := os.ReadDir(target); len(entries) != 0 {
+			t.Fatalf("closed create gate wrote entries: %v", entries)
+		}
+		publishAssertNoStaging(t, target)
+	})
 }
 
 // publishAssertTempCleaned fails when private verification data was left in the

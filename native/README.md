@@ -14,9 +14,17 @@ approved output callbacks into an inherited `internal/safefs` staging handle,
 and the host publishes with `Root.Commit`. Legacy path-writing `extract` and
 `create` requests remain only in an explicit probe mode. A Windows x64
 **feasibility probe** also compiled the same engine with MinGW-w64 and ran it
-under Wine; that is a probe, not a supported Windows build yet. See
-[What is verified](#what-is-verified) and [Not implemented or not
-verified](#not-implemented-or-not-verified).
+under Wine; that is a probe, not a supported Windows build yet. On macOS
+arm64 the optional `NanaZip.ZS.Codecs.so` extension built from the same tag
+raises the live snapshot to 67 formats, 36 codecs and 17 hashers (base Core
+63/26/17); its independent verification (task-95) is still in progress (an
+interim must-fix remains for host canonical aliases of `.br/.liz/.zst`),
+and `GateNativeExtension` remains closed. Passing task-95 alone would not open
+the gate: the host still needs an extension write bridge and actual-profile
+verification, and the current host write profile is only 7z/ZIP/TAR.
+`NanaZip.Codecs` (18 read-only formats and 30 hashers) is not ported; see
+issue 47 and task-100. See [What is verified](#what-is-verified) and [Not
+implemented or not verified](#not-implemented-or-not-verified).
 
 ## Layout
 
@@ -30,7 +38,7 @@ verified](#not-implemented-or-not-verified).
 | `engine/test/engine-probe.c` | Standalone C smoke harness. It reads `NZ_PASSWORD` from the environment for probe convenience only and must never be used as the product password channel. |
 | `worker/` | Go worker process (`module mygozip/native/worker`). Speaks the framed JSON protocol, owns password prompting, cancellation and progress forwarding, and reaches the engine through the platform `nativeBackend` seam. |
 | `worker/engine_darwin.go` | macOS `darwin && cgo` backend over the C ABI (`native/engine`), with `callbacks_darwin.c/.h` and `callbacks.go` for password/progress/overwrite/failure and output callbacks. |
-| `worker/engine_windows.go`, `wincom*.go` | Windows pure-Go COM read backend (inspect/test) over the pinned official `NanaZip.Core.dll`; extract/create stay fail-closed until a Windows staged-output adapter exists. |
+| `worker/engine_windows.go`, `wincom*.go` | Windows pure-Go COM backend over the pinned official `NanaZip.Core.dll`: inspect/test plus the approved extract and staged-create adapter. Only Wine 11 x64 evidence exists (task-83 core PASS with 3 non-blocking issues); the Windows host write gate stays closed; official x64 default-mtime ZIP creation is blocked at the first Wine time API, `tm-` creation succeeds but readback hits the second API, and DOS-only ZIP reading is blocked (see `native/windows/README.md`). |
 | `worker/stage_output.go` | Approved extraction map validation and staging output; the single-archive `createToStage` staging output; optional `approvedExtractor`/`stagedCreator` interfaces over the unchanged 7-method `nativeBackend`. |
 | `worker/stage_inherit_unix.go`, `stage_inherit_windows.go` | Platform descriptor/handle validation and `safefs.StageFromInheritedHandle`; inherited stage handles stay open for the worker lifetime and can serve several requests. |
 | `worker/engine_failclosed.go`, `engine_unsupported.go` | Fail-closed backends for non-macOS or non-cgo builds; they report no capabilities and fail startup instead of pretending an engine is present. |
@@ -38,6 +46,7 @@ verified](#not-implemented-or-not-verified).
 | `scripts/fetch-sources.sh` | Fetches the pinned tag and Mile.Mobility headers into `tmp/native-engine-worker/` and applies both patches; idempotent marker includes patch bytes. |
 | `scripts/build-macos.sh` | Builds engine + worker, dumps the live capability snapshot, writes `engine-build.json` and license copies. |
 | `scripts/test-macos.sh` | Runs `go vet`, the pure-Go Windows builds (explicit amd64 and arm64 `GOARCH`), and the worker test suite against oracle-created samples. |
+| `scripts/test-extended-codecs.sh` | Builds the private ZS extension and runs real-worker/oracle interop tests; it does not install into the shared runtime (see issue 47). |
 | `scripts/win-probe.sh` | MinGW-w64 + Wine cross-build/run probe for Windows x64 (feasibility only); invoke it with `bash`, not `sh`. |
 | `scripts/fetch-windows-core.sh`, `write-windows-manifest.mjs`, `test-windows-wine.sh` | Pins the official Windows Core DLL and verifies the pure-Go read adapter under Wine (Windows owner; see `native/windows/README.md`). |
 | `scripts/write-build-manifest.mjs` | Verifies patch hashes and source marker, then records toolchain, artifact hashes, capabilities and licenses in `engine-build.json`. |
@@ -45,8 +54,9 @@ verified](#not-implemented-or-not-verified).
 
 Temporary and generated files stay under `tmp/native-engine-worker/` by
 default. `MYGOZIP_INSTALL_RESOURCES=1` copies the worker, `NanaZip.Core.so`,
-`engine-build.json` and licenses to `resources/darwin-arm64/`, which is
-gitignored. No engine binary or third-party checkout is committed.
+`NanaZip.ZS.Codecs.so` (when built), `engine-build.json` and licenses to
+`resources/darwin-arm64/`, which is gitignored. No engine binary or third-party
+checkout is committed.
 
 ## Provenance
 
@@ -64,13 +74,16 @@ gitignored. No engine binary or third-party checkout is committed.
   `TestEmbeddedSourceManifestMatchesFiles` and the build script.
 - `engine-build.json` records the prepared source commit, patch hashes,
   toolchain, compile/link flags, hashes and sizes of every artifact, the live
-  capability snapshot (63 formats, 26 codecs, 17 hashers on this build), and
+  capability snapshot (base Core: 63 formats, 26 codecs, 17 hashers; with
+  `NanaZip.ZS.Codecs.so` loaded: 67 formats, 36 codecs, 17 hashers), and
   license text hashes. The worker refuses a mismatched build manifest at
   startup.
-- Not built in this checkpoint: `NanaZip.Codecs`, `NanaZip.ZS.Codecs`, the
-  console front end. Only handlers/codecs present in the loaded
-  `NanaZip.Core.so` are reported. `Capabilities` comes from the Core exports
-  through `nz_capabilities()`, not from parsing CLI `i` output.
+- `NanaZip.ZS.Codecs` is built and loaded when present; the manifest's
+  `flags.notBuilt` still lists `NanaZip.Codecs`, not the ZS module. Not
+  built or ported: `NanaZip.Codecs` (18 additional read-only archivers and
+  30 hashers; task-100) and the console front end. Only handlers/codecs
+  present in the loaded modules are reported. `Capabilities` comes from
+  `nz_capabilities()`, not from parsing CLI `i` output.
 
 ## Build and test (macOS arm64)
 
@@ -187,9 +200,10 @@ archive_info/get_item/extract/create` surface and adds `NZ_ABI_VERSION 2` plus
   handlers report `CanExtract` because they implement the in-archive
   interface via Core's `CreateObject` export (their `CreateInArchive`
   function pointer is not populated by the loader); `CanUpdate` comes from
-  the handler's `kUpdate` property. This checkpoint's build reports 63
-  formats, 26 codecs and 17 hashers; the list is a build-specific fact, not a
-  hard-coded product catalog.
+  the handler's `kUpdate` property. The base Core alone reports 63
+  formats, 26 codecs and 17 hashers; with the ZS extension loaded the same
+  build reports 67 formats, 36 codecs and 17 hashers. The list is a
+  build-specific fact, not a hard-coded product catalog.
 
 Approved output is a pure additive extension to ABI 2; the existing
 `NZCallbacks`, `NZCreateOptions` and other layouts are unchanged:
@@ -222,6 +236,18 @@ worker never derives or writes an internal Zstd level.
 - **Build provenance.** `native/scripts/build-macos.sh` exit 0; generated
   `Mile.Project.Version.h` is `7.0.1935.0`; `engine-build.json` records the
   tag commit, patch hashes, toolchain, artifact hashes and live capabilities.
+- **ZS codec extension (author evidence; independent task-95 in progress).**
+  `native/scripts/test-extended-codecs.sh` builds `NanaZip.ZS.Codecs.so` and
+  runs the private worker against the Docker ZS 7zz oracle (issue 47). The
+  live snapshot is 67 formats / 36 codecs / 17 hashers. `.zst/.br/.lz4/.lz5/
+  .liz` and 7z external BROTLI/LZ4/LZ5/LIZARD/ZSTD pass bidirectional oracle
+  interop, including Brotli 11, LZ4 12, LZ5 15 and Lizard 49 boundary checks;
+  Kanzi has only engine roundtrip evidence because the oracle has no KANZI
+  codec. This is author evidence: task-95 is not yet PASS (its interim run
+  found a host canonical-alias mismatch and a follow-up fix is pending), and
+  `GateNativeExtension` is still false. Even after task-95, opening the gate
+  needs a host extension write bridge and actual-profile verification; the
+  host write profile is currently only 7z/ZIP/TAR.
 - **Oracle create/extract.** Oracle-created 7z and zip: worker `inspect`
   reports the right format/items/sizes/CRC flags; `test` and `extract` return
   ok with 5 files / 2 folders; extracted trees match the input byte-for-byte
@@ -301,19 +327,27 @@ Wine 11.0 on this Mac:
   is unused in this configuration), our `K7Base` policy shim and the
   Windows-only `NanaZipEngineWindowsShim.cpp`, executable-relative module
   directory lookup on Windows, and no `NanaZip.Codecs` / `NanaZip.ZS.Codecs`
-  modules. There is no Windows worker.exe, no ARM64 build, no MSVC/MSBuild,
+  modules loaded by this probe (the macOS ZS extension is a separate built
+  artifact; the Windows probe does not build or load it). There is no Windows
+  worker.exe, no ARM64 build, no MSVC/MSBuild,
   no PE signing, and no real Windows host. Upstream's supported path remains
   MSVC/MSBuild (or a Windows host/CI) and must be validated there before any
   Windows capability is marked available.
 
 ## Not implemented or not verified
 
-- **Windows has read only, no staged output yet.** `engine_windows.go` and
-  `wincom*.go` implement the pure-Go COM read backend (inspect/test) over the
-  pinned official Core DLL; Windows extract/create remain fail-closed until a
-  Windows adapter for the approved output callbacks and inherited stage HANDLE
-  is added by the Windows owner. The Windows read adapter is covered by the
-  separate Wine-based scripts; it is not a real-Windows claim.
+- **Windows: Wine-only read and staged-output evidence, no real-Windows
+  support.** `engine_windows.go` and `wincom*.go` implement the pure-Go COM
+  read backend (inspect/test) and the approved extract / staged-create adapter
+  over the pinned official Core DLL. task-83 gave core-contract PASS on Wine 11
+  x64 with 3 non-blocking issues; the Windows host write gate remains closed
+  (`stagedWriteSupported()==false`). Official x64 default-mtime ZIP
+  creation is blocked at the first Wine time API
+  (`SystemTimeToTzSpecificLocalTimeEx`); with mtime disabled (`tm-`)
+  creation succeeds but reading the ZIP back hits the second API
+  (`TzSpecificLocalTimeToSystemTimeEx`), and official x64 DOS-only ZIP
+  reading is blocked as well. No real Windows/ARM64 runtime is verified; see
+  `native/windows/README.md`.
 - **Staged output is new-archive/extract only.** `extractApproved` and
   `createToStage` require the host to open the safefs stage and commit it; the
   worker never publishes. Creation supports new archives only (no update,
@@ -329,10 +363,15 @@ Wine 11.0 on this Mac:
   overwrite confirmation). The probe-only path extract still requires a fresh,
   non-existing destination, and duplicate entries there cause a controlled
   failure.
-- **No archive modification, split volumes, SFX, hash commands or extended
-  `NanaZip.Codecs` / `NanaZip.ZS.Codecs` modules.** The C ABI has no
-  modify/delete/rename/hash functions; only Core handlers/codecs present in
-  this build are listed.
+- **No archive modification, split volumes, SFX or hash commands;
+  `NanaZip.Codecs` and the console front end are not built.** The C ABI has no
+  modify/delete/rename/hash functions. `NanaZip.ZS.Codecs` is built on macOS
+  arm64 (task-92); `NanaZip.Codecs` (18 read-only archivers and 30 hashers)
+  is not ported (task-100), so the codec extension is not a full Codecs port
+  and `GateNativeExtension` stays closed. Passing independent task-95 is
+  necessary but not sufficient: the host still needs an extension write
+  bridge and actual-profile verification, and its current write profile is
+  only 7z/ZIP/TAR.
 - **No OS sandbox.** The worker is a separate process for crash isolation and
   secret separation, not a privilege boundary; it runs with the user's rights.
 - **No benchmark, floor/ceiling measurements, signing, notarization, installer

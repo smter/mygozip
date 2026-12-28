@@ -1187,8 +1187,8 @@ func (v *v1Collector) finish(meta *archiveWire) (IndexedListing, error) {
 	if meta.Format == "" {
 		return IndexedListing{}, errors.New("archive metadata has no format")
 	}
-	format := archive.Format(strings.ToLower(meta.Format))
-	if !format.Valid() {
+	format, ok := archive.FormatForRuntimeName(meta.Format)
+	if !ok {
 		return IndexedListing{}, errors.New("archive metadata has an invalid format")
 	}
 	if uint64(len(v.items)) != uint64(meta.ItemCount) {

@@ -60,8 +60,11 @@ const (
 	// target mismatch, or an invalid mapping).
 	CodeInvalidApprovedMap ErrorCode = "InvalidApprovedMap"
 	// CodeQuotaExceeded reports that a staged write would exceed the explicit
-	// per-request stage byte budget. No receipt is returned and nothing may be
-	// committed; the stage is cleaned up by its owner.
+	// or policy-derived logical budget: a worker stage/verify byte ledger, the
+	// host snapshot copy cap, or an incremental listing entry/estimate meter.
+	// No receipt is returned, no partial listing or artifact is published, and
+	// the stage is cleaned up by its owner. I/O and invalid-request failures
+	// keep their own codes even when a cleanup also failed.
 	CodeQuotaExceeded ErrorCode = "QuotaExceeded"
 )
 
@@ -92,6 +95,11 @@ type Error struct {
 	WorkerCode string
 	ExitCode   int
 	Killed     bool
+	// CleanupIncomplete records that host-owned temporary data (staging,
+	// snapshot or private verify root) was not proven removed. It is set on
+	// the original error without changing its Code; callers must use
+	// CleanupIncomplete(result, err) rather than parsing Message.
+	CleanupIncomplete bool
 }
 
 func (e *Error) Error() string {

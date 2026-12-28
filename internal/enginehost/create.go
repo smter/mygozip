@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"mygozip/internal/archive"
+	"mygozip/internal/resourcebudget"
 	"mygozip/internal/safefs"
 )
 
@@ -56,13 +57,35 @@ func (e *Engine) runCreate(ctx context.Context, plan archive.OperationPlan, opts
 	if oerr != nil {
 		return archive.RunResult{}, oerr
 	}
-	expected, eerr := buildExpectedCreateTree(ctx, plan.Source.Inputs)
+	budget := e.runBudget()
+	listingLimits := budget.listingLimitsPtr()
+	expected, eerr := buildExpectedCreateTree(ctx, plan.Source.Inputs, listingLimits)
 	if eerr != nil {
 		if ee := asEngineError(eerr, "verify"); ee.Code == CodeCancelled {
 			return canceledRunResult(plan), nil
 		}
 		return archive.RunResult{}, asEngineError(eerr, "verify")
 	}
+	inputSizes := make([]int64, 0, len(expected))
+	for _, entry := range expected {
+		if !entry.Directory {
+			inputSizes = append(inputSizes, entry.Size)
+		}
+	}
+	inputTotal, serr := resourcebudget.SumInputBytes(inputSizes)
+	if serr != nil {
+		return archive.RunResult{}, &Error{Code: CodeInvalidRequest, Stage: "run", Path: plan.Target.Root, Message: "create input sizes are invalid", ExitCode: -1}
+	}
+	ceilings, derr := budget.Create(inputTotal)
+	if derr != nil {
+		if errors.Is(derr, resourcebudget.ErrBudget) {
+			return archive.RunResult{}, quotaErrorFromBudget("run", plan.Target.Root, derr)
+		}
+		return archive.RunResult{}, &Error{Code: CodeInvalidRequest, Stage: "run", Path: plan.Target.Root, Message: "the configured resource run policy is invalid", ExitCode: -1}
+	}
+	archiveLimits := ceilings.Archive
+	verifyLimits := ceilings.Verify
+	snapshotCap := ceilings.Snapshot.TotalBytes
 	fc, ok := e.writeCaps.Format(plan.Format)
 	if !ok || !fc.Write {
 		return archive.RunResult{}, &Error{Code: CodeUnsupported, Stage: "run", Path: finalPath, Message: "the output format is not writable in the verified capability snapshot", ExitCode: -1}
@@ -93,7 +116,7 @@ func (e *Engine) runCreate(ctx context.Context, plan archive.OperationPlan, opts
 		if stage == nil {
 			return
 		}
-		cerr := cleanupStage(root, stage)
+		cerr := cleanupStageForRun(root, stage)
 		if cerr == nil {
 			return
 		}
@@ -103,12 +126,7 @@ func (e *Engine) runCreate(ctx context.Context, plan archive.OperationPlan, opts
 			emitPlanWarnings(opts, []archive.Warning{warning})
 			return
 		}
-		var ee *Error
-		if errors.As(err, &ee) && !strings.Contains(ee.Message, "staging cleanup failed") {
-			cp := *ee
-			cp.Message += "; staging cleanup failed"
-			err = &cp
-		}
+		err = markCleanupIncomplete(err, "; staging cleanup failed")
 	}()
 	writer, werr := e.startStageWriter(batchCtx, stage)
 	if werr != nil {
@@ -139,6 +157,7 @@ func (e *Engine) runCreate(ctx context.Context, plan archive.OperationPlan, opts
 		sres, opErr = writer.CreateToStage(batchCtx, CreateToStageInput{
 			StageIdentifier: stage.Identity(), OutputName: plan.Target.Name, Format: plan.Format,
 			InputPaths: append([]string(nil), plan.Source.Inputs...), Properties: properties, NeedsPwd: encrypted,
+			Limits: &archiveLimits,
 		}, progressEmitter(opts))
 	}()
 	emitItemFailures(opts, sres.ItemFailures, finalPath)
@@ -159,7 +178,7 @@ func (e *Engine) runCreate(ctx context.Context, plan archive.OperationPlan, opts
 	if err := ctx.Err(); err != nil {
 		return writeInterrupted(ctx, plan, err)
 	}
-	tree, terr := listStagedTree(ctx, stage)
+	tree, terr := listStagedTree(ctx, stage, listingLimits)
 	if terr != nil {
 		return writeInterrupted(ctx, plan, terr)
 	}
@@ -177,7 +196,7 @@ func (e *Engine) runCreate(ctx context.Context, plan archive.OperationPlan, opts
 	if entry.Kind != safefs.OutputFile || entry.Size != staged.Size {
 		return archive.RunResult{}, verificationError("verify", finalPath, "the produced archive entry does not match the staged tree listing")
 	}
-	snapshotPath, cleanupSnapshot, digest, snapErr := snapshotStagedArchive(ctx, stage, rel)
+	snapshotPath, cleanupSnapshot, digest, snapErr := snapshotStagedArchive(ctx, stage, rel, snapshotCap)
 	if snapErr != nil {
 		return writeInterrupted(ctx, plan, snapErr)
 	}
@@ -187,16 +206,11 @@ func (e *Engine) runCreate(ctx context.Context, plan archive.OperationPlan, opts
 			return
 		}
 		if err == nil {
-			err = &Error{Code: CodeIO, Stage: "verify", Path: finalPath, Message: "the private verification snapshot could not be removed", ExitCode: -1}
+			err = &Error{Code: CodeIO, Stage: "verify", Path: finalPath, Message: "the private verification snapshot could not be removed", ExitCode: -1, CleanupIncomplete: true}
 			result = archive.RunResult{}
 			return
 		}
-		var ee *Error
-		if errors.As(err, &ee) && ee != nil && !strings.Contains(ee.Message, "verification snapshot") {
-			cp := *ee
-			cp.Message += "; verification snapshot cleanup failed"
-			err = &cp
-		}
+		err = markCleanupIncomplete(err, "; verification snapshot cleanup failed")
 	}()
 	// A raw single-stream archive's only entry name (and brotli's handler
 	// detection) is derived from the archive file name. The fresh reader must
@@ -232,7 +246,7 @@ func (e *Engine) runCreate(ctx context.Context, plan archive.OperationPlan, opts
 			readErr = ferr
 			return
 		}
-		raw, readErr = reader.inspectRaw(batchCtx, src)
+		raw, readErr = reader.inspectRawLimited(batchCtx, src, listingLimits)
 		if readErr != nil {
 			return
 		}
@@ -249,7 +263,7 @@ func (e *Engine) runCreate(ctx context.Context, plan archive.OperationPlan, opts
 	if _, verr := verifyCreatedArchive(raw, test, spec); verr != nil {
 		return archive.RunResult{}, verr
 	}
-	if cverr := e.verifyCreatedContent(batchCtx, snapshotPath, raw, expected, finalPath); cverr != nil {
+	if cverr := e.verifyCreatedContent(batchCtx, snapshotPath, raw, expected, finalPath, &verifyLimits, listingLimits); cverr != nil {
 		return writeInterrupted(ctx, plan, cverr)
 	}
 	// Bind what was verified back to the staged bytes that will be published.

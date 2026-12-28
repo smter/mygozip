@@ -58,11 +58,17 @@ func (e *Engine) Run(ctx context.Context, plan archive.OperationPlan, opts archi
 		if !e.gates.Verified(archive.GateExtractSafe) {
 			return archive.RunResult{}, unsupportedRun("extraction", plan)
 		}
+		if !e.stageLimits {
+			return archive.RunResult{}, stageLimitsUnsupported("run", runFeaturePath(plan))
+		}
 		return e.runExtract(ctx, plan, opts)
 	case archive.OperationCreate:
 		profile, ok := e.catalog.FormatProfile(plan.Format)
 		if !ok || !profile.Writable || !e.gates.Verified(profile.WriteGate) {
 			return archive.RunResult{}, unsupportedRun("archive creation", plan)
+		}
+		if !e.stageLimits {
+			return archive.RunResult{}, stageLimitsUnsupported("run", runFeaturePath(plan))
 		}
 		return e.runCreate(ctx, plan, opts)
 	case archive.OperationHash:
@@ -72,6 +78,13 @@ func (e *Engine) Run(ctx context.Context, plan archive.OperationPlan, opts archi
 		return e.runHash(ctx, plan, opts)
 	}
 	return archive.RunResult{}, &Error{Code: CodeUnsupported, Stage: "run", Path: path, Message: "operation is not available in this build", ExitCode: -1}
+}
+
+func runFeaturePath(plan archive.OperationPlan) string {
+	if plan.Target.Root != "" {
+		return plan.Target.Root
+	}
+	return firstSourcePath(plan)
 }
 
 func unsupportedRun(kind string, plan archive.OperationPlan) *Error {
@@ -239,6 +252,10 @@ func (e *Engine) startStageWriter(ctx context.Context, stage *safefs.Stage) (*Cl
 	if merr := e.verifyWorkerBuild(&manifest, "hello"); merr != nil {
 		_ = c.Close()
 		return nil, merr
+	}
+	if !c.stageLimits {
+		_ = c.Close()
+		return nil, stageLimitsUnsupported("start", "")
 	}
 	return c, nil
 }

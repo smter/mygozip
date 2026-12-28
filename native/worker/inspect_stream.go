@@ -13,6 +13,14 @@ import (
 // carries archive metadata but no inline items.
 const (
 	inspectPagedFeature = "inspectPaged"
+	// stageLimitsFeature is advertised only when the actual staged extract and
+	// create seams are implemented by the platform backend. Both handlers build
+	// the logical stage ledger from the request Limits and pass it through every
+	// output callback before bytes reach the stage; a backend that only accepts
+	// the JSON field without that enforcement must not advertise it. Update,
+	// when advertised by its own feature, enforces the same ledger in its
+	// handler. Protocol capability and writable capability stay separate.
+	stageLimitsFeature = "stageLimits"
 
 	// inspectPageTargetBytes bounds the encoded JSON payload of an ordinary
 	// page, leaving ample room below maxFrameBytes. A single entry larger than
@@ -66,7 +74,20 @@ func protocolFeatures() []string {
 	if supportsStagedUpdate() {
 		features = append(features, updateToStageFeature)
 	}
+	if supportsStageLimits() {
+		features = append(features, stageLimitsFeature)
+	}
 	return features
+}
+
+// supportsStageLimits reports whether both staged write seams that can carry
+// a limits field are implemented by the current platform backend. Their
+// handlers always construct the stage ledger from the request Limits; the
+// staged updater, when advertised separately, uses the same ledger.
+func supportsStageLimits() bool {
+	_, extracts := platformBackend.(approvedExtractor)
+	_, creates := platformBackend.(stagedCreator)
+	return extracts && creates
 }
 
 // handleInspectPaged streams entries page by page and finishes with the normal

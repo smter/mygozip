@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"mygozip/internal/archive"
+	"mygozip/internal/resourcebudget"
 )
 
 // EngineOptions configures OpenEngine.
@@ -26,6 +27,14 @@ type EngineOptions struct {
 	Gates archive.StageGates
 	// Catalog defaults to archive.DefaultCatalog().
 	Catalog *archive.Catalog
+	// RunPolicy fixes the logical resource policy for every Run/Inspect/Plan
+	// on this engine. Nil selects resourcebudget.DefaultPolicy() (Auto), never
+	// the legacy unlimited behavior. An explicit policy is validated here and
+	// copied by value into the engine; later mutation of the caller's value has
+	// no effect and there is no runtime setter or context override. A staging
+	// worker must advertise the stageLimits protocol feature before any
+	// extract/create write is attempted.
+	RunPolicy *resourcebudget.Policy
 }
 
 // planState is Engine-owned runtime state for one planned operation. It is
@@ -54,6 +63,15 @@ type Engine struct {
 	workerPath string
 	moduleDir  string
 
+	// runPolicy is the immutable policy snapshot copied at OpenEngine. Every
+	// Run derives its stage, verify, snapshot and listing limits from this
+	// fixed value, so a caller cannot relax or swap the policy mid-run.
+	runPolicy resourcebudget.Policy
+	// stageLimits records the verified manifest protocolFeatures result; it is
+	// only an additional pre-write gate for staged writes and never replaces
+	// the write gates or capability projection.
+	stageLimits bool
+
 	mu    sync.Mutex
 	plans map[string]*planState
 
@@ -68,6 +86,10 @@ var _ archive.Engine = (*Engine)(nil)
 func OpenEngine(ctx context.Context, opts EngineOptions) (*Engine, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	runPolicy, perr := engineRunPolicy(opts.RunPolicy)
+	if perr != nil {
+		return nil, perr
 	}
 	client, err := Start(opts.WorkerPath, opts.ModuleDir)
 	if err != nil {
@@ -138,6 +160,7 @@ func OpenEngine(ctx context.Context, opts EngineOptions) (*Engine, error) {
 		client: client, catalog: catalog, manifest: manifest, build: build, snapshot: snapshot,
 		gates: gates, caps: caps, writeCaps: writeCaps, plans: make(map[string]*planState),
 		workerPath: opts.WorkerPath, moduleDir: opts.ModuleDir,
+		runPolicy: runPolicy, stageLimits: client.stageLimits,
 	}, nil
 }
 
@@ -285,7 +308,7 @@ func (e *Engine) Inspect(ctx context.Context, source archive.ArchiveRef, opts ar
 	if rerr != nil {
 		return archive.ArchiveListing{}, rerr
 	}
-	listing, err := e.client.InspectIndexed(ctx, src, "")
+	listing, err := e.client.inspectIndexedLimited(ctx, src, "", e.listingLimits())
 	if err != nil {
 		return archive.ArchiveListing{}, err
 	}

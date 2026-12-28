@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"mygozip/internal/resourcebudget"
 	"mygozip/internal/safefs"
 )
 
@@ -58,7 +59,7 @@ func inspectStagedEntry(stage *safefs.Stage, rel safefs.RelativePath) (stagedIns
 	return stagedInspect{Kind: entry.Kind, Size: entry.Size, Identity: entry.Identity}, nil
 }
 
-func listStagedTree(ctx context.Context, stage *safefs.Stage) (*stagedTree, error) {
+func listStagedTree(ctx context.Context, stage *safefs.Stage, limits *resourcebudget.ListingLimits) (*stagedTree, error) {
 	if stage == nil {
 		return nil, &Error{Code: CodeStageUnavailable, Stage: "verify", Message: "the staging handle is missing", ExitCode: -1}
 	}
@@ -66,12 +67,21 @@ func listStagedTree(ctx context.Context, stage *safefs.Stage) (*stagedTree, erro
 	if err != nil {
 		return nil, mapStageReadError(err, "", "list the staged tree")
 	}
+	meter, merr := newListingMeter(limits)
+	if merr != nil {
+		return nil, quotaErrorFromBudget("verify", "", merr)
+	}
 	tree := &stagedTree{Entries: make(map[string]stagedEntry, len(entries))}
 	for _, entry := range entries {
 		if entry.Path.IsZero() {
 			return nil, verificationError("verify", "", "the staging tree lists an empty entry path")
 		}
 		path := entry.Path.String()
+		if meter != nil {
+			if err := meter.Add(path, entry.LinkTarget, ""); err != nil {
+				return nil, quotaErrorFromBudget("verify", "", err)
+			}
+		}
 		if _, dup := tree.Entries[path]; dup {
 			return nil, verificationError("verify", path, "the staging tree lists a duplicate entry path")
 		}
@@ -96,8 +106,8 @@ func listStagedTree(ctx context.Context, stage *safefs.Stage) (*stagedTree, erro
 // file through the safe stage reader. The returned tree is the captured
 // content identity (size, CRC-32, SHA-256) of the bytes read at this moment;
 // callers compare that capture instead of re-reading a mutable stage later.
-func listAndDigestStagedTree(ctx context.Context, stage *safefs.Stage) (*stagedTree, int64, error) {
-	tree, lerr := listStagedTree(ctx, stage)
+func listAndDigestStagedTree(ctx context.Context, stage *safefs.Stage, limits *resourcebudget.ListingLimits) (*stagedTree, int64, error) {
+	tree, lerr := listStagedTree(ctx, stage, limits)
 	if lerr != nil {
 		return nil, 0, lerr
 	}
@@ -148,14 +158,22 @@ func openPrivateVerifyRoot() (*privateVerifyRoot, *Error) {
 	}
 	root, oerr := safefs.OpenRoot(dir, safefs.RootOptions{})
 	if oerr != nil {
-		_ = os.RemoveAll(dir)
-		return nil, &Error{Code: CodeIO, Stage: "verify", Message: "can't open the private verification directory", ExitCode: -1}
+		e := &Error{Code: CodeIO, Stage: "verify", Message: "can't open the private verification directory", ExitCode: -1}
+		if rerr := removeVerifyRootDir(dir); rerr != nil {
+			e.CleanupIncomplete = true
+			e.Message = appendCleanupSuffix(e.Message, "; private verification directory cleanup failed")
+		}
+		return nil, e
 	}
 	stage, serr := root.Stage()
 	if serr != nil {
 		_ = root.Close()
-		_ = os.RemoveAll(dir)
-		return nil, &Error{Code: CodeIO, Stage: "verify", Message: "can't create a private verification staging directory", ExitCode: -1}
+		e := &Error{Code: CodeIO, Stage: "verify", Message: "can't create a private verification staging directory", ExitCode: -1}
+		if rerr := removeVerifyRootDir(dir); rerr != nil {
+			e.CleanupIncomplete = true
+			e.Message = appendCleanupSuffix(e.Message, "; private verification directory cleanup failed")
+		}
+		return nil, e
 	}
 	return &privateVerifyRoot{dir: dir, root: root, stage: stage}, nil
 }
@@ -169,20 +187,20 @@ func (p *privateVerifyRoot) cleanup() *Error {
 	var first *Error
 	if p.root != nil && p.stage != nil {
 		if _, cerr := p.root.Cleanup(p.stage); cerr != nil {
-			first = &Error{Code: CodeIO, Stage: "verify", Message: "the private verification stage could not be removed", ExitCode: -1}
+			first = &Error{Code: CodeIO, Stage: "verify", Message: "the private verification stage could not be removed", ExitCode: -1, CleanupIncomplete: true}
 			_ = p.stage.Close()
 		}
 		p.stage = nil
 	}
 	if p.root != nil {
 		if cerr := p.root.Close(); cerr != nil && first == nil {
-			first = &Error{Code: CodeIO, Stage: "verify", Message: "the private verification root handle could not be closed", ExitCode: -1}
+			first = &Error{Code: CodeIO, Stage: "verify", Message: "the private verification root handle could not be closed", ExitCode: -1, CleanupIncomplete: true}
 		}
 		p.root = nil
 	}
 	if p.dir != "" {
-		if rerr := os.RemoveAll(p.dir); rerr != nil && first == nil {
-			first = &Error{Code: CodeIO, Stage: "verify", Message: "the private verification directory could not be removed", ExitCode: -1}
+		if rerr := removeVerifyRootDir(p.dir); rerr != nil && first == nil {
+			first = &Error{Code: CodeIO, Stage: "verify", Message: "the private verification directory could not be removed", ExitCode: -1, CleanupIncomplete: true}
 		}
 		p.dir = ""
 	}
@@ -214,7 +232,7 @@ func digestStagedFile(ctx context.Context, stage *safefs.Stage, rel safefs.Relat
 // private 0700 temp snapshot file for the fresh reader client. It never exposes
 // the staging path or handle; the returned cleanup removes the snapshot. The
 // staged copy costs extra temporary disk space (no byte quota is claimed).
-func snapshotStagedArchive(ctx context.Context, stage *safefs.Stage, rel safefs.RelativePath) (string, func() error, stagedDigest, error) {
+func snapshotStagedArchive(ctx context.Context, stage *safefs.Stage, rel safefs.RelativePath, maxBytes int64) (string, func() error, stagedDigest, error) {
 	noop := func() error { return nil }
 	if stage == nil {
 		return "", noop, stagedDigest{}, &Error{Code: CodeStageUnavailable, Stage: "verify", Message: "the staging handle is missing", ExitCode: -1}
@@ -225,16 +243,23 @@ func snapshotStagedArchive(ctx context.Context, stage *safefs.Stage, rel safefs.
 	}
 	defer f.Close()
 	wantSize := f.Size()
+	if maxBytes > 0 && wantSize > maxBytes {
+		return "", noop, stagedDigest{}, snapshotQuotaError(maxBytes, wantSize)
+	}
 	dir, derr := os.MkdirTemp("", "mygozip-verify-")
 	if derr != nil {
 		return "", noop, stagedDigest{}, &Error{Code: CodeIO, Stage: "verify", Message: "can't create a private verification snapshot directory", ExitCode: -1}
 	}
-	cleanup := func() error { return os.RemoveAll(dir) }
+	cleanup := func() error { return removeSnapshotDir(dir) }
 	dstPath := filepath.Join(dir, "archive")
 	dst, cerr := os.OpenFile(dstPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if cerr != nil {
-		_ = cleanup()
-		return "", noop, stagedDigest{}, &Error{Code: CodeIO, Stage: "verify", Message: "can't create a private verification snapshot", ExitCode: -1}
+		e := &Error{Code: CodeIO, Stage: "verify", Message: "can't create a private verification snapshot", ExitCode: -1}
+		if rerr := cleanup(); rerr != nil {
+			e.CleanupIncomplete = true
+			e.Message = appendCleanupSuffix(e.Message, "; private verification snapshot cleanup failed")
+		}
+		return "", noop, stagedDigest{}, e
 	}
 	hCRC := crc32.NewIEEE()
 	hSHA := sha256.New()
@@ -242,8 +267,12 @@ func snapshotStagedArchive(ctx context.Context, stage *safefs.Stage, rel safefs.
 	var size int64
 	fail := func(msg string) (string, func() error, stagedDigest, error) {
 		_ = dst.Close()
-		_ = cleanup()
-		return "", noop, stagedDigest{}, &Error{Code: CodeIO, Stage: "verify", Message: msg, ExitCode: -1}
+		e := &Error{Code: CodeIO, Stage: "verify", Message: msg, ExitCode: -1}
+		if rerr := cleanup(); rerr != nil {
+			e.CleanupIncomplete = true
+			e.Message = appendCleanupSuffix(e.Message, "; private verification snapshot cleanup failed")
+		}
+		return "", noop, stagedDigest{}, e
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -253,6 +282,15 @@ func snapshotStagedArchive(ctx context.Context, stage *safefs.Stage, rel safefs.
 		}
 		n, rerr := f.Read(buf)
 		if n > 0 {
+			if maxBytes > 0 && (int64(n) > maxBytes || size > maxBytes-int64(n)) {
+				value := size + int64(n)
+				_ = dst.Close()
+				var qerr error = snapshotQuotaError(maxBytes, value)
+				if cerr := cleanup(); cerr != nil {
+					qerr = markCleanupIncomplete(qerr, "; private verification snapshot cleanup failed")
+				}
+				return "", noop, stagedDigest{}, qerr
+			}
 			hCRC.Write(buf[:n])
 			hSHA.Write(buf[:n])
 			if _, werr := dst.Write(buf[:n]); werr != nil {
@@ -268,12 +306,19 @@ func snapshotStagedArchive(ctx context.Context, stage *safefs.Stage, rel safefs.
 		}
 	}
 	if err := dst.Close(); err != nil {
-		_ = cleanup()
-		return "", noop, stagedDigest{}, &Error{Code: CodeIO, Stage: "verify", Message: "can't close the private verification snapshot", ExitCode: -1}
+		e := &Error{Code: CodeIO, Stage: "verify", Message: "can't close the private verification snapshot", ExitCode: -1}
+		if rerr := cleanup(); rerr != nil {
+			e.CleanupIncomplete = true
+			e.Message = appendCleanupSuffix(e.Message, "; private verification snapshot cleanup failed")
+		}
+		return "", noop, stagedDigest{}, e
 	}
 	if size != wantSize {
-		_ = cleanup()
-		return "", noop, stagedDigest{}, verificationError("verify", rel.String(), "the staged archive size changed while it was copied")
+		var verr error = verificationError("verify", rel.String(), "the staged archive size changed while it was copied")
+		if rerr := cleanup(); rerr != nil {
+			verr = markCleanupIncomplete(verr, "; private verification snapshot cleanup failed")
+		}
+		return "", noop, stagedDigest{}, verr
 	}
 	return dstPath, cleanup, stagedDigest{Size: size, CRC32: hCRC.Sum32(), SHA256: hex.EncodeToString(hSHA.Sum(nil))}, nil
 }

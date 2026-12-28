@@ -1,12 +1,21 @@
 package enginehost
 
-import "errors"
+import (
+	"errors"
+
+	"mygozip/internal/resourcebudget"
+)
 
 // inspectPagedFeature is advertised by a worker in its verified manifest
 // protocolFeatures list. Old workers lack it and keep receiving the legacy
 // single-frame inspect request; the host never sends an inspect message an old
 // worker cannot decode.
 const inspectPagedFeature = "inspectPaged"
+
+// errInspectListingQuota is the resident-reader sentinel for an incremental
+// listing meter refusal. It is not a protocol violation: route records the
+// structured quota error and roundTrip cancels cooperatively.
+var errInspectListingQuota = errors.New("inspect listing exceeds the resource budget")
 
 // inspectPageWire is one page of an inspectPaged response. Pointer fields make
 // required protocol fields distinguishable from their zero values.
@@ -33,13 +42,33 @@ type inspectPages struct {
 	nextSeq  uint64
 	terminal bool
 	items    []archiveItemWire
+	meter    *resourcebudget.ListingMeter
+	// quota is the raw resourcebudget refusal for this listing, if any.
+	quota error
 }
 
-func newInspectPages() *inspectPages { return &inspectPages{} }
+func newInspectPages(limits *resourcebudget.ListingLimits) *inspectPages {
+	p := &inspectPages{}
+	if limits == nil {
+		return p
+	}
+	meter, err := resourcebudget.NewListingMeter(*limits)
+	if err != nil {
+		// Invalid limits cannot happen for a validated policy; fail the
+		// listing rather than silently dropping enforcement.
+		p.quota = err
+		return p
+	}
+	p.meter = meter
+	return p
+}
 
 // add validates ordering and count fields and appends one page. Errors are
 // fixed protocol messages and never echo frame values.
 func (p *inspectPages) add(page *inspectPageWire) error {
+	if p.quota != nil {
+		return errInspectListingQuota
+	}
 	if p.terminal {
 		return errors.New("worker sent an inspect page after the terminal page")
 	}
@@ -57,6 +86,12 @@ func (p *inspectPages) add(page *inspectPageWire) error {
 		if it.Size > uint64(maxInt64) || it.PackedSize > uint64(maxInt64) {
 			return errors.New("worker sent an inspect page with an out-of-range entry size")
 		}
+		if p.meter != nil {
+			if err := p.meter.Add(it.Path, it.SymlinkTarget, it.Method); err != nil {
+				p.quota = err
+				return errInspectListingQuota
+			}
+		}
 	}
 	p.items = append(p.items, page.Items...)
 	p.nextSeq++
@@ -68,11 +103,12 @@ func (p *inspectPages) add(page *inspectPageWire) error {
 
 type exchangeOption func(*exchange)
 
-// pagedInspectMode enables strict page handling for one inspect exchange.
-func pagedInspectMode(on bool) exchangeOption {
+// pagedInspectMode enables strict page handling for one inspect exchange and
+// attaches the listing meter limits when non-nil.
+func pagedInspectMode(on bool, limits *resourcebudget.ListingLimits) exchangeOption {
 	return func(e *exchange) {
 		if on {
-			e.pages = newInspectPages()
+			e.pages = newInspectPages(limits)
 		}
 	}
 }

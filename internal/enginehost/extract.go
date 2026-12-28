@@ -29,6 +29,14 @@ func (e *Engine) runExtract(ctx context.Context, plan archive.OperationPlan, opt
 	if ctx.Err() != nil {
 		return canceledRunResult(plan), nil
 	}
+	budget := e.runBudget()
+	ceilings, derr := budget.Extract()
+	if derr != nil {
+		return archive.RunResult{}, &Error{Code: CodeInvalidRequest, Stage: "run", Path: ref.Path, Message: "the configured resource run policy is invalid", ExitCode: -1}
+	}
+	mainLimits := ceilings.Main
+	verifyLimits := ceilings.Verify
+	listingLimits := budget.listingLimitsPtr()
 	batchCtx, batchPrompter := withBatchPrompter(ctx)
 	if batchPrompter != nil {
 		defer batchPrompter.wipe()
@@ -76,7 +84,7 @@ func (e *Engine) runExtract(ctx context.Context, plan archive.OperationPlan, opt
 		if stage == nil {
 			return
 		}
-		cerr := cleanupStage(root, stage)
+		cerr := cleanupStageForRun(root, stage)
 		if cerr == nil {
 			return
 		}
@@ -86,12 +94,7 @@ func (e *Engine) runExtract(ctx context.Context, plan archive.OperationPlan, opt
 			emitPlanWarnings(opts, []archive.Warning{warning})
 			return
 		}
-		var ee *Error
-		if errors.As(err, &ee) && !strings.Contains(ee.Message, "staging cleanup failed") {
-			cp := *ee
-			cp.Message += "; staging cleanup failed"
-			err = &cp
-		}
+		err = markCleanupIncomplete(err, "; staging cleanup failed")
 	}()
 
 	approvedEntries := make([]ApprovedEntry, 0, len(approved))
@@ -122,7 +125,7 @@ func (e *Engine) runExtract(ctx context.Context, plan archive.OperationPlan, opt
 		func() {
 			defer writer.Close()
 			sres, opErr = writer.ExtractApproved(batchCtx, ExtractApprovedInput{
-				Source: src, StageIdentifier: stage.Identity(), Map: approvedEntries,
+				Source: src, StageIdentifier: stage.Identity(), Map: approvedEntries, Limits: &mainLimits,
 			}, progressEmitter(opts))
 		}()
 		emitItemFailures(opts, sres.ItemFailures, ref.Path)
@@ -146,7 +149,7 @@ func (e *Engine) runExtract(ctx context.Context, plan archive.OperationPlan, opt
 		if err := ctx.Err(); err != nil {
 			return writeInterrupted(ctx, plan, err)
 		}
-		publishTree, _, lerr := listAndDigestStagedTree(ctx, stage)
+		publishTree, _, lerr := listAndDigestStagedTree(ctx, stage, listingLimits)
 		if lerr != nil {
 			return writeInterrupted(ctx, plan, lerr)
 		}
@@ -155,10 +158,10 @@ func (e *Engine) runExtract(ctx context.Context, plan archive.OperationPlan, opt
 		if verr != nil {
 			return archive.RunResult{}, verr
 		}
-		if cverr := e.verifyExtractContent(batchCtx, ref, approvedEntries, tree); cverr != nil {
+		if cverr := e.verifyExtractContent(batchCtx, ref, approvedEntries, tree, &verifyLimits, listingLimits); cverr != nil {
 			return writeInterrupted(ctx, plan, cverr)
 		}
-		afterTree, _, aerr := listAndDigestStagedTree(ctx, stage)
+		afterTree, _, aerr := listAndDigestStagedTree(ctx, stage, listingLimits)
 		if aerr != nil {
 			return writeInterrupted(ctx, plan, aerr)
 		}
@@ -256,7 +259,7 @@ func (e *Engine) readSourceIndex(ctx context.Context, ref *archive.ArchiveRef, e
 	if err != nil {
 		return rawListing{}, &Error{Code: CodePlanStale, Stage: "run", Path: paths[0], Message: "plan is stale: the archive source is no longer readable (SourceChanged); re-plan", ExitCode: -1}
 	}
-	raw, ierr := e.client.inspectRaw(ctx, src)
+	raw, ierr := e.client.inspectRawLimited(ctx, src, e.listingLimits())
 	if ierr != nil {
 		return rawListing{}, asEngineError(ierr, "inspect")
 	}
@@ -406,21 +409,37 @@ func writeInterrupted(ctx context.Context, plan archive.OperationPlan, err error
 	if errors.As(err, &ee) && ee != nil {
 		switch ee.Code {
 		case CodeCancelled:
-			return canceledRunResult(plan), nil
+			res := canceledRunResult(plan)
+			if CleanupIncomplete(res, err) {
+				res.Warnings = append(res.Warnings, cleanupWarning())
+			}
+			return res, nil
 		case CodeTimeout:
 			return archive.RunResult{}, ee
 		}
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return archive.RunResult{}, &Error{Code: CodeTimeout, Stage: "run", Path: firstSourcePath(plan), Message: "the operation timed out", ExitCode: -1}
+		e := &Error{Code: CodeTimeout, Stage: "run", Path: firstSourcePath(plan), Message: "the operation timed out", ExitCode: -1}
+		if CleanupIncomplete(archive.RunResult{}, err) {
+			e.CleanupIncomplete = true
+		}
+		return archive.RunResult{}, e
 	}
 	if errors.Is(err, context.Canceled) || ctx.Err() != nil {
-		return canceledRunResult(plan), nil
+		res := canceledRunResult(plan)
+		if CleanupIncomplete(res, err) {
+			res.Warnings = append(res.Warnings, cleanupWarning())
+		}
+		return res, nil
 	}
 	if ee != nil {
 		return archive.RunResult{}, ee
 	}
-	return archive.RunResult{}, &Error{Code: CodeIO, Stage: "run", Path: firstSourcePath(plan), Message: "the operation failed while reading the staged output", ExitCode: -1}
+	e := &Error{Code: CodeIO, Stage: "run", Path: firstSourcePath(plan), Message: "the operation failed while reading the staged output", ExitCode: -1}
+	if CleanupIncomplete(archive.RunResult{}, err) {
+		e.CleanupIncomplete = true
+	}
+	return archive.RunResult{}, e
 }
 
 func commitFailurePath(err error, rootPath string) string {

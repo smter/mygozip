@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"mygozip/internal/archive"
+	"mygozip/internal/resourcebudget"
 	"mygozip/internal/safefs"
 )
 
@@ -66,6 +67,13 @@ type rawListing struct {
 // InspectIndexed but keeps the raw integrity fields (CRC, HasCRC, HasSize) used
 // by the host verification. It adds no new protocol frame and never writes.
 func (c *Client) inspectRaw(ctx context.Context, src FileSource) (rawListing, error) {
+	return c.inspectRawLimited(ctx, src, nil)
+}
+
+// inspectRawLimited is inspectRaw with the policy's listing meter applied.
+// Paged and legacy paths both meter incrementally before assembling the raw
+// and IndexedListing copies; an over-limit listing returns no partial state.
+func (c *Client) inspectRawLimited(ctx context.Context, src FileSource, limits *resourcebudget.ListingLimits) (rawListing, error) {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	if err := c.ready("inspect"); err != nil {
@@ -85,7 +93,7 @@ func (c *Client) inspectRaw(ctx context.Context, src FileSource) (rawListing, er
 	}
 	res, rerr := c.roundTrip(ctx, "inspect", id, true, src.path, nil, func() error {
 		return c.writeJSON(inspectPagedRequest{Type: reqType, ID: id, Path: src.path})
-	}, pagedInspectMode(paged))
+	}, pagedInspectMode(paged, limits))
 	if rerr != nil {
 		return rawListing{}, rerr
 	}
@@ -123,6 +131,9 @@ func (c *Client) inspectRaw(ctx context.Context, src FileSource) (rawListing, er
 	}
 	if t.done.Archive == nil {
 		return rawListing{}, c.protocolFailure("inspect", src.path, "inspect response is missing archive metadata")
+	}
+	if err := meterLegacyListing(limits, t.done.Archive.Items); err != nil {
+		return rawListing{}, quotaErrorFromBudget("inspect", src.path, err)
 	}
 	listing, cerr := collectListing(t.done.Archive)
 	if cerr != nil {
@@ -491,7 +502,11 @@ type expectedCreateEntry struct {
 // buildExpectedCreateTree walks the real create inputs, hashing every regular
 // file, to form the tree the produced archive must contain. Symlink or special
 // inputs are refused explicitly: this build does not verify them for creation.
-func buildExpectedCreateTree(ctx context.Context, inputs []string) (map[string]expectedCreateEntry, *Error) {
+func buildExpectedCreateTree(ctx context.Context, inputs []string, limits *resourcebudget.ListingLimits) (map[string]expectedCreateEntry, *Error) {
+	meter, merr := newListingMeter(limits)
+	if merr != nil {
+		return nil, quotaErrorFromBudget("run", "", merr)
+	}
 	out := make(map[string]expectedCreateEntry)
 	for _, input := range inputs {
 		linfo, lerr := os.Lstat(input)
@@ -504,6 +519,11 @@ func buildExpectedCreateTree(ctx context.Context, inputs []string) (map[string]e
 		base := filepath.Base(input)
 		switch {
 		case linfo.Mode().IsRegular():
+			if meter != nil {
+				if err := meter.Add(base, "", ""); err != nil {
+					return nil, quotaErrorFromBudget("run", input, err)
+				}
+			}
 			digest, herr := hashInputFile(ctx, input, linfo)
 			if herr != nil {
 				return nil, herr
@@ -512,10 +532,15 @@ func buildExpectedCreateTree(ctx context.Context, inputs []string) (map[string]e
 				return nil, aerr
 			}
 		case linfo.IsDir():
+			if meter != nil {
+				if err := meter.Add(base, "", ""); err != nil {
+					return nil, quotaErrorFromBudget("run", input, err)
+				}
+			}
 			if aerr := addExpectedCreateEntry(out, base, true, stagedDigest{}, ""); aerr != nil {
 				return nil, aerr
 			}
-			if werr := walkCreateInput(ctx, out, input, base); werr != nil {
+			if werr := walkCreateInput(ctx, out, input, base, meter); werr != nil {
 				return nil, werr
 			}
 			after, aerr := os.Lstat(input)
@@ -540,7 +565,7 @@ func addExpectedCreateEntry(out map[string]expectedCreateEntry, path string, dir
 	return nil
 }
 
-func walkCreateInput(ctx context.Context, out map[string]expectedCreateEntry, root, base string) *Error {
+func walkCreateInput(ctx context.Context, out map[string]expectedCreateEntry, root, base string, meter *resourcebudget.ListingMeter) *Error {
 	walkErr := filepath.WalkDir(root, func(p string, d os.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
@@ -558,6 +583,11 @@ func walkCreateInput(ctx context.Context, out map[string]expectedCreateEntry, ro
 		arcPath := base + "/" + filepath.ToSlash(rel)
 		if d.Type()&os.ModeSymlink != 0 {
 			return &Error{Code: CodeUnsupported, Stage: "verify", Path: p, Message: "creating an archive from symbolic-link inputs is not verified in this build", ExitCode: -1}
+		}
+		if meter != nil {
+			if err := meter.Add(arcPath, "", ""); err != nil {
+				return quotaErrorFromBudget("run", p, err)
+			}
 		}
 		if d.IsDir() {
 			if aerr := addExpectedCreateEntry(out, arcPath, true, stagedDigest{}, ""); aerr != nil {
@@ -846,7 +876,7 @@ func checkVerificationExtractReceipt(receipt *StageReceipt, stageID safefs.FileI
 // decoding the actual source or produced archive, never from the stage that
 // may be published. The private root is removed before this returns, and a
 // cleanup failure is reported rather than hidden.
-func (e *Engine) decodeToPrivateStage(ctx context.Context, src FileSource, entries []ApprovedEntry) (tree *stagedTree, err error) {
+func (e *Engine) decodeToPrivateStage(ctx context.Context, src FileSource, entries []ApprovedEntry, verifyLimit *StageLimits, listingLimits *resourcebudget.ListingLimits) (tree *stagedTree, err error) {
 	pv, oerr := openPrivateVerifyRoot()
 	if oerr != nil {
 		return nil, oerr
@@ -855,10 +885,8 @@ func (e *Engine) decodeToPrivateStage(ctx context.Context, src FileSource, entri
 		if cerr := pv.cleanup(); cerr != nil {
 			if err == nil {
 				err = cerr
-			} else if ee, ok := err.(*Error); ok {
-				cp := *ee
-				cp.Message += "; private verification cleanup failed"
-				err = &cp
+			} else {
+				err = markCleanupIncomplete(err, "; private verification cleanup failed")
 			}
 		}
 	}()
@@ -871,7 +899,7 @@ func (e *Engine) decodeToPrivateStage(ctx context.Context, src FileSource, entri
 	func() {
 		defer writer.Close()
 		sres, opErr = writer.ExtractApproved(ctx, ExtractApprovedInput{
-			Source: src, StageIdentifier: pv.stage.Identity(), Map: entries,
+			Source: src, StageIdentifier: pv.stage.Identity(), Map: entries, Limits: verifyLimit,
 		}, nil)
 	}()
 	if opErr != nil {
@@ -889,7 +917,7 @@ func (e *Engine) decodeToPrivateStage(ctx context.Context, src FileSource, entri
 	if cerr := ctx.Err(); cerr != nil {
 		return nil, cerr
 	}
-	decoded, _, lerr := listAndDigestStagedTree(ctx, pv.stage)
+	decoded, _, lerr := listAndDigestStagedTree(ctx, pv.stage, listingLimits)
 	if lerr != nil {
 		return nil, lerr
 	}
@@ -962,7 +990,7 @@ func compareDecodedExtract(decoded, publish *stagedTree) *Error {
 // archive into a private verification stage and requires the captured publish
 // stage to match that decode by kind, link target, size and SHA-256. Entries
 // without a per-entry CRC get the same content binding as any other entry.
-func (e *Engine) verifyExtractContent(ctx context.Context, ref *archive.ArchiveRef, entries []ApprovedEntry, publish *stagedTree) error {
+func (e *Engine) verifyExtractContent(ctx context.Context, ref *archive.ArchiveRef, entries []ApprovedEntry, publish *stagedTree, verifyLimit *StageLimits, listingLimits *resourcebudget.ListingLimits) error {
 	sourcePath := ref.Path
 	if len(ref.Volumes) > 0 {
 		sourcePath = ref.Volumes[0]
@@ -971,7 +999,7 @@ func (e *Engine) verifyExtractContent(ctx context.Context, ref *archive.ArchiveR
 	if ferr != nil {
 		return &Error{Code: CodePlanStale, Stage: "run", Path: sourcePath, Message: "plan is stale: the archive source is no longer readable (SourceChanged); re-plan", ExitCode: -1}
 	}
-	decoded, derr := e.decodeToPrivateStage(ctx, src, entries)
+	decoded, derr := e.decodeToPrivateStage(ctx, src, entries, verifyLimit, listingLimits)
 	if derr != nil {
 		return derr
 	}
@@ -1037,7 +1065,7 @@ func compareCreatedContent(expected map[string]expectedCreateEntry, decoded *sta
 // into a private verification stage and requires the decoded entries to equal
 // the actual input tree. The expected hashes come from the real input files,
 // not from the archive snapshot.
-func (e *Engine) verifyCreatedContent(ctx context.Context, snapshotPath string, raw rawListing, expected map[string]expectedCreateEntry, finalPath string) error {
+func (e *Engine) verifyCreatedContent(ctx context.Context, snapshotPath string, raw rawListing, expected map[string]expectedCreateEntry, finalPath string, verifyLimit *StageLimits, listingLimits *resourcebudget.ListingLimits) error {
 	entries, eerr := approvedEntriesFromRaw(raw)
 	if eerr != nil {
 		return eerr
@@ -1049,7 +1077,7 @@ func (e *Engine) verifyCreatedContent(ctx context.Context, snapshotPath string, 
 	if ferr != nil {
 		return redactPrivatePath(&Error{Code: CodeIO, Stage: "verify", Path: finalPath, Message: "the private verification snapshot is unavailable", ExitCode: -1}, snapshotPath, finalPath)
 	}
-	decoded, derr := e.decodeToPrivateStage(ctx, src, entries)
+	decoded, derr := e.decodeToPrivateStage(ctx, src, entries, verifyLimit, listingLimits)
 	if derr != nil {
 		return redactPrivatePath(derr, snapshotPath, finalPath)
 	}

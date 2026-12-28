@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"mygozip/internal/archive"
+	"mygozip/internal/resourcebudget"
 	"mygozip/internal/safefs"
 )
 
@@ -106,6 +107,11 @@ type exchange struct {
 	progress *Progress
 	term     *terminal
 	pages    *inspectPages
+	// quota is set by the resident reader when an incremental inspect listing
+	// meter refuses an entry. The request keeps consuming frames until its
+	// terminal result (or the cancel grace kills the worker), but roundTrip
+	// returns this structured quota error and never a partial listing.
+	quota *Error
 
 	answered atomic.Bool
 }
@@ -189,6 +195,21 @@ func (e *exchange) failureSnapshot() []ItemFailure {
 		return nil
 	}
 	return append([]ItemFailure(nil), e.failures...)
+}
+
+func (e *exchange) setQuota(err *Error) {
+	e.mu.Lock()
+	if e.quota == nil {
+		e.quota = err
+	}
+	e.mu.Unlock()
+	e.signal()
+}
+
+func (e *exchange) quotaError() *Error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.quota
 }
 
 type roundResult struct {
@@ -285,7 +306,11 @@ type Client struct {
 	// fixed after Hello. It gates whether InspectIndexed may send the additive
 	// inspectPaged request instead of the legacy single-frame inspect request.
 	inspectPaged bool
-	nextSeq      uint64
+	// stageLimits comes from the verified manifest protocolFeatures and is
+	// fixed after Hello. It is required before any staged write request may
+	// carry a limits field; inspectPaged or updateToStage never imply it.
+	stageLimits bool
+	nextSeq     uint64
 
 	closeOnce   sync.Once
 	closed      atomic.Bool
@@ -489,6 +514,7 @@ func (c *Client) roundTrip(ctx context.Context, kind string, id uint64, allowPro
 	}
 	var abort *Error
 	var cancelKind error
+	var quotaErr *Error
 	cancelRequested := false
 	var grace <-chan time.Time
 	beginCancel := func() {
@@ -501,6 +527,12 @@ func (c *Client) roundTrip(ctx context.Context, kind string, id uint64, allowPro
 		grace = time.After(c.cancelGrace)
 	}
 	for {
+		if quotaErr == nil && !cancelRequested {
+			if q := ex.quotaError(); q != nil {
+				quotaErr = q
+				beginCancel()
+			}
+		}
 		for {
 			pe, ok := ex.popPrompt()
 			if !ok {
@@ -546,6 +578,9 @@ func (c *Client) roundTrip(ctx context.Context, kind string, id uint64, allowPro
 			beginCancel()
 		}
 		if t := ex.terminal(); t != nil {
+			if quotaErr != nil {
+				return nil, quotaErr
+			}
 			if abort != nil {
 				return nil, abort
 			}
@@ -563,6 +598,11 @@ func (c *Client) roundTrip(ctx context.Context, kind string, id uint64, allowPro
 				continue
 			case <-grace:
 				c.killAndWait()
+				if quotaErr != nil {
+					quotaErr.Killed = true
+					quotaErr.Message += "; the worker did not stop within the cancel grace and was killed"
+					return nil, quotaErr
+				}
 				if abort != nil {
 					abort.Killed = true
 					return nil, abort
@@ -719,6 +759,11 @@ func (c *Client) route(fr *inboundFrame) {
 		c.protocolFailure(ex.kind, ex.path, "worker sent a frame after its terminal result")
 		return
 	}
+	if ex.quotaError() != nil && fr.kind == frameInspectPage {
+		// After the incremental listing meter refused an entry, late pages are
+		// dropped until the worker's cancelled/done terminal frame arrives.
+		return
+	}
 	switch fr.kind {
 	case frameHelloAck:
 		if ex.kind != "hello" {
@@ -774,6 +819,10 @@ func (c *Client) route(fr *inboundFrame) {
 			return
 		}
 		if err := ex.pages.add(fr.page); err != nil {
+			if errors.Is(err, errInspectListingQuota) {
+				ex.setQuota(quotaErrorFromBudget(ex.kind, ex.path, ex.pages.quota))
+				return
+			}
 			c.protocolFailure(ex.kind, ex.path, err.Error())
 			return
 		}
@@ -1069,6 +1118,17 @@ func (c *Client) CapabilitiesRaw(ctx context.Context) (RawCapabilities, error) {
 // assembled completely; an older worker without the feature keeps the legacy
 // single done frame, which still fails honestly above the frame limit.
 func (c *Client) InspectIndexed(ctx context.Context, src FileSource, hint archive.Format) (IndexedListing, error) {
+	return c.inspectIndexedLimited(ctx, src, hint, nil)
+}
+
+// inspectIndexedLimited is the resource-bounded inspect path used by Engine.
+// limits is the verified policy's listing entry/estimate limit; nil keeps the
+// explicit low-level legacy unlimited behavior for direct Client callers.
+// Paged responses are metered item by item as pages arrive and a refusal
+// cooperatively cancels the worker without returning a partial listing. A
+// legacy single-frame response is fully unmarshaled (bounded by MaxFrameBytes)
+// and then metered before any IndexedListing is assembled.
+func (c *Client) inspectIndexedLimited(ctx context.Context, src FileSource, hint archive.Format, limits *resourcebudget.ListingLimits) (IndexedListing, error) {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	if err := c.ready("inspect"); err != nil {
@@ -1091,7 +1151,7 @@ func (c *Client) InspectIndexed(ctx context.Context, src FileSource, hint archiv
 	}
 	res, rerr := c.roundTrip(ctx, "inspect", id, true, src.path, nil, func() error {
 		return c.writeJSON(inspectPagedRequest{Type: reqType, ID: id, Path: src.path})
-	}, pagedInspectMode(paged))
+	}, pagedInspectMode(paged, limits))
 	if rerr != nil {
 		return IndexedListing{}, rerr
 	}
@@ -1117,6 +1177,9 @@ func (c *Client) InspectIndexed(ctx context.Context, src FileSource, hint archiv
 	}
 	if t.done.Archive == nil {
 		return IndexedListing{}, c.protocolFailure("inspect", src.path, "inspect response is missing archive metadata")
+	}
+	if err := meterLegacyListing(limits, t.done.Archive.Items); err != nil {
+		return IndexedListing{}, quotaErrorFromBudget("inspect", src.path, err)
 	}
 	listing, cerr := collectListing(t.done.Archive)
 	if cerr != nil {
@@ -1548,6 +1611,7 @@ func (c *Client) validateHandshake(ack *helloAckWire) (EngineManifest, *Error) {
 		artifacts[rel] = ArtifactInfo{SHA256: art.SHA256, Bytes: art.Bytes}
 	}
 	c.inspectPaged = supportsInspectPaged(m.ProtocolFeatures)
+	c.stageLimits = supportsStageLimitsFeature(m.ProtocolFeatures)
 	return EngineManifest{
 		Protocol:   *ack.Protocol,
 		ABIVersion: *ack.ABIVersion,

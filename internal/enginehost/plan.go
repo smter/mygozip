@@ -301,7 +301,7 @@ func (e *Engine) planTest(ctx context.Context, req archive.Request, overwrite ar
 	if rerr != nil {
 		return archive.OperationPlan{}, rerr
 	}
-	listing, err := e.client.InspectIndexed(ctx, src, "")
+	listing, err := e.client.inspectIndexedLimited(ctx, src, "", e.listingLimits())
 	if err != nil {
 		return archive.OperationPlan{}, err
 	}
@@ -341,7 +341,7 @@ func (e *Engine) planExtract(ctx context.Context, req archive.Request, overwrite
 	if rerr != nil {
 		return archive.OperationPlan{}, rerr
 	}
-	listing, err := e.client.InspectIndexed(ctx, src, "")
+	listing, err := e.client.inspectIndexedLimited(ctx, src, "", e.listingLimits())
 	if err != nil {
 		return archive.OperationPlan{}, err
 	}

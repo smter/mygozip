@@ -347,6 +347,62 @@ func TestInspectPagedUnsupportedBackendAndFeatureGate(t *testing.T) {
 	}
 }
 
+type stageExtractOnlyBackend struct{ nonStreamBackend }
+
+func (stageExtractOnlyBackend) extractApproved(string, []uint32, Bridge, OutputBridge) (Result, error) {
+	return Result{}, nil
+}
+
+type stageCreateOnlyBackend struct{ nonStreamBackend }
+
+func (stageCreateOnlyBackend) createToStage(string, CreateOptions, Bridge, OutputBridge) (Result, error) {
+	return Result{}, nil
+}
+
+type stageBothBackend struct{ nonStreamBackend }
+
+func (stageBothBackend) extractApproved(string, []uint32, Bridge, OutputBridge) (Result, error) {
+	return Result{}, nil
+}
+
+func (stageBothBackend) createToStage(string, CreateOptions, Bridge, OutputBridge) (Result, error) {
+	return Result{}, nil
+}
+
+// TestStageLimitsFeatureFollowsActualStageSeams guards the additive
+// stageLimits negotiation: only a backend whose real extract and create paths
+// apply the stage ledger may advertise it. A read-only or partial backend does
+// not claim the field, and the protocol feature never follows inspectPaged or
+// updateToStage alone.
+func TestStageLimitsFeatureFollowsActualStageSeams(t *testing.T) {
+	base := platformBackend
+	defer func() { platformBackend = base }()
+	cases := []struct {
+		name    string
+		backend nativeBackend
+		want    bool
+	}{
+		{"read-only", nonStreamBackend{}, false},
+		{"extract-only", stageExtractOnlyBackend{}, false},
+		{"create-only", stageCreateOnlyBackend{}, false},
+		{"extract-and-create", stageBothBackend{}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			platformBackend = tc.backend
+			has := false
+			for _, f := range protocolFeatures() {
+				if f == stageLimitsFeature {
+					has = true
+				}
+			}
+			if has != tc.want {
+				t.Fatalf("protocolFeatures = %v, stageLimits present = %v, want %v", protocolFeatures(), has, tc.want)
+			}
+		})
+	}
+}
+
 type blockingWriteCloser struct {
 	mu      sync.Mutex
 	buf     bytes.Buffer

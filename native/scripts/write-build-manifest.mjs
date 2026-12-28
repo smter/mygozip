@@ -45,6 +45,31 @@ function countFiles(dir) {
   return count;
 }
 
+function hashTree(dir) {
+  const hash = crypto.createHash('sha256');
+  function walk(current, rel) {
+    const entries = fs.readdirSync(current, { withFileTypes: true })
+      .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    for (const entry of entries) {
+      if (entry.name === '.git') continue;
+      const full = path.join(current, entry.name);
+      const name = rel ? rel + '/' + entry.name : entry.name;
+      if (entry.isDirectory()) walk(full, name);
+      else if (entry.isFile()) {
+        hash.update(name + '\0');
+        hash.update(fs.readFileSync(full));
+        hash.update('\0');
+      }
+    }
+  }
+  walk(dir, '');
+  return hash.digest('hex');
+}
+
+function supportSource(srcDir, rel) {
+  return { file: rel, sha256: sha256File(path.join(srcDir, rel)) };
+}
+
 const args = parseArgs(process.argv.slice(2));
 for (const key of ['native', 'work', 'out']) {
   if (!args[key]) throw new Error('missing --' + key);
@@ -85,11 +110,19 @@ const licensesDir = path.join(outDir, 'licenses');
 fs.mkdirSync(licensesDir, { recursive: true });
 const nanazipLicense = path.join(licensesDir, 'NanaZip-License.md');
 const mileLicense = path.join(licensesDir, 'Mile.Mobility-License.md');
+const noticeLicense = path.join(licensesDir, 'NOTICE.md');
 fs.copyFileSync(path.join(srcDir, 'License.md'), nanazipLicense);
 fs.copyFileSync(path.join(depsDir, 'Mile.Mobility', 'License.md'), mileLicense);
+fs.copyFileSync(path.join(nativeDir, 'manifest', 'NOTICE.md'), noticeLicense);
 
 const artifacts = {};
-for (const rel of ['bin/engine-worker', 'bin/NanaZip.Core.so', 'bin/engine-probe', 'lib/libNanaZipEngine.a']) {
+for (const rel of [
+  'bin/engine-worker',
+  'bin/NanaZip.Core.so',
+  'bin/NanaZip.ZS.Codecs.so',
+  'bin/engine-probe',
+  'lib/libNanaZipEngine.a',
+]) {
   const full = path.join(outDir, rel);
   const st = fs.statSync(full);
   artifacts[rel] = { sha256: sha256File(full), bytes: st.size };
@@ -128,13 +161,49 @@ const build = {
     minMacOS: '11.0',
     optimization: '-O2 -DNDEBUG',
     coreDefines: ['Z7_EXTERNAL_CODECS', 'SIS_SCRIPT', 'ZSTD_MULTITHREAD', 'ZSTD_LEGACY_SUPPORT'],
-    link: 'libNanaZipEngine.a linked into Go cgo worker; NanaZip.Core.so loaded at runtime',
-    notBuilt: ['NanaZip.Codecs', 'NanaZip.ZS.Codecs', 'NanaZip.Universal console front end'],
+    zsCodecsDefines: ['ZSTD_LEGACY_SUPPORT', 'ZSTD_MULTITHREAD'],
+    link: 'libNanaZipEngine.a linked into Go cgo worker; NanaZip.ZS.Codecs.so and NanaZip.Core.so loaded at runtime',
+    notBuilt: ['NanaZip.Codecs', 'NanaZip.Universal console front end'],
+  },
+  modules: {
+    core: {
+      artifact: 'bin/NanaZip.Core.so',
+      sourceDir: 'NanaZip.Core',
+      sourceTreeSha256: hashTree(path.join(srcDir, 'NanaZip.Core')),
+      license: 'licenses/NanaZip-License.md',
+    },
+    zsCodecs: {
+      artifact: 'bin/NanaZip.ZS.Codecs.so',
+      sourceDir: 'NanaZip.ZS.Codecs',
+      sourceTreeSha256: hashTree(path.join(srcDir, 'NanaZip.ZS.Codecs')),
+      supportSources: [
+        'NanaZip.Core/SevenZip/CPP/Common/MyWindows.cpp',
+        'NanaZip.Core/SevenZip/CPP/Common/StringConvert.cpp',
+        'NanaZip.Core/SevenZip/CPP/Common/UTFConvert.cpp',
+        'NanaZip.Codecs/LZ4/lz4.c',
+        'NanaZip.Codecs/LZ4/lz4frame.c',
+        'NanaZip.Codecs/LZ4/lz4hc.c',
+        'NanaZip.Codecs/xxHash/xxhash.c',
+        'NanaZip.Codecs/Zstandard/compress/hist.c',
+      ].map((rel) => supportSource(srcDir, rel)),
+      license: 'licenses/NanaZip-License.md',
+      thirdParty: [
+        { component: 'Brotli', license: 'MIT' },
+        { component: 'Kanzi', license: 'Apache-2.0' },
+        { component: 'Lizard', license: 'BSD-2-Clause' },
+        { component: 'LZ5', license: 'BSD-2-Clause' },
+        { component: 'LZ4', license: 'BSD-2-Clause' },
+        { component: 'xxHash', license: 'BSD-2-Clause' },
+        { component: 'Zstandard (hist.c only)', license: 'BSD-3-Clause or GPLv2' },
+        { component: '7-Zip (NanaZip.ZS.Codecs/SevenZip)', license: '7-Zip License' },
+      ],
+    },
   },
   artifacts,
   licenses: {
     nanazip: { path: 'licenses/NanaZip-License.md', sha256: sha256File(nanazipLicense) },
     mileMobility: { path: 'licenses/Mile.Mobility-License.md', sha256: sha256File(mileLicense) },
+    notice: { path: 'licenses/NOTICE.md', sha256: sha256File(noticeLicense) },
   },
   capabilities,
   scopeNotes: source.scopeNotes,

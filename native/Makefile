@@ -46,6 +46,23 @@ LIBS_DEFS := -DZSTD_MULTITHREAD -DZSTD_LEGACY_SUPPORT -DZSTD_DISABLE_ASM
 CORE_OBJS := $(call objs,core,$(CORE_SRCS)) $(call objs,libs,$(LIBS_SRCS)) $(OUT)/core/shim/K7Base.cpp.o
 CORE_DEFS := -DZ7_EXTERNAL_CODECS -DNSIS_SCRIPT -DZSTD_MULTITHREAD -DZSTD_LEGACY_SUPPORT $(LIBS_INC)
 
+# NanaZip.ZS.Codecs is a separate 7-Zip codec module on Windows; on macOS it is
+# built as NanaZip.ZS.Codecs.so and loaded by the same loader. Its sources use
+# the POSIX MyWindows/StringConvert/UTFConvert implementations from the
+# patched Core tree, plus the LZ4/xxHash/Zstd-hist objects from the Codecs
+# tree because upstream ZS links NanaZip.Codecs.lib for those symbols.
+ZS_DIR := $(SRC)/NanaZip.ZS.Codecs
+ZS_SRCS := $(call vcx,$(ZS_DIR)/NanaZip.ZS.Codecs.vcxproj)
+ZS_INC := -I$(ZS_DIR) -I$(ZS_DIR)/Brotli/include -I$(ZS_DIR)/Lizard -I$(ZS_DIR)/LZ5 \
+    -I$(LIBS_DIR) -I$(LIBS_DIR)/Zstandard -I$(LIBS_DIR)/LZ4 -I$(LIBS_DIR)/xxHash \
+    -I$(CORE_DIR)/SevenZip/CPP/Common
+ZS_DEFS := -DZSTD_LEGACY_SUPPORT -DZSTD_MULTITHREAD
+ZS_OBJS := $(call objs,zs,$(ZS_SRCS))
+ZS_SUPPORT_OBJS := $(OUT)/zs-support/MyWindows.cpp.o \
+    $(OUT)/zs-support/StringConvert.cpp.o $(OUT)/zs-support/UTFConvert.cpp.o \
+    $(OUT)/zs-support/lz4.o $(OUT)/zs-support/lz4frame.o $(OUT)/zs-support/lz4hc.o \
+    $(OUT)/zs-support/xxhash.o $(OUT)/zs-support/hist.o
+
 BIN := $(OUT)/bin
 
 # The worker links the front end's objects minus the console UI, plus a C
@@ -60,7 +77,7 @@ $(VERSION_H): $(SRC)/NanaZip.Project/NanaZip.Project.Version.props $(NATIVE)/gen
 	@mkdir -p $(@D)
 	sh $(NATIVE)/gen-version.sh $< > $@
 
-all: $(BIN)/NanaZip.Core.so $(ENGINE_LIB) $(BIN)/engine-probe
+all: $(BIN)/NanaZip.Core.so $(BIN)/NanaZip.ZS.Codecs.so $(ENGINE_LIB) $(BIN)/engine-probe
 
 $(BIN)/engine-probe: $(NATIVE)/engine/test/engine-probe.c $(NATIVE)/engine/NanaZipEngine.h $(ENGINE_LIB)
 	@mkdir -p $(@D)
@@ -80,6 +97,11 @@ $(BIN)/NanaZip.Core.so: $(CORE_OBJS)
 	@mkdir -p $(@D)
 	@echo link $@
 	@$(CXX) $(ARCH) -shared -o $@ $^ -lpthread -ldl
+
+$(BIN)/NanaZip.ZS.Codecs.so: $(ZS_OBJS) $(ZS_SUPPORT_OBJS)
+	@mkdir -p $(@D)
+	@echo link $@
+	@$(CXX) $(ARCH) -shared -Wl,-install_name,@loader_path/NanaZip.ZS.Codecs.so -o $@ $^ -lpthread -ldl
 
 $(OUT)/console/shim/%.cpp.o: $(SHIM)/%.cpp
 	@mkdir -p $(@D)
@@ -102,11 +124,37 @@ $(OUT)/core/%.c.o: $(CORE_DIR)/%.c
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(CORE_DEFS) -c $< -o $@
 
+$(OUT)/zs/%.cpp.o: $(ZS_DIR)/%.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(ZS_DEFS) $(ZS_INC) -c $< -o $@
+$(OUT)/zs/%.c.o: $(ZS_DIR)/%.c
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(ZS_DEFS) $(ZS_INC) -c $< -o $@
+
+$(OUT)/zs-support/%.cpp.o: $(CORE_DIR)/SevenZip/CPP/Common/%.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -I$(CORE_DIR)/SevenZip/CPP -I$(CORE_DIR)/SevenZip/CPP/Common -c $< -o $@
+$(OUT)/zs-support/lz4.o: $(LIBS_DIR)/LZ4/lz4.c
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(LIBS_DEFS) $(LIBS_INC) -c $< -o $@
+$(OUT)/zs-support/lz4frame.o: $(LIBS_DIR)/LZ4/lz4frame.c
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(LIBS_DEFS) $(LIBS_INC) -c $< -o $@
+$(OUT)/zs-support/lz4hc.o: $(LIBS_DIR)/LZ4/lz4hc.c
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(LIBS_DEFS) $(LIBS_INC) -c $< -o $@
+$(OUT)/zs-support/xxhash.o: $(LIBS_DIR)/xxHash/xxhash.c
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(LIBS_DEFS) $(LIBS_INC) -c $< -o $@
+$(OUT)/zs-support/hist.o: $(LIBS_DIR)/Zstandard/compress/hist.c
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(LIBS_DEFS) $(LIBS_INC) -I$(LIBS_DIR)/Zstandard/compress -I$(LIBS_DIR)/Zstandard/common -c $< -o $@
+
 $(OUT)/libs/%.c.o: $(LIBS_DIR)/%.c
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(LIBS_DEFS) $(LIBS_INC) -c $< -o $@
 
--include $(patsubst %.o,%.d,$(CON_OBJS) $(CORE_OBJS) $(ENGINE_OBJS))
+-include $(patsubst %.o,%.d,$(CON_OBJS) $(CORE_OBJS) $(ENGINE_OBJS) $(ZS_OBJS) $(ZS_SUPPORT_OBJS))
 
 clean:
 	rm -rf $(OUT)

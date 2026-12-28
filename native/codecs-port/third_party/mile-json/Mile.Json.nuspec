@@ -1,0 +1,15 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd">
+  <metadata>
+    <id>Mile.Json</id>
+    <version>1.0.1057</version>
+    <authors>Kenji Mouri</authors>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <license type="file">License.md</license>
+    <licenseUrl>https://aka.ms/deprecateLicenseUrl</licenseUrl>
+    <readme>ReadMe.md</readme>
+    <projectUrl>https://github.com/ProjectMile/Mile.Json</projectUrl>
+    <description>The NuGet source code integration package version of JSON for Modern C++ with some utility functions</description>
+    <repository type="git" url="https://github.com/ProjectMile/Mile.Json.git" />
+  </metadata>
+</package>

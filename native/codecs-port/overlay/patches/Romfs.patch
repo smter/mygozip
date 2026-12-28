@@ -1,0 +1,190 @@
+--- NanaZip.Codecs.Archive.Romfs.cpp
++++ NanaZip.Codecs.Archive.Romfs.cpp
+@@ -202,6 +202,17 @@
+                 RomfsFilePathInformation Information;
+                 Information.Inode = Offset;
+ 
++                // Every inode and every name must fit in the declared
++                // filesystem size. A short read is corruption, not the end of
++                // the directory chain.
++                if ((Offset & 0xFU) ||
++                    Offset >= this->m_FullSize ||
++                    this->m_FullSize - Offset <
++                        offsetof(RomfsFileHeader, FileName))
++                {
++                    return HRESULT_FROM_WIN32(ERROR_FILE_CORRUPT);
++                }
++
+                 if (m_VisitedOffsets.size() >= g_RomfsMaximumEntries)
+                 {
+                     // Too many files, softly bail out.
+@@ -222,7 +233,7 @@
+                     &FileHeaderBuffer[0],
+                     sizeof(FileHeaderBuffer))))
+                 {
+-                    break;
++                    return HRESULT_FROM_WIN32(ERROR_FILE_CORRUPT);
+                 }
+                 Offset += offsetof(RomfsFileHeader, FileName);
+ 
+@@ -235,23 +246,91 @@
+                     NextOffsetAndType & RomfsFileType::Mask);
+                 Information.Size = this->ReadUInt32(
+                     &FileHeaderBuffer[offsetof(RomfsFileHeader, Size)]);
+-                std::string FileName = std::string(
+-                    m_FullSize - Offset < g_RomfsMaximumPathLength
+-                    ? m_FullSize - Offset
+-                    : g_RomfsMaximumPathLength,
+-                    '\0');
++
++                if (Offset >= this->m_FullSize)
++                {
++                    return HRESULT_FROM_WIN32(ERROR_FILE_CORRUPT);
++                }
++                std::size_t NameCapacity = (std::min)(
++                    static_cast<std::size_t>(this->m_FullSize - Offset),
++                    g_RomfsMaximumPathLength);
++                std::string NameBytes(NameCapacity, '\0');
+                 if (FAILED(this->ReadFileStream(
+                     Offset,
+-                    &FileName[0],
+-                    FileName.size())))
++                    &NameBytes[0],
++                    NameBytes.size())))
+                 {
+-                    break;
+-                }
+-                FileName.resize(std::strlen(FileName.c_str()));
++                    return HRESULT_FROM_WIN32(ERROR_FILE_CORRUPT);
++                }
++                auto NameEnd = NameBytes.find('\0');
++                if (NameEnd == std::string::npos)
++                {
++                    return HRESULT_FROM_WIN32(ERROR_FILE_CORRUPT);
++                }
++                std::string FileName = NameBytes.substr(0, NameEnd);
++                if (FileName.empty())
++                {
++                    return HRESULT_FROM_WIN32(ERROR_FILE_CORRUPT);
++                }
++                std::uint64_t NameBytesCount =
++                    static_cast<std::uint64_t>(FileName.size()) + 1U;
++                if (NameBytesCount > this->m_FullSize - Offset)
++                {
++                    return HRESULT_FROM_WIN32(ERROR_FILE_CORRUPT);
++                }
+                 Offset += this->GetAlignedSize(
+-                    static_cast<std::uint32_t>(FileName.size()) + 1,
++                    static_cast<std::uint32_t>(NameBytesCount),
+                     16);
++                if (Offset > this->m_FullSize)
++                {
++                    return HRESULT_FROM_WIN32(ERROR_FILE_CORRUPT);
++                }
+ 
++                if (NextOffset &&
++                    (NextOffset < Offset ||
++                     NextOffset > this->m_FullSize ||
++                     (NextOffset & 0xFU) ||
++                     this->m_FullSize - NextOffset <
++                         offsetof(RomfsFileHeader, FileName)))
++                {
++                    return HRESULT_FROM_WIN32(ERROR_FILE_CORRUPT);
++                }
++
++                if (RomfsFileType::Directory == Information.Type)
++                {
++                    // Non-dot directory content is another chain of inodes;
++                    // it must have room inside the declared image. Dot entries
++                    // describe the directory itself and carry no content.
++                    if (FileName != "." && FileName != ".." &&
++                        (Offset >= this->m_FullSize ||
++                         this->m_FullSize - Offset <
++                             offsetof(RomfsFileHeader, FileName)))
++                    {
++                        return HRESULT_FROM_WIN32(ERROR_FILE_CORRUPT);
++                    }
++                }
++                else if (RomfsFileType::HardLink == Information.Type)
++                {
++                    std::uint32_t Link = this->ReadUInt32(&FileHeaderBuffer[
++                        offsetof(RomfsFileHeader, SpecInfo)]);
++                    if (!Link ||
++                        Link > this->m_FullSize ||
++                        this->m_FullSize - Link <
++                            offsetof(RomfsFileHeader, FileName) ||
++                        (Link & 0xFU))
++                    {
++                        return HRESULT_FROM_WIN32(ERROR_FILE_CORRUPT);
++                    }
++                }
++                else
++                {
++                    // File payload must be wholly inside the declared image.
++                    if (Information.Size > this->m_FullSize - Offset)
++                    {
++                        return HRESULT_FROM_WIN32(ERROR_FILE_CORRUPT);
++                    }
++                }
++
+                 if ("." != FileName && ".." != FileName)
+                 {
+                     Information.Offset = Offset;
+@@ -380,6 +459,14 @@
+ 
+                 this->m_FullSize = this->ReadUInt32(
+                     &HeaderBuffer[offsetof(RomfsHeader, FullSize)]);
++                // A truncated image whose declared size exceeds the bytes
++                // actually present must not be silently accepted with an
++                // empty-path item; it is corrupt.
++                if (this->m_FullSize < MinimumHeaderSize ||
++                    this->m_FullSize > BundleSize)
++                {
++                    break;
++                }
+                 this->m_VolumeName = std::string(
+                     static_cast<std::size_t>(
+                         BundleSize - Offset < g_RomfsMaximumPathLength
+@@ -398,6 +485,16 @@
+                 Offset += this->GetAlignedSize(
+                     static_cast<std::uint32_t>(this->m_VolumeName.size()) + 1,
+                     16);
++
++                // The root inode must be aligned and have room for a full
++                // file header inside the declared filesystem size.
++                if (Offset >= this->m_FullSize ||
++                    (Offset & 0xFU) ||
++                    this->m_FullSize - Offset <
++                        offsetof(RomfsFileHeader, FileName))
++                {
++                    break;
++                }
+ 
+                 std::uint64_t TotalFiles = 0;
+                 std::uint64_t TotalBytes = BundleSize;
+@@ -669,6 +766,11 @@
+                 }
+                 if (!OutputStream)
+                 {
++                    // Keep the extract-callback lifecycle paired: the engine
++                    // creates directories in SetOperationResult after
++                    // GetStream returned no stream.
++                    ExtractCallback->SetOperationResult(
++                        SevenZipExtractOperationResultSuccess);
+                     continue;
+                 }
+ 
+@@ -677,6 +779,13 @@
+                 std::uint32_t ProcessedSize = 0;
+                 UINT64 ActualOffset;
+ 
++                if (Information.Offset > this->m_FullSize ||
++                    Information.Size > this->m_FullSize - Information.Offset)
++                {
++                    Result = SevenZipExtractOperationResultUnexpectedEnd;
++                    goto done;
++                }
++
+                 if (FAILED(this->m_FileStream->Seek(
+                     Information.Offset,
+                     STREAM_SEEK_SET,

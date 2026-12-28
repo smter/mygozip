@@ -1,0 +1,94 @@
+--- NanaZip.Codecs.Archive.Pri.cpp	2026-12-18 22:46:18
++++ NanaZip.Codecs.Archive.Pri.cpp	2026-12-28 18:47:06
+@@ -364,7 +364,7 @@
+             const std::uint8_t* Literals = this->ReadArray(
+                 Buffer,
+                 Characters,
+-                sizeof(wchar_t));
++                sizeof(std::uint16_t));
+             if (!Decisions ||
+                 !Sets ||
+                 !Qualifiers ||
+@@ -425,7 +425,7 @@
+                     while (Position < Characters)
+                     {
+                         wchar_t Ch = this->ReadUInt16(
+-                            Literals + Position * sizeof(wchar_t));
++                            Literals + Position * sizeof(std::uint16_t));
+                         if (!Ch)
+                         {
+                             break;
+@@ -500,16 +500,16 @@
+             std::memcpy(&Schema, Buffer.Data, Size);
+             Size += this->ReadUInt16(&Schema.numVersions) *
+                 sizeof(MRMFILE_HSCHEMA_VERSION_INFO);
+-            Size += this->ReadUInt16(&Schema.cchUniqueId) * sizeof(wchar_t);
++            Size += this->ReadUInt16(&Schema.cchUniqueId) * sizeof(std::uint16_t);
+             std::uint32_t MapLength = this->ReadUInt16(&Schema.cchSimpleId);
+-            if (Size + MapLength * sizeof(wchar_t) > Buffer.Size)
++            if (Size + MapLength * sizeof(std::uint16_t) > Buffer.Size)
+             {
+                 return false;
+             }
+             for (std::uint32_t I = 0; I < MapLength; ++I)
+             {
+                 wchar_t Ch = this->ReadUInt16(Buffer.Data + Size);
+-                Size += sizeof(wchar_t);
++                Size += sizeof(std::uint16_t);
+                 if (Ch)
+                 {
+                     if (Ch < L' ' || ::wcschr(L"<>:\"/\\|?*", Ch))
+@@ -703,14 +703,14 @@
+             _In_opt_ const std::uint8_t* Data)
+         {
+             bool Wide = Item.Type == PriUtf16String;
+-            std::size_t Width = Wide ? sizeof(wchar_t) : sizeof(char);
++            std::size_t Width = Wide ? sizeof(std::uint16_t) : sizeof(char);
+             if (!Item.PackSize || Item.PackSize % Width)
+             {
+                 return S_OK;
+             }
+ 
+             std::size_t LastOffset = Item.PackSize - Width;
+-            std::uint8_t Buffer[sizeof(wchar_t)];
++            std::uint8_t Buffer[sizeof(std::uint16_t)];
+             if (Data)
+             {
+                 Data += LastOffset;
+@@ -746,15 +746,15 @@
+             std::string Utf8;
+             if (Type == PriUtf16Path)
+             {
+-                if (Size % sizeof(wchar_t))
++                if (Size % sizeof(std::uint16_t))
+                 {
+                     return false;
+                 }
+-                std::wstring Wide(Size / sizeof(wchar_t), L'\0');
++                std::wstring Wide(Size / sizeof(std::uint16_t), L'\0');
+                 for (wchar_t& Ch : Wide)
+                 {
+                     Ch = this->ReadUInt16(Data);
+-                    Data += sizeof(wchar_t);
++                    Data += sizeof(std::uint16_t);
+                 }
+                 Utf8 = Mile::ToString(CP_UTF8, Wide);
+                 Path = Utf8.data();
+@@ -829,7 +829,7 @@
+                 }
+                 std::memcpy(&Reference, Data, sizeof(Reference));
+                 if (this->ReadUInt16(&Reference.cchUniqueId) >
+-                    (SchemaSize - sizeof(Reference)) / sizeof(wchar_t))
++                    (SchemaSize - sizeof(Reference)) / sizeof(std::uint16_t))
+                 {
+                     return S_FALSE;
+                 }
+@@ -1095,7 +1095,7 @@
+                         {
+                             std::size_t Size = Item.Block.Size;
+                             std::size_t Length = Item.Type == PriUtf16Path
+-                                ? Size / sizeof(wchar_t) : Size;
++                                ? Size / sizeof(std::uint16_t) : Size;
+                             if (Length >
+                                 g_MaximumNameLength - this->m_NameLength)
+                             {

@@ -1,6 +1,7 @@
-# Builds the NanaZip.C* engine (static C ABI library + NanaZip.Core codec module)
-# from the pinned stable tag source tree. Source lists come from the upstream
-# .vcxproj files; SRC is a patched checkout prepared by scripts/fetch-sources.sh.
+# Builds the NanaZip.C* engine (static C ABI library + NanaZip.Core,
+# NanaZip.ZS.Codecs and portable NanaZip.Codecs modules) from the pinned stable
+# tag source tree. Source lists come from the upstream .vcxproj files; SRC is a
+# patched checkout prepared by scripts/fetch-sources.sh.
 
 .DEFAULT_GOAL := all
 
@@ -10,6 +11,8 @@ SRC ?= $(ROOT)/tmp/native-engine-worker/src
 OUT ?= $(ROOT)/tmp/native-engine-worker/build/darwin-arm64
 SHIM := $(NATIVE)/shim
 MOBILITY ?= $(ROOT)/tmp/native-engine-worker/deps/Mile.Mobility/Mile.Mobility
+# The portable Codecs build script takes arm64/x86_64, not an -arch flag.
+CODECS_ARCH := $(if $(findstring x86_64,$(ARCH)),x86_64,arm64)
 
 CC := xcrun clang
 CXX := xcrun clang++
@@ -77,7 +80,7 @@ $(VERSION_H): $(SRC)/NanaZip.Project/NanaZip.Project.Version.props $(NATIVE)/gen
 	@mkdir -p $(@D)
 	sh $(NATIVE)/gen-version.sh $< > $@
 
-all: $(BIN)/NanaZip.Core.so $(BIN)/NanaZip.ZS.Codecs.so $(ENGINE_LIB) $(BIN)/engine-probe
+all: $(BIN)/NanaZip.Core.so $(BIN)/NanaZip.ZS.Codecs.so $(BIN)/NanaZip.Codecs.so $(ENGINE_LIB) $(BIN)/engine-probe
 
 $(BIN)/engine-probe: $(NATIVE)/engine/test/engine-probe.c $(NATIVE)/engine/NanaZipEngine.h $(ENGINE_LIB)
 	@mkdir -p $(@D)
@@ -102,6 +105,25 @@ $(BIN)/NanaZip.ZS.Codecs.so: $(ZS_OBJS) $(ZS_SUPPORT_OBJS)
 	@mkdir -p $(@D)
 	@echo link $@
 	@$(CXX) $(ARCH) -shared -Wl,-install_name,@loader_path/NanaZip.ZS.Codecs.so -o $@ $^ -lpthread -ldl
+
+# NanaZip.Codecs is built by the portable POSIX script from the prepared source
+# tree plus native/codecs-port. The script applies its overlay patches to
+# private copies and compiles into directories under OUT; it never writes the
+# prepared tree. Production registration excludes fixture-unverified WOF and
+# Windows Storage Spaces and Windows-only SxS. MYGOZIP_CODECS_INCLUDE_UNVERIFIED=1
+# is reserved for private experimental builds (raw 17 new formats), not the
+# production manifest.
+$(BIN)/NanaZip.Codecs.so: $(NATIVE)/codecs-port/scripts/build-codecs-port.sh \
+	$(NATIVE)/codecs-port/overlay/NanaZip.Codecs.cpp \
+	$(wildcard $(NATIVE)/codecs-port/overlay/patches/*.patch) \
+	$(wildcard $(NATIVE)/codecs-port/include/*) \
+	$(wildcard $(NATIVE)/codecs-port/src/*) \
+	$(wildcard $(NATIVE)/codecs-port/third_party/mile-json/*) \
+	$(wildcard $(NATIVE)/codecs-port/third_party/mile-json/Mile.Json.Implementation/*) \
+	$(SRC)/.mygozip-prepared $(SRC)/NanaZip.Codecs/NanaZip.Codecs.vcxproj
+	@mkdir -p $(@D)
+	@echo build $@
+	MYGOZIP_CODECS_SRC=$(SRC) MYGOZIP_CODECS_MOBILITY=$(MOBILITY) MYGOZIP_CODECS_OUT=$(OUT) MYGOZIP_CODECS_ARCH=$(CODECS_ARCH) sh $(NATIVE)/codecs-port/scripts/build-codecs-port.sh
 
 $(OUT)/console/shim/%.cpp.o: $(SHIM)/%.cpp
 	@mkdir -p $(@D)

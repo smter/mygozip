@@ -1,0 +1,57 @@
+--- NanaZip.Codecs.cpp
++++ NanaZip.Codecs.cpp
+@@ -1,4 +1,21 @@
+-﻿/*
++/*
++ * PORTABLE OVERLAY of NanaZip.Codecs/NanaZip.Codecs.cpp (upstream stable tag
++ * 7.0.1935.0, commit b41904d1c7d5ea8401af91b107f8f6c9411d3df5, MIT).
++ *
++ * Changes:
++ * - Windows Side-by-Side (SxS) registration stays compiled out. It needs the
++ *   Windows compressapi (LZMS) and msdelta APIs, which have no POSIX
++ *   implementation in this port; the final 18-format target keeps SxS as
++ *   not-yet with the reason recorded in native/codecs-port/README.md.
++ * - Windows Overlay Filter (WOF) and Windows Storage Spaces are compiled out
++ *   of the production registration because no fixture verifies them. They
++ *   remain in source and are only compiled in with
++ *   NANAZIP_CODECS_PORTABLE_INCLUDE_UNVERIFIED for private experimental
++ *   builds; production advertises 67 + 15 = 82 formats.
++ * - All other 15 verified archivers and 30 hashers keep the upstream order
++ *   and IDs.
++ */
++/*
+  * PROJECT:    NanaZip
+  * FILE:       NanaZip.Codecs.cpp
+  * PURPOSE:    Implementation for NanaZip.Codecs
+@@ -204,6 +221,7 @@
+             false,
+             NanaZip::Codecs::Archive::CreateZfs
+         },
++#if defined(NANAZIP_CODECS_PORTABLE_INCLUDE_UNVERIFIED)
+         {
+             "Windows Storage Spaces",
+             "img",
+@@ -228,6 +246,7 @@
+             false,
+             NanaZip::Codecs::Archive::CreateWof
+         },
++#endif
+         {
+             "New Executable (NE)",
+             "ne exe dll drv fon cpl scr",
+@@ -295,6 +314,7 @@
+             false,
+             NanaZip::Codecs::Archive::CreateGguf
+         },
++#if !defined(NANAZIP_CODECS_PORTABLE_EXCLUDE_WINDOWS_ONLY)
+         {
+             "Windows Side-by-Side (SxS)",
+             "sxs manifest dcm dcn dcd dcs",
+@@ -312,6 +332,7 @@
+             false,
+             NanaZip::Codecs::Archive::CreateSxS
+         },
++#endif
+         {
+             "Windows Registry Hive",
+             "hiv hve hive dat",

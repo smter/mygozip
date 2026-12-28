@@ -38,6 +38,368 @@
     "Protocol version 1 adds the extractApproved and createToStage request types; responses keep using the existing done/error frames and no helloAck fields were added.",
     "ABI version 2 is additive: nz_extract_to_output and nz_create_to_output plus the separate NZOutputCallbacks struct (leading structSize/version, validated before use). Existing struct layouts are unchanged.",
     "Legacy path-writing nz_extract/nz_create and the worker extract/create requests are probe-only (MYGOZIP_WORKER_ALLOW_LEGACY_PATH_WRITE=1); the product extraction/creation path uses approved output callbacks and a host-committed safefs stage.",
-    "NanaZip.ZS.Codecs is built as a separate macOS module and loaded beside NanaZip.Core.so; live capabilities include its Brotli/LZ4/LZ5/Lizard handlers and codecs plus its crypto filters. NanaZip.Codecs (additional read-only archivers and hashers) is still not built in this checkpoint."
-  ]
+    "NanaZip.ZS.Codecs is built as a separate macOS module and loaded beside NanaZip.Core.so; live capabilities include its Brotli/LZ4/LZ5/Lizard handlers and codecs plus its crypto filters. NanaZip.Codecs (additional read-only archivers and hashers) is still not built in this checkpoint.",
+    "NanaZip.Codecs.so is built as a portable macOS module from the pinned stable tag tree plus native/codecs-port and loaded beside NanaZip.Core.so and NanaZip.ZS.Codecs.so. Production capabilities are 82 formats (67 existing + 15 fixture-verified read-only handlers), 36 codecs and 47 hashers (17 existing + 30 new). WOF and Windows Storage Spaces remain in source but are compiled out of the production registration because they are fixture-unverified; SxS is excluded because it needs Windows compressapi LZMS + msdelta. Final target remains 18 formats: enabled 15, not-yet 3, with reasons in modules.codecs.registration.",
+    "Production Codecs overlay patches are native/codecs-port/overlay/NanaZip.Codecs.patch plus overlay/patches/{Ufs,Romfs,WebAssembly,ElectronAsar,Zfs,Pri}.patch, all hashed in modules.codecs.overlayPatches. They carry the GetModuleProp ABI fix, directory SetOperationResult in UFS/ROMFS/WASM/asar, PRI 16-bit on-disk UTF-16 widths, ROMFS strict bounds checks (valid empty image accepted; truncated/declared-too-big/bad-root/bad-hardlink inputs rejected), UFS2 superblock relocation, and ZFS LZ4 metadata + embedded block pointers + zapified datasets. No native write format is faked.",
+    "ROMFS verification includes sample.romfs and a valid empty image (0 items) plus malformed truncation, declared-size, root-inode and hardlink cases. Truncated ROMFS now fails inspection instead of opening with an empty path.",
+    "Hasher projection: live caps expose 47 raw providers (30 Codecs + 17 Core) with 47 unique names and 47 unique (name,digestSize) pairs; duplicate-name and duplicate-name+size tables are empty (MD5 occurs once, in Codecs). 30 new hashers were checked with 630 independent oracle checks and 67 known-vector checks, including empty and long streaming inputs. Raw provider count is reported separately from unique algorithm name count; 47 raw providers are not 47 independent algorithm families. MD2/MD4/MD5 are legacy integrity checksums, not password hashing; XXH digest display convention is little-endian.",
+    "ZFS was verified on a real OpenZFS pool (SecurityRonin/zfs-forensic zfs_dir.img) after the overlay patch for LZ4 metadata, embedded block pointers and zapified datasets. Other reference pools tested with the clean build: bptree_obj-zol-0.6.2 (LZJB metadata) and zol-0.7.0-rc1-be-ziltest (big-endian) return notAnArchive; zol-znode-removed-xattr opens one item; zevo opens with zero items. Only zfs_dir.img is counted as verified.",
+    "ZS Lizard attribution split: the 3 Lizard-specific compiled files (lizard_compress.c, lizard_decompress.c, lizard_frame.c) remain BSD-2-Clause with their original Yann Collet/Przemyslaw Skibinski copyrights. The 5 compiled Lizard/entropy FSE/HUF files are Yann Collet/Facebook BSD-3-Clause or GPLv2 dual-licensed; this distribution selects BSD-3-Clause (not GPLv2) and keeps the per-file copyrights. The Lizard subtree has no LICENSE/COPYING; BSD-3-Clause conditions come from Zstandard v1.6.0 LICENSE and are not a Lizard-vendored LICENSE. Full paths and sha256 are in modules.zsCodecs.lizardFseHuf."
+  ],
+  "codecs": {
+    "artifact": "bin/NanaZip.Codecs.so",
+    "sourceDir": "NanaZip.Codecs",
+    "portDir": "native/codecs-port",
+    "license": "licenses/NanaZip-License.md",
+    "buildScript": "scripts/build-codecs-port.sh",
+    "experimentalEnv": "MYGOZIP_CODECS_INCLUDE_UNVERIFIED",
+    "supportSources": [
+      {
+        "root": "prepared",
+        "file": "NanaZip.Core/SevenZip/CPP/Common/MyWindows.cpp"
+      },
+      {
+        "root": "prepared",
+        "file": "NanaZip.Core/SevenZip/C/Sha1.c"
+      },
+      {
+        "root": "prepared",
+        "file": "NanaZip.Core/SevenZip/C/Sha1Opt.c"
+      },
+      {
+        "root": "prepared",
+        "file": "NanaZip.Core/SevenZip/C/Sha256.c"
+      },
+      {
+        "root": "prepared",
+        "file": "NanaZip.Core/SevenZip/C/Sha256Opt.c"
+      },
+      {
+        "root": "prepared",
+        "file": "NanaZip.Core/SevenZip/C/Sha512.c"
+      },
+      {
+        "root": "prepared",
+        "file": "NanaZip.Core/SevenZip/C/Sha512Opt.c"
+      },
+      {
+        "root": "prepared",
+        "file": "NanaZip.Core/SevenZip/C/CpuArch.c"
+      },
+      {
+        "root": "mobility",
+        "file": "Mile.Mobility.Utilities.FixedInteger.c"
+      },
+      {
+        "root": "mobility",
+        "file": "Mile.Mobility.Utilities.MemoryAccess.c"
+      },
+      {
+        "root": "json",
+        "file": "Mile.Json.cpp"
+      },
+      {
+        "root": "json",
+        "file": "Mile.Json.h"
+      },
+      {
+        "root": "json",
+        "file": "Mile.Json.Implementation/json.hpp"
+      }
+    ],
+    "portSourceDirs": [
+      "include",
+      "src",
+      "scripts",
+      "tests",
+      "third_party/mile-json"
+    ],
+    "portSourceFiles": [
+      "overlay/NanaZip.Codecs.cpp"
+    ],
+    "overlayPatches": [
+      {
+        "file": "overlay/NanaZip.Codecs.patch",
+        "upstream": "NanaZip.Codecs.cpp"
+      },
+      {
+        "file": "overlay/patches/Ufs.patch",
+        "upstream": "NanaZip.Codecs.Archive.Ufs.cpp"
+      },
+      {
+        "file": "overlay/patches/Romfs.patch",
+        "upstream": "NanaZip.Codecs.Archive.Romfs.cpp"
+      },
+      {
+        "file": "overlay/patches/WebAssembly.patch",
+        "upstream": "NanaZip.Codecs.Archive.WebAssembly.cpp"
+      },
+      {
+        "file": "overlay/patches/ElectronAsar.patch",
+        "upstream": "NanaZip.Codecs.Archive.ElectronAsar.cpp"
+      },
+      {
+        "file": "overlay/patches/Zfs.patch",
+        "upstream": "NanaZip.Codecs.Archive.Zfs.cpp"
+      },
+      {
+        "file": "overlay/patches/Pri.patch",
+        "upstream": "NanaZip.Codecs.Archive.Pri.cpp"
+      }
+    ],
+    "testScripts": [
+      "scripts/test-codecs-port.sh"
+    ],
+    "thirdParty": [
+      {
+        "component": "BLAKE3",
+        "versionSource": "vendored in NanaZip.Codecs/BLAKE3",
+        "license": "CC0-1.0 OR Apache-2.0; retain vendored headers"
+      },
+      {
+        "component": "FreeBSD UFS headers",
+        "versionSource": "vendored in NanaZip.Codecs/FreeBSD",
+        "license": "BSD-3-Clause"
+      },
+      {
+        "component": "GmSSL SM3",
+        "versionSource": "vendored in NanaZip.Codecs/GmSSL",
+        "license": "Apache-2.0"
+      },
+      {
+        "component": "LZ4",
+        "versionSource": "vendored in NanaZip.Codecs/LZ4",
+        "license": "BSD-2-Clause"
+      },
+      {
+        "component": "Mile.Json",
+        "versionSource": "NuGet 1.0.1057, copied under native/codecs-port/third_party/mile-json",
+        "license": "MIT"
+      },
+      {
+        "component": "Mile.Mobility",
+        "versionSource": "commit e4f1c2eb60e902bfe5c8a4f0cbf492656018d3ce",
+        "license": "MIT"
+      },
+      {
+        "component": "Mile.Windows.Helpers portable subset",
+        "versionSource": "NuGet 1.0.1485 header subset in native/codecs-port/include/Mile.Helpers.CppBase.h",
+        "license": "MIT"
+      },
+      {
+        "component": "nlohmann/json",
+        "versionSource": "embedded in Mile.Json 1.0.1057 json.hpp",
+        "license": "MIT"
+      },
+      {
+        "component": "RHash",
+        "versionSource": "vendored in NanaZip.Codecs/RHash",
+        "license": "per-file permissive notices (MIT/ISC-style); upstream COPYING is 0BSD; RHash version not pinned upstream"
+      },
+      {
+        "component": "xxHash",
+        "versionSource": "vendored in NanaZip.Codecs/xxHash",
+        "license": "BSD-2-Clause"
+      },
+      {
+        "component": "Zstandard",
+        "versionSource": "vendored in NanaZip.Codecs/Zstandard",
+        "license": "BSD-3-Clause OR GPLv2; BSD-3-Clause selected"
+      }
+    ],
+    "formatReferences": [
+      {
+        "name": "littlefs",
+        "note": "only NanaZip MIT handler/specification source is compiled; no littlefs library code is linked"
+      },
+      {
+        "name": "zfsondisk",
+        "note": "only NanaZip MIT specification/handler source is compiled; zfsondisk is a format reference, not linked code"
+      }
+    ],
+    "registration": {
+      "formatsFinalTarget": 18,
+      "formatsEnabled": 15,
+      "hashersEnabled": 30,
+      "hashersFinalTarget": 30,
+      "enabled": [
+        ".Electron Archive (asar)",
+        ".NET Single File Application",
+        "GGUF",
+        "Linear Executable (LE)",
+        "New Executable (NE)",
+        "Package Resource Index (PRI)",
+        "ROMFS",
+        "SafeTensors",
+        "UFS",
+        "WebAssembly (WASM)",
+        "Windows Registry Hive",
+        "ZFS",
+        "ZealFS",
+        "exFAT",
+        "littlefs"
+      ],
+      "notYet": [
+        {
+          "name": "Windows Overlay Filter",
+          "reason": "fixture-unverified; compiled out of the production registration; source retained; only MYGOZIP_CODECS_INCLUDE_UNVERIFIED=1 private experimental builds include it"
+        },
+        {
+          "name": "Windows Storage Spaces",
+          "reason": "fixture-unverified; compiled out of the production registration; source retained; only MYGOZIP_CODECS_INCLUDE_UNVERIFIED=1 private experimental builds include it"
+        },
+        {
+          "name": "Windows Side-by-Side (SxS)",
+          "reason": "Windows-only compressapi LZMS + msdelta APIs are unavailable on POSIX; never registered; final target remains 18"
+        }
+      ]
+    },
+    "hashers": {
+      "registeredNew": [
+        "MD2",
+        "MD4",
+        "MD5",
+        "BLAKE3",
+        "SM3",
+        "AICH",
+        "BLAKE2b",
+        "ED2K",
+        "EDON-R-224",
+        "EDON-R-256",
+        "EDON-R-384",
+        "EDON-R-512",
+        "GOST94",
+        "GOST94CryptoPro",
+        "GOST12-256",
+        "GOST12-512",
+        "HAS-160",
+        "RIPEMD-160",
+        "SHA224",
+        "SNEFRU-128",
+        "SNEFRU-256",
+        "TIGER",
+        "TIGER2",
+        "BTIH",
+        "TTH",
+        "WHIRLPOOL",
+        "XXH32",
+        "XXH64",
+        "XXH3_64bits",
+        "XXH3_128bits"
+      ],
+      "note": "30 new providers plus 17 Core providers = 47 raw providers; projection keeps raw provider count separate from unique algorithm name count and does not claim 47 independent algorithm families."
+    },
+    "k7BaseHash": {
+      "backend": "portable POSIX: RFC 1319/1320/1321 MD2/MD4/MD5 + bundled 7-Zip SHA-1/SHA-256/SHA-384/SHA-512; no BCrypt",
+      "source": "src/k7base_hash_posix.cpp",
+      "algorithms": [
+        "MD2",
+        "MD4",
+        "MD5",
+        "SHA1",
+        "SHA256",
+        "SHA384",
+        "SHA512"
+      ],
+      "hmac": "not-implemented (returns NOT_IMPLEMENTED; no NanaZip.Codecs caller uses HMAC)"
+    }
+  },
+  "zsCodecs": {
+    "artifact": "bin/NanaZip.ZS.Codecs.so",
+    "sourceDir": "NanaZip.ZS.Codecs",
+    "license": "licenses/NanaZip-License.md",
+    "thirdParty": [
+      {
+        "component": "Brotli",
+        "license": "MIT"
+      },
+      {
+        "component": "Kanzi",
+        "license": "Apache-2.0"
+      },
+      {
+        "component": "Lizard (Lizard-specific sources: lizard_compress.c, lizard_decompress.c, lizard_frame.c)",
+        "license": "BSD-2-Clause",
+        "copyright": "Copyright (C) 2011-2016 Yann Collet; Copyright (C) 2016-2017 Przemyslaw Skibinski"
+      },
+      {
+        "component": "Lizard entropy FSE/HUF subset (5 files under Lizard/entropy; see lizardFseHuf)",
+        "license": "BSD-3-Clause OR GPLv2; BSD-3-Clause selected",
+        "copyright": "Copyright (c) 2013-2020, Yann Collet, Facebook, Inc.; lizard_entropy_common.c: Copyright (c) 2016-2020, Yann Collet, Facebook, Inc."
+      },
+      {
+        "component": "LZ5",
+        "license": "BSD-2-Clause"
+      },
+      {
+        "component": "LZ4",
+        "license": "BSD-2-Clause"
+      },
+      {
+        "component": "xxHash",
+        "license": "BSD-2-Clause"
+      },
+      {
+        "component": "Zstandard (hist.c only)",
+        "license": "BSD-3-Clause or GPLv2"
+      },
+      {
+        "component": "7-Zip (NanaZip.ZS.Codecs/SevenZip)",
+        "license": "7-Zip License"
+      }
+    ],
+    "lizardFseHuf": {
+      "upstream": "NanaZip.ZS.Codecs/Lizard/entropy (Finite State Entropy FSE/HUF, Yann Collet / Facebook, Inc.)",
+      "selectedLicense": "BSD-3-Clause",
+      "files": [
+        {
+          "file": "NanaZip.ZS.Codecs/Lizard/entropy/lizard_entropy_common.c",
+          "sha256": "f5e53899a78ba43c60a22699dca5c6bd2e862f67c7a1697381bd4bdbe832c9fc",
+          "copyright": "Copyright (c) 2016-2020, Yann Collet, Facebook, Inc.",
+          "license": "BSD-3-Clause OR GPLv2"
+        },
+        {
+          "file": "NanaZip.ZS.Codecs/Lizard/entropy/lizard_fse_compress.c",
+          "sha256": "b1c4ddb2cdfc9d47f3e4f6dd6d78f0396744c5ea5c481fe03dce897addbea921",
+          "copyright": "Copyright (c) 2013-2020, Yann Collet, Facebook, Inc.",
+          "license": "BSD-3-Clause OR GPLv2"
+        },
+        {
+          "file": "NanaZip.ZS.Codecs/Lizard/entropy/lizard_fse_decompress.c",
+          "sha256": "390ec6e9bb112a0efe76ded94961c0d9a1a2c0132b426e3297a2a89094b23880",
+          "copyright": "Copyright (c) 2013-2020, Yann Collet, Facebook, Inc.",
+          "license": "BSD-3-Clause OR GPLv2"
+        },
+        {
+          "file": "NanaZip.ZS.Codecs/Lizard/entropy/lizard_huf_compress.c",
+          "sha256": "629d544b38c944db49d772f22eb271e8f93c175b700992a4016344e2a953e89a",
+          "copyright": "Copyright (c) 2013-2020, Yann Collet, Facebook, Inc.",
+          "license": "BSD-3-Clause OR GPLv2"
+        },
+        {
+          "file": "NanaZip.ZS.Codecs/Lizard/entropy/lizard_huf_decompress.c",
+          "sha256": "b40eaca47caacceb1deb979c877bd11b228ae7928a43d1f77e8ca22a135b2541",
+          "copyright": "Copyright (c) 2013-2020, Yann Collet, Facebook, Inc.",
+          "license": "BSD-3-Clause OR GPLv2"
+        }
+      ],
+      "otherLizardBsd2Files": [
+        "NanaZip.ZS.Codecs/Lizard/lizard_compress.c",
+        "NanaZip.ZS.Codecs/Lizard/lizard_decompress.c",
+        "NanaZip.ZS.Codecs/Lizard/lizard_frame.c"
+      ],
+      "upstreamLicenseNote": "The NanaZip b419 Lizard subtree has no LICENSE or COPYING file even though the five FSE/HUF headers point to them. The selected BSD-3-Clause conditions are retained from the Zstandard v1.6.0 LICENSE (1549 bytes, sha256 7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8); it is not claimed to be a Lizard-vendored LICENSE. Copyright remains with Yann Collet/Facebook per the five headers; the Meta copyright in that Zstd LICENSE is not substituted for them. The vendored Lizard subset reports version 2.2.0 in lizard_compress.h.",
+      "licenseText": {
+        "component": "Zstandard",
+        "version": "v1.6.0",
+        "sha256": "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8",
+        "bytes": 1549,
+        "bundleFile": "native/licenses/texts/Zstandard-v1.6.0-LICENSE.txt",
+        "bundleNotice": "native/licenses/texts/Lizard-FSE-HUF-NOTICE.txt",
+        "generatedSource": "task-115/native/licenses/texts",
+        "bundleStatus": "generated by task-115; not part of task-100 build inputs; not read or verified by task-100 build/test; task-100 licenses/ output contains only NanaZip-License.md, Mile.Mobility-License.md and NOTICE.md"
+      },
+      "upstreamVersion": "Lizard 2.2.0 (lizard_compress.h LIZARD_VERSION_MAJOR/MINOR/RELEASE = 2/2/0; FSE 0.9.0 in fse.h)"
+    }
+  }
 }

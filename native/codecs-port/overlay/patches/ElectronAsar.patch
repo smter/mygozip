@@ -1,0 +1,14 @@
+--- NanaZip.Codecs.Archive.ElectronAsar.cpp	2026-12-18 22:46:18
++++ NanaZip.Codecs.Archive.ElectronAsar.cpp	2026-12-28 18:22:01
+@@ -455,6 +455,11 @@
+                 }
+                 if (!OutputStream)
+                 {
++                    // Keep the extract-callback lifecycle paired: the engine
++                    // creates directories in SetOperationResult after
++                    // GetStream returned no stream.
++                    ExtractCallback->SetOperationResult(
++                        SevenZipExtractOperationResultSuccess);
+                     continue;
+                 }
+ 

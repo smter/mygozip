@@ -1,0 +1,290 @@
+--- NanaZip.Codecs.Archive.Zfs.cpp	2026-12-18 22:46:18
++++ NanaZip.Codecs.Archive.Zfs.cpp	2026-12-28 18:47:06
+@@ -11,6 +11,8 @@
+ #include "NanaZip.Codecs.h"
+ 
+ #include "NanaZip.Codecs.SevenZipWrapper.h"
++
++#include <lz4.h>
+ #include "NanaZip.Codecs.Specification.Zfs.h"
+ 
+ #include <K7Base.h>
+@@ -29,6 +31,10 @@
+ 
+ namespace
+ {
++    // Current OpenZFS uses the LZ4 compression id (15) for metadata. The
++    // historical handler only knew the original enum and refused every
++    // metadata block that was not stored uncompressed.
++    const std::uint8_t g_ZfsCompressionLz4 = 15;
+     const std::uint32_t g_MaximumGangDepth = 8;
+     const std::uint32_t g_MaximumDirectoryDepth = 256;
+     const std::uint32_t g_MaximumDatasetDepth = 64;
+@@ -108,6 +114,8 @@
+         std::uint8_t Compression = ZFS_COMPRESSION_OFF;
+         bool IsBigEndian = false;
+         bool IsGang = false;
++        bool IsEmbedded = false;
++        std::vector<std::uint8_t> Embedded;
+     };
+ 
+     struct CachedBlock
+@@ -560,7 +568,36 @@
+             Block.Compression = static_cast<std::uint8_t>(Info.Compression);
+             if (Properties.Value & ZFS_BLOCK_POINTER_EMBEDDED_MASK)
+             {
+-                // An embedded payload has no DVA, not even a sparse one.
++                // Small metadata blocks are stored directly in the block
++                // pointer as the 14 payload words (all words except blk_prop
++                // and the logical birth word).
++                auto const& E = Properties.EmbeddedInformation;
++                Block.IsEmbedded = true;
++                Block.Compression = static_cast<std::uint8_t>(E.Compression);
++                Block.Size = static_cast<std::uint64_t>(E.LogicalSize) + 1U;
++                Block.PackSize = static_cast<std::uint32_t>(E.PhysicalSize) + 1U;
++                if (0 != E.EmbeddedType ||
++                    Block.Size > ZFS_MAXIMUM_BLOCK_SIZE ||
++                    Block.PackSize > ZFS_EMBEDDED_BLOCK_POINTER_PAYLOAD_SIZE ||
++                    Block.PackSize > Block.Size)
++                {
++                    return {};
++                }
++                const std::uint8_t* Raw = reinterpret_cast<const std::uint8_t*>(&Pointer);
++                std::uint8_t Payload[ZFS_EMBEDDED_BLOCK_POINTER_PAYLOAD_SIZE];
++                std::memcpy(Payload, Raw, 48);
++                std::memcpy(Payload + 48, Raw + 56, 24);
++                std::memcpy(Payload + 72, Raw + 88, 40);
++                Block.Embedded.assign(Payload, Payload + Block.PackSize);
++                std::uint64_t Hash = 1469598103934665603ULL;
++                for (std::size_t I = 0; I < sizeof(Pointer); ++I)
++                {
++                    Hash ^= Raw[I];
++                    Hash *= 1099511628211ULL;
++                }
++                // Give the inline payload a stable cache key distinct from
++                // real file offsets. It never reaches the file stream.
++                Block.Offset = 0xE000000000000000ULL | (Hash & 0x1FFFFFFFFFFFFFFFULL);
+                 return Block;
+             }
+             Block.IsBigEndian = ZFS_BLOCK_ENDIAN_BIG == Info.Endian;
+@@ -710,17 +747,82 @@
+         // The returned bytes are borrowed until the next metadata lookup.
+         const CachedBlock* ReadMetadataBlock(ZfsBlock const& Block)
+         {
++            bool Lz4 = g_ZfsCompressionLz4 == Block.Compression;
++            if (Block.IsEmbedded)
++            {
++                if (!Block.Offset || UINT64_MAX == Block.Offset ||
++                    (ZFS_COMPRESSION_OFF != Block.Compression && !Lz4) ||
++                    S_OK != this->m_ReadError)
++                {
++                    return nullptr;
++                }
++                auto Found = this->m_BlockCache.find(Block.Offset);
++                if (Found != this->m_BlockCache.end() &&
++                    Found->second.Data.size() == Block.Size)
++                {
++                    return &Found->second;
++                }
++                if (this->m_BlockCache.size() >= g_MaximumMetadataCacheEntries)
++                {
++                    this->m_BlockCache.clear();
++                }
++                CachedBlock Entry;
++                Entry.Data.resize(Block.Size);
++                if (Block.Embedded.size() < Block.PackSize)
++                {
++                    return nullptr;
++                }
++                if (ZFS_COMPRESSION_OFF == Block.Compression)
++                {
++                    if (Block.PackSize != Block.Size)
++                    {
++                        return nullptr;
++                    }
++                    std::memcpy(Entry.Data.data(), Block.Embedded.data(), Block.Size);
++                }
++                else
++                {
++                    auto const* Src = Block.Embedded.data();
++                    if (Block.PackSize < 4)
++                    {
++                        return nullptr;
++                    }
++                    auto Stored = static_cast<std::uint32_t>(
++                        (static_cast<std::uint32_t>(Src[0]) << 24) |
++                        (static_cast<std::uint32_t>(Src[1]) << 16) |
++                        (static_cast<std::uint32_t>(Src[2]) << 8) |
++                        static_cast<std::uint32_t>(Src[3]));
++                    if (Stored > Block.PackSize - 4)
++                    {
++                        return nullptr;
++                    }
++                    int Decoded = ::LZ4_decompress_safe(
++                        reinterpret_cast<const char*>(Src + 4),
++                        reinterpret_cast<char*>(Entry.Data.data()),
++                        static_cast<int>(Stored),
++                        static_cast<int>(Entry.Data.size()));
++                    if (Decoded < 0 ||
++                        static_cast<std::size_t>(Decoded) != Entry.Data.size())
++                    {
++                        return nullptr;
++                    }
++                }
++                auto& Cached = this->m_BlockCache[Block.Offset];
++                Cached = std::move(Entry);
++                return &Cached;
++            }
+             if (!Block.Offset ||
+                 UINT64_MAX == Block.Offset ||
+-                ZFS_COMPRESSION_OFF != Block.Compression ||
++                (ZFS_COMPRESSION_OFF != Block.Compression && !Lz4) ||
+                 S_OK != this->m_ReadError)
+             {
+                 return nullptr;
+             }
++            std::size_t Expected = Lz4 ? Block.Size : Block.PackSize;
+             auto Found = this->m_BlockCache.find(Block.Offset);
+             if (Found != this->m_BlockCache.end() &&
+                 Block.IsGang != Found->second.Parts.empty() &&
+-                Found->second.Data.size() == Block.PackSize)
++                Found->second.Data.size() == Expected)
+             {
+                 this->m_IsCurrentBlockBigEndian = Block.IsBigEndian;
+                 return &Found->second;
+@@ -730,14 +832,15 @@
+                 this->m_BlockCache.clear();
+             }
+             CachedBlock Entry;
+-            Entry.Data.resize(Block.PackSize);
++            std::vector<std::uint8_t> Raw;
++            Raw.resize(Block.PackSize);
+             if (Block.IsGang)
+             {
+                 if (!this->AppendBlock(Block, Block.PackSize, Entry.Parts))
+                 {
+                     return nullptr;
+                 }
+-                auto Destination = Entry.Data.data();
++                auto Destination = Raw.data();
+                 for (auto const& Part : Entry.Parts)
+                 {
+                     if (!this->ReadFileStream(
+@@ -752,11 +855,43 @@
+             }
+             else if (!this->ReadFileStream(
+                 Block.Offset,
+-                Entry.Data.data(),
+-                Entry.Data.size()))
++                Raw.data(),
++                Raw.size()))
+             {
+                 return nullptr;
+             }
++            if (Lz4)
++            {
++                if (!Block.Size || Block.Size > ZFS_MAXIMUM_BLOCK_SIZE ||
++                    Raw.size() < 4)
++                {
++                    return nullptr;
++                }
++                auto Stored = static_cast<std::uint32_t>(
++                    (static_cast<std::uint32_t>(Raw[0]) << 24) |
++                    (static_cast<std::uint32_t>(Raw[1]) << 16) |
++                    (static_cast<std::uint32_t>(Raw[2]) << 8) |
++                    static_cast<std::uint32_t>(Raw[3]));
++                if (Stored > Raw.size() - 4)
++                {
++                    return nullptr;
++                }
++                Entry.Data.resize(Block.Size);
++                int Decoded = ::LZ4_decompress_safe(
++                    reinterpret_cast<const char*>(Raw.data() + 4),
++                    reinterpret_cast<char*>(Entry.Data.data()),
++                    static_cast<int>(Stored),
++                    static_cast<int>(Entry.Data.size()));
++                if (Decoded < 0 ||
++                    static_cast<std::size_t>(Decoded) != Entry.Data.size())
++                {
++                    return nullptr;
++                }
++            }
++            else
++            {
++                Entry.Data = std::move(Raw);
++            }
+             this->m_IsCurrentBlockBigEndian = Block.IsBigEndian;
+             auto& Cached = this->m_BlockCache[Block.Offset];
+             Cached = std::move(Entry);
+@@ -834,6 +969,10 @@
+                     Data + Index * sizeof(Pointer),
+                     sizeof(Pointer));
+                 auto Block = this->DecodeBlockPointer(Pointer);
++                if (Block.IsEmbedded)
++                {
++                    return 1 == Span ? Block : ZfsBlock{};
++                }
+                 if (UINT64_MAX == Block.Offset)
+                 {
+                     // Skip an entire sparse branch without expanding leaves.
+@@ -846,7 +985,8 @@
+                 {
+                     return Block;
+                 }
+-                if (ZFS_COMPRESSION_OFF != Block.Compression)
++                if (ZFS_COMPRESSION_OFF != Block.Compression &&
++                    g_ZfsCompressionLz4 != Block.Compression)
+                 {
+                     Block.Offset = 0;
+                     return Block;
+@@ -873,7 +1013,8 @@
+             auto Block = this->GetDnodeBlock(Dnode, BlockId, Dnode.BlockSize);
+             if (Unsupported)
+             {
+-                *Unsupported = ZFS_COMPRESSION_OFF != Block.Compression;
++                *Unsupported = ZFS_COMPRESSION_OFF != Block.Compression &&
++                    g_ZfsCompressionLz4 != Block.Compression;
+             }
+             auto Entry = Block.Size == Dnode.BlockSize
+                 ? this->ReadMetadataBlock(Block) : nullptr;
+@@ -901,7 +1042,8 @@
+                 Meta.BlockSize);
+             if (Unsupported)
+             {
+-                *Unsupported = ZFS_COMPRESSION_OFF != Block.Compression;
++                *Unsupported = ZFS_COMPRESSION_OFF != Block.Compression &&
++                    g_ZfsCompressionLz4 != Block.Compression;
+             }
+             auto Entry = Block.Size == Meta.BlockSize
+                 ? this->ReadMetadataBlock(Block) : nullptr;
+@@ -1586,7 +1728,8 @@
+             // The MOS can still locate snapshots and child datasets even
+             // when the active object set cannot be decoded.
+             if (UINT64_MAX == Block.Offset ||
+-                ZFS_COMPRESSION_OFF != Block.Compression)
++                (ZFS_COMPRESSION_OFF != Block.Compression &&
++                    g_ZfsCompressionLz4 != Block.Compression))
+             {
+                 return true;
+             }
+@@ -1688,11 +1831,18 @@
+         {
+             ZfsDnode Dnode;
+             bool Unsupported = false;
+-            if (!this->ReadObjectDnode(Meta, ObjectId, Dnode, &Unsupported) ||
+-                ZFS_DMU_OT_DSL_DATASET != this->ReadUInt8(&Dnode.Raw.Type))
++            // Current OpenZFS zapifies dataset objects, so the dnode data
++            // type becomes DMU_OTN_ZAP_METADATA (0xC4) while the bonus type
++            // stays DMU_OT_DSL_DATASET. Accept both historical encodings.
++            if (!this->ReadObjectDnode(Meta, ObjectId, Dnode, &Unsupported))
+             {
+                 return Unsupported;
+             }
++            auto DnodeType = this->ReadUInt8(&Dnode.Raw.Type);
++            if (ZFS_DMU_OT_DSL_DATASET != DnodeType && 0xC4 != DnodeType)
++            {
++                return Unsupported;
++            }
+             ZFS_DSL_DATASET_PHYS Dataset = {};
+             auto Bonus = ::GetDnodeBonus(Dnode, sizeof(Dataset));
+             if (!Bonus)

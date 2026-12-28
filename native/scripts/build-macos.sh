@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the pinned NanaZip 7.0.1935.0 engine (NanaZip.Core.so +
-# NanaZip.ZS.Codecs.so + static C ABI library), the Go+cgo engine worker, and
-# engine-build.json for macOS arm64.
+# NanaZip.ZS.Codecs.so + portable NanaZip.Codecs.so + static C ABI library), the
+# Go+cgo engine worker, and engine-build.json for macOS arm64.
 # Outputs stay under tmp/native-engine-worker/build/darwin-arm64 unless
 # MYGOZIP_INSTALL_RESOURCES=1 is set.
 set -eu
@@ -29,7 +29,7 @@ node "$NATIVE/scripts/write-build-manifest.mjs" --native "$NATIVE" --work "$WORK
 if [ "${MYGOZIP_INSTALL_RESOURCES:-0}" = "1" ]; then
     RES="$ROOT/resources/darwin-arm64"
     mkdir -p "$RES/bin" "$RES/licenses"
-    cp "$OUT/bin/engine-worker" "$OUT/bin/NanaZip.Core.so" "$OUT/bin/NanaZip.ZS.Codecs.so" "$OUT/bin/engine-build.json" "$RES/bin/"
+    cp "$OUT/bin/engine-worker" "$OUT/bin/NanaZip.Core.so" "$OUT/bin/NanaZip.ZS.Codecs.so" "$OUT/bin/NanaZip.Codecs.so" "$OUT/bin/engine-build.json" "$RES/bin/"
     cp "$OUT/licenses/"* "$RES/licenses/"
     echo "installed resources: $RES"
 fi

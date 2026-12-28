@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"mygozip/internal/app"
+	"mygozip/internal/appconfig"
 	"mygozip/internal/archive"
 	"mygozip/internal/enginehost"
 	"mygozip/internal/platform"
@@ -49,6 +50,14 @@ func verifiedGates() archive.StageGates {
 }
 
 func main() {
+	// The private override must be in place before MyGo loads window state,
+	// writes a crash log or publishes automation discovery. With the variable
+	// unset this changes nothing; with an invalid value the app fails here
+	// instead of touching the user's real directories.
+	if _, err := configureUserData(os.LookupEnv, os.Setenv, mygo.App.SetPath); err != nil {
+		log.Printf("mygozip: %v", err)
+		os.Exit(2)
+	}
 	var cleanup func()
 	mygo.App.WhenReady(func() {
 		c, err := startApp()
@@ -64,6 +73,33 @@ func main() {
 	if cleanup != nil {
 		cleanup()
 	}
+}
+
+// configureUserData points MyGo's writable per-app directories at the private
+// tree named by MYGOZIP_USER_DATA_DIR before anything reads or writes them.
+// Without the variable it leaves MyGo's production paths alone. With the
+// variable set, it prepares the private directories and puts the development
+// automation socket inside them unless the caller already chose one. An
+// explicit MYGO_AUTOMATION is kept as the caller's choice: a socket outside
+// the private root is then caller-owned state, not a write of this override.
+// It reports whether an override is active.
+func configureUserData(lookup func(string) (string, bool), setenv func(string, string) error, setPath func(mygo.PathName, string)) (bool, error) {
+	layout, override, err := appconfig.Override(lookup)
+	if err != nil || !override {
+		return override, err
+	}
+	if err := appconfig.Prepare(layout); err != nil {
+		return true, err
+	}
+	if raw, set := lookup(appconfig.EnvAutomation); !set || strings.TrimSpace(raw) == "" {
+		if err := setenv(appconfig.EnvAutomation, layout.AutomationSocket()); err != nil {
+			return true, fmt.Errorf("%s: %w", appconfig.EnvAutomation, err)
+		}
+	}
+	setPath(mygo.PathUserData, layout.UserData)
+	setPath(mygo.PathCache, layout.Cache)
+	setPath(mygo.PathLogs, layout.Logs)
+	return true, nil
 }
 
 // startApp wires the real engine, settings, application service and native UI,

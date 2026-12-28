@@ -110,7 +110,7 @@ printf "nested file with more text\n" > "$FIX/in/sub/nested.txt"
 printf "space name file\n" > "$FIX/in/space name.txt"
 : > "$FIX/in/empty.txt"
 FIX="$FIX" python3 - <<'PY'
-import os, pathlib, random
+import os, pathlib, random, zipfile
 fix = pathlib.Path(os.environ['FIX'])
 (fix / 'in' / 'blob.bin').write_bytes(bytes((i * 37 + 11) & 0xff for i in range(8192)))
 cance = fix / 'cancel-src' / 'in'
@@ -126,6 +126,19 @@ sym.mkdir(parents=True, exist_ok=True)
 (sym / 'hello.txt').write_text('hello symlink target\n')
 (sym / 'link.txt').unlink(missing_ok=True)
 (sym / 'link.txt').symlink_to('hello.txt')
+# DOS-time-only ZIP: no extended timestamp extra field. The official x64 Core
+# reaches K7Base LocalFileTimeToFileTime -> TzSpecificLocalTimeToSystemTimeEx
+# when reading it under Wine; the source-built Core reads it normally.
+with zipfile.ZipFile(fix / 'dos-only.zip', 'w', zipfile.ZIP_DEFLATED) as zf:
+    for name, data in [('in/hello.txt', b'dos zip hello\n'), ('in/sub/nested.txt', b'nested\n')]:
+        zi = zipfile.ZipInfo(name, date_time=(2026, 12, 27, 12, 34, 56))
+        zi.compress_type = zipfile.ZIP_DEFLATED
+        zi.external_attr = 0o644 << 16
+        zf.writestr(zi, data)
+with zipfile.ZipFile(fix / 'dos-only.zip') as zf:
+    for zi in zf.infolist():
+        assert zi.extra == b'', (zi.filename, zi.extra)
+        assert zi.date_time == (2026, 12, 27, 12, 34, 56)
 PY
 TZ=UTC touch -t 202612280000.00 "$FIX/in/hello.txt" "$FIX/in/unicode_中文.txt" "$FIX/in/sub/nested.txt" "$FIX/in/space name.txt" "$FIX/in/empty.txt" "$FIX/in/blob.bin"
 ORACLE="$ORACLE" FIX="$FIX" PASS="$PASS" UNI_PASS="$UNI_PASS" bash -c '
@@ -733,7 +746,7 @@ for label in ("source-built", "official-amd64"):
         verify_created(label, "direct-create-zip-zipcrypto-x5", "created-zip-zc.zip", ZIP_PASS, ["ZipCrypto"])
         verify_created(label, "direct-create-zip-plain-x5", "created-zip-plain.zip", None, ["Deflate"])
     else:
-        print("official x64 ZIP creation is BLOCKED-by-Wine-11 (K7Base imports unimplemented SystemTimeToTzSpecificLocalTimeEx/TzSpecificLocalTimeToSystemTimeEx); 7z creation and all extraction trees checked")
+        print("official x64 ZIP creation is BLOCKED-by-Wine-11 (K7Base imports unimplemented SystemTimeToTzSpecificLocalTimeEx/TzSpecificLocalTimeToSystemTimeEx); oracle checks 7z creation and 7z/extended-timestamp ZIP extraction trees; DOS-only ZIP extraction and official ZIP creation are covered by the limitation probes, not this oracle")
     for folder in ("proto-extract-sample.7z", "proto-extract-sample.zip", "proto-extract-enc.7z",
                    "proto-extract-enc.zip", "proto-extract-enc-unicode.7z",
                    "direct-extract-sample.7z", "direct-extract-sample.zip",
@@ -745,7 +758,7 @@ if problems:
     for p in problems:
         print(" - " + p)
     sys.exit(1)
-print("oracle write verification ok: 2 origins x 7z creation + 2 origins x read/extract trees; ZIP creation verified on source-built only (official Wine limitation recorded)")
+print("oracle write verification ok: 2 origins x 7z creation + 2 origins x 7z/extended-timestamp ZIP read/extract trees; ZIP creation verified on source-built only; DOS-only ZIP and official x64 ZIP creation are covered by the limitation probes")
 PY
 then
   echo "FAILED: oracle verification of staged write outputs" >&2
@@ -754,29 +767,315 @@ then
 fi
 cat "$LOGS/oracle-write-verify.out"
 
-echo "== official x64 ZIP creation Wine probe (expected limitation, recorded not hidden) =="
-MODW=$(winepath -w "$WRITE_MODULES/official-amd64")
-FIXW=$(winepath -w "$FIX")
-WORKERW=$(winepath -w "$BUILD/engine-worker-amd64.exe")
-mkdir -p "$WORK/write-e2e/official-wine-zip-probe"
-set +e
-MYGOZIP_WINCOM_TEST_MODULE="$MODW" MYGOZIP_WINCOM_TEST_FIXTURES="$FIXW" \
-MYGOZIP_WINCOM_TEST_WRITE_WORK="$(winepath -w "$WORK/write-e2e/official-wine-zip-probe")" \
-MYGOZIP_WINCOM_TEST_WORKER="$WORKERW" MYGOZIP_WINCOM_TEST_WINE_ZIP_BLOCKED=1 MYGOZIP_WINCOM_TEST_WINE_ZIP_PROBE=1 \
-  timeout 40 "$WINE_BIN" "$BUILD/wincom-tests-amd64.exe" -test.v -test.run "TestWinComWriteDirectCreate/zip-aes256-x5$" -test.timeout 30s \
-  > "$LOGS/official-zip-wine-probe.out" 2> "$LOGS/official-zip-wine-probe.err"
-probe_rc=$?
-set -e
-if [ "$probe_rc" -eq 0 ]; then
-  echo "FAILED: official x64 ZIP creation unexpectedly passed; update the documented Wine limitation and skip/probe policy" >&2
+echo "== Wine timezone limitation probes: DOS-only ZIP read and official x64 ZIP creation =="
+PROBE_DIR="$WORK/windows-wine-limitations"
+rm -rf "$PROBE_DIR"
+mkdir -p "$PROBE_DIR"
+PROBE_DIR=$(CDPATH= cd -- "$PROBE_DIR" && pwd)
+cat > "$PROBE_DIR/zz_windows_wine_limitations_test.go" <<'GO'
+//go:build windows
+
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"mygozip/internal/safefs"
+)
+
+func winProbeEnv(t *testing.T, name string) string {
+	t.Helper()
+	v := os.Getenv(name)
+	if v == "" {
+		t.Fatalf("%s is not set; run native/scripts/test-windows-wine.sh", name)
+	}
+	return v
+}
+
+func winProbeWork(t *testing.T) string {
+	t.Helper()
+	work := winProbeEnv(t, "MYGOZIP_WINCOM_TEST_WRITE_WORK")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatalf("create probe work dir: %v", err)
+	}
+	return work
+}
+
+// TestWinComWineLimitationProbe runs one case per process: Wine 11 aborts the
+// process at the missing K7Base timezone APIs instead of returning an error.
+// Missing environment variables fail the test, so a skip can never count as
+// the expected result.
+func TestWinComWineLimitationProbe(t *testing.T) {
+	mode := winProbeEnv(t, "MYGOZIP_WINCOM_WINE_PROBE_MODE")
+	module := winProbeEnv(t, "MYGOZIP_WINCOM_TEST_MODULE")
+	fixtures := winProbeEnv(t, "MYGOZIP_WINCOM_TEST_FIXTURES")
+	work := winProbeWork(t)
+	b := &winComBackend{}
+	if err := b.init(module); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	switch mode {
+	case "dos-only-source":
+		archive := filepath.Join(fixtures, "dos-only.zip")
+		info, err := b.inspect(archive, &winTestBridge{})
+		if err != nil {
+			t.Fatalf("inspect dos-only.zip: %v", err)
+		}
+		if info.Format != "zip" || len(info.Items) != 2 {
+			t.Fatalf("dos-only inspect = format %q, %d items; want zip, 2", info.Format, len(info.Items))
+		}
+		res, err := b.test(archive, &winTestBridge{})
+		if err != nil || res.Status != StatusOK || res.FileCount != 2 || res.FolderCount != 0 || res.FailureCount != 0 {
+			t.Fatalf("test dos-only.zip = %+v, %v", res, err)
+		}
+		t.Logf("source-built DOS-only ZIP inspect=2 items, test ok files=%d dirs=%d", res.FileCount, res.FolderCount)
+		target := filepath.Join(work, "dos-only-extract")
+		_ = os.RemoveAll(target)
+		root, err := safefs.OpenRoot(target, safefs.RootOptions{Create: true})
+		if err != nil {
+			t.Fatalf("OpenRoot: %v", err)
+		}
+		defer root.Close()
+		stage, err := root.Stage()
+		if err != nil {
+			t.Fatalf("Stage: %v", err)
+		}
+		defer root.Cleanup(stage)
+		msgs, entries, maps := winWriteEntries(t, info)
+		out := newStageOutput(stage, entries)
+		xres, err := b.extractApproved(archive, winWriteIndices(msgs), &winTestBridge{}, out)
+		if err != nil || xres.Status != StatusOK || xres.FailureCount != 0 {
+			t.Fatalf("extract dos-only.zip = %+v, %v", xres, err)
+		}
+		completed, aborted := out.Finish()
+		if !completed || aborted {
+			t.Fatalf("extract dos-only.zip finish completed=%v aborted=%v", completed, aborted)
+		}
+		winCommitStage(t, root, stage, maps)
+		for name, want := range map[string]string{"in/hello.txt": "dos zip hello\n", "in/sub/nested.txt": "nested\n"} {
+			data, err := os.ReadFile(filepath.Join(target, filepath.FromSlash(name)))
+			if err != nil || string(data) != want {
+				t.Fatalf("extracted %s = %q, %v; want %q", name, string(data), err, want)
+			}
+		}
+		t.Logf("source-built DOS-only ZIP extract ok files=2")
+	case "dos-only-official":
+		if _, err := b.inspect(filepath.Join(fixtures, "dos-only.zip"), &winTestBridge{}); err != nil {
+			t.Fatalf("inspect returned an error without the expected Wine abort: %v", err)
+		}
+		t.Fatalf("PROBE-UNEXPECTED-PASS: reading DOS-time-only ZIP returned without a Wine abort")
+	case "official-zip-create-default", "official-zip-create-tmoff":
+		runWinOfficialZipCreateProbe(t, b, fixtures, work, mode == "official-zip-create-tmoff")
+	default:
+		t.Fatalf("unknown MYGOZIP_WINCOM_WINE_PROBE_MODE %q", mode)
+	}
+}
+
+func runWinOfficialZipCreateProbe(t *testing.T, b *winComBackend, fixtures, work string, tmoff bool) {
+	t.Helper()
+	target := filepath.Join(work, "probe")
+	_ = os.RemoveAll(target)
+	root, err := safefs.OpenRoot(target, safefs.RootOptions{Create: true})
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer root.Close()
+	stage, err := root.Stage()
+	if err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+	defer root.Cleanup(stage)
+	rel, err := safefs.ParseRelativePath("probe.zip")
+	if err != nil {
+		t.Fatalf("ParseRelativePath: %v", err)
+	}
+	props := []Property{{Name: "x", Value: "5"}, {Name: "m", Value: "Deflate"}, {Name: "em", Value: "AES256"}}
+	if tmoff {
+		// tm- disables mtime storage and bypasses the UTC-to-local K7Base call
+		// that blocks the default path; readback then reaches the second API.
+		props = append(props, Property{Name: "tm-", Value: ""})
+	}
+	out := newStageArchiveOutput(stage, rel)
+	res, err := b.createToStage("probe.zip", CreateOptions{Archive: "probe.zip", Format: "zip", Inputs: []string{filepath.Join(fixtures, "in")}, Props: props}, &winTestBridge{}, out)
+	if !tmoff {
+		t.Fatalf("PROBE-UNEXPECTED-PASS: default official x64 ZIP creation returned res=%+v err=%v", res, err)
+	}
+	if err != nil || res.Status != StatusOK || res.FailureCount != 0 || !out.Finish() {
+		t.Fatalf("tmoff create expected to succeed without mtime conversion; got res=%+v err=%v", res, err)
+	}
+	t.Logf("tmoff create succeeded: files=%d dirs=%d failure=%d (mtime disabled); reading it back next should reach the second missing API", res.FileCount, res.FolderCount, res.FailureCount)
+	winCommitStage(t, root, stage, []safefs.OutputMappingFile{{Path: rel, Kind: safefs.OutputFile, Overwrite: safefs.NoOverwrite()}})
+	if _, ierr := b.inspect(filepath.Join(target, "probe.zip"), &winTestBridge{}); ierr != nil {
+		t.Fatalf("tmoff inspect returned an error without the expected Wine abort: %v", ierr)
+	}
+	t.Fatalf("PROBE-UNEXPECTED-PASS: reading tmoff-created DOS-time ZIP returned without a Wine abort")
+}
+GO
+python3 - "$ROOT" "$PROBE_DIR" <<'PY'
+import json, os, sys
+root, probe = sys.argv[1:3]
+overlay = {"Replace": {os.path.join(root, "native/worker/zz_windows_wine_limitations_probe_test.go"): os.path.join(probe, "zz_windows_wine_limitations_test.go")}}
+with open(os.path.join(probe, "overlay.json"), "w", encoding="utf-8") as f:
+    json.dump(overlay, f, indent=2)
+PY
+if ! (cd "$NATIVE/worker" && GOWORK=off CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go test -c -overlay "$PROBE_DIR/overlay.json" -o "$BUILD/wincom-wine-limitations-probe.exe" .) > "$LOGS/build-wine-limitations-probe.log" 2>&1; then
+  echo "FAILED: build Wine limitation probe" >&2
+  tail -40 "$LOGS/build-wine-limitations-probe.log" >&2
   exit 1
 fi
-if ! grep -qE "SystemTimeToTzSpecificLocalTimeEx|TzSpecificLocalTimeToSystemTimeEx" "$LOGS/official-zip-wine-probe.err"; then
-  echo "FAILED: official x64 ZIP probe failed for an unexpected reason (rc=$probe_rc)" >&2
-  cat "$LOGS/official-zip-wine-probe.err" >&2
+
+run_wine_probe() {
+  local label=$1 module=$2 mode=$3
+  local workdir="$PROBE_DIR/work/$label" modw fixw workw
+  rm -rf "$workdir"
+  mkdir -p "$workdir"
+  modw=$(winepath -w "$module")
+  fixw=$(winepath -w "$FIX")
+  workw=$(winepath -w "$workdir")
+  set +e
+  env MYGOZIP_WINCOM_TEST_MODULE="$modw" MYGOZIP_WINCOM_TEST_FIXTURES="$fixw" \
+      MYGOZIP_WINCOM_TEST_WRITE_WORK="$workw" MYGOZIP_WINCOM_WINE_PROBE_MODE="$mode" \
+      timeout 90 "$WINE_BIN" "$BUILD/wincom-wine-limitations-probe.exe" -test.v \
+      -test.run 'TestWinComWineLimitationProbe$' -test.timeout 80s \
+      > "$LOGS/wine-probe-$label.out" 2> "$LOGS/wine-probe-$label.err"
+  WINE_PROBE_RC=$?
+  set -e
+}
+
+fail_wine_probe() {
+  echo "FAILED: Wine limitation probe $1: $2 (rc=$WINE_PROBE_RC)" >&2
+  echo "--- stdout ---" >&2
+  tail -20 "$LOGS/wine-probe-$1.out" >&2 || true
+  echo "--- stderr ---" >&2
+  tail -20 "$LOGS/wine-probe-$1.err" >&2 || true
   exit 1
+}
+
+echo "-- DOS-time-only ZIP (no extended timestamp extra): source-built normal, official x64 blocked on read --"
+run_wine_probe dos-only-source "$WRITE_MODULES/source-built" dos-only-source
+if [ "$WINE_PROBE_RC" -ne 0 ]; then
+  fail_wine_probe dos-only-source "source-built inspect/test should succeed"
 fi
-echo "official x64 ZIP creation remains BLOCKED-by-Wine-11 (unimplemented K7Base timezone API; rc=$probe_rc); source-built ZIP creation verified by oracle"
+if ! grep -q "source-built DOS-only ZIP inspect=2 items, test ok files=2 dirs=0" "$LOGS/wine-probe-dos-only-source.out"; then
+  fail_wine_probe dos-only-source "missing source-built inspect/test success line"
+fi
+if ! grep -q "source-built DOS-only ZIP extract ok files=2" "$LOGS/wine-probe-dos-only-source.out"; then
+  fail_wine_probe dos-only-source "missing source-built extract success line"
+fi
+echo "  source-built: DOS-only ZIP inspect 2 items, test ok, extract ok (rc=0)"
+
+run_wine_probe dos-only-official "$WORK/official/x64" dos-only-official
+if [ "$WINE_PROBE_RC" -ne 1 ]; then
+  fail_wine_probe dos-only-official "official x64 DOS-only ZIP read should abort at the second missing API with rc=1"
+fi
+if ! grep -qF "unimplemented function KERNEL32.dll.TzSpecificLocalTimeToSystemTimeEx" "$LOGS/wine-probe-dos-only-official.err"; then
+  fail_wine_probe dos-only-official "stderr does not name TzSpecificLocalTimeToSystemTimeEx"
+fi
+if grep -q "SystemTimeToTzSpecificLocalTimeEx" "$LOGS/wine-probe-dos-only-official.err"; then
+  fail_wine_probe dos-only-official "stderr names the creation API instead of the readback API"
+fi
+if grep -q '^--- PASS' "$LOGS/wine-probe-dos-only-official.out"; then
+  fail_wine_probe dos-only-official "probe reported PASS"
+fi
+echo "  official x64: BLOCKED-BY-WINE, inspect aborts at TzSpecificLocalTimeToSystemTimeEx (rc=1, not a pass)"
+
+echo "-- official x64 ZIP creation: default mtime path vs tm- (mtime disabled) --"
+run_wine_probe zip-create-default "$WRITE_MODULES/official-amd64" official-zip-create-default
+if [ "$WINE_PROBE_RC" -ne 1 ]; then
+  fail_wine_probe zip-create-default "default official x64 ZIP creation should abort at the first missing API with rc=1"
+fi
+if ! grep -qF "unimplemented function KERNEL32.dll.SystemTimeToTzSpecificLocalTimeEx" "$LOGS/wine-probe-zip-create-default.err"; then
+  fail_wine_probe zip-create-default "stderr does not name SystemTimeToTzSpecificLocalTimeEx"
+fi
+if grep -q "TzSpecificLocalTimeToSystemTimeEx" "$LOGS/wine-probe-zip-create-default.err"; then
+  fail_wine_probe zip-create-default "stderr names the readback API instead of the creation API"
+fi
+if grep -q '^--- PASS' "$LOGS/wine-probe-zip-create-default.out"; then
+  fail_wine_probe zip-create-default "probe reported PASS"
+fi
+if [ -e "$PROBE_DIR/work/zip-create-default/probe/probe.zip" ]; then
+  fail_wine_probe zip-create-default "default abort published probe.zip"
+fi
+echo "  default mtime: BLOCKED-BY-WINE at SystemTimeToTzSpecificLocalTimeEx (rc=1, only staging, no published archive)"
+
+run_wine_probe zip-create-tmoff "$WRITE_MODULES/official-amd64" official-zip-create-tmoff
+if [ "$WINE_PROBE_RC" -ne 1 ]; then
+  fail_wine_probe zip-create-tmoff "tm- probe should create and then abort on readback with rc=1"
+fi
+if ! grep -qF "tmoff create succeeded: files=6 dirs=3 failure=0" "$LOGS/wine-probe-zip-create-tmoff.out"; then
+  fail_wine_probe zip-create-tmoff "missing tmoff create success line"
+fi
+if ! grep -qF "unimplemented function KERNEL32.dll.TzSpecificLocalTimeToSystemTimeEx" "$LOGS/wine-probe-zip-create-tmoff.err"; then
+  fail_wine_probe zip-create-tmoff "stderr does not name TzSpecificLocalTimeToSystemTimeEx"
+fi
+if grep -q "SystemTimeToTzSpecificLocalTimeEx" "$LOGS/wine-probe-zip-create-tmoff.err"; then
+  fail_wine_probe zip-create-tmoff "stderr names the creation API instead of the readback API"
+fi
+if grep -q '^--- PASS' "$LOGS/wine-probe-zip-create-tmoff.out"; then
+  fail_wine_probe zip-create-tmoff "probe reported PASS"
+fi
+TMOFF_ZIP="$PROBE_DIR/work/zip-create-tmoff/probe/probe.zip"
+if [ ! -f "$TMOFF_ZIP" ]; then
+  fail_wine_probe zip-create-tmoff "tm- creation did not publish probe.zip"
+fi
+if ! "$ORACLE" t "$TMOFF_ZIP" > "$LOGS/wine-probe-tmoff-oracle-t.out" 2>&1; then
+  fail_wine_probe zip-create-tmoff "7zz t rejected the tm- created archive"
+fi
+if ! grep -q "Everything is Ok" "$LOGS/wine-probe-tmoff-oracle-t.out"; then
+  fail_wine_probe zip-create-tmoff "7zz t did not report Everything is Ok"
+fi
+if ! "$ORACLE" l -slt "$TMOFF_ZIP" > "$LOGS/wine-probe-tmoff-oracle-list.txt" 2>&1; then
+  fail_wine_probe zip-create-tmoff "7zz l failed on the tm- created archive"
+fi
+if ! python3 - "$LOGS/wine-probe-tmoff-oracle-list.txt" <<'PY'
+import sys
+
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+items = []
+cur = None
+in_items = False
+for line in lines:
+    if line.startswith("----------"):
+        in_items = True
+        continue
+    if not in_items:
+        continue
+    if line.startswith("Path = "):
+        if cur is not None:
+            items.append(cur)
+        cur = {"path": line[len("Path = "):], "folder": False, "modified": "", "encrypted": ""}
+    elif cur is not None:
+        if line.startswith("Folder = "):
+            cur["folder"] = line.split(" = ", 1)[1].strip() == "+"
+        elif line.startswith("Modified = "):
+            cur["modified"] = line.split(" = ", 1)[1].strip()
+        elif line.startswith("Encrypted = "):
+            cur["encrypted"] = line.split(" = ", 1)[1].strip()
+if cur is not None:
+    items.append(cur)
+files = [i for i in items if not i["folder"]]
+dirs = [i for i in items if i["folder"]]
+ok = True
+def check(cond, msg):
+    global ok
+    if not cond:
+        ok = False
+        print("tmoff listing: " + msg, file=sys.stderr)
+check(len(items) == 9, "items=%d want 9" % len(items))
+check(len(files) == 6, "files=%d want 6" % len(files))
+check(len(dirs) == 3, "dirs=%d want 3" % len(dirs))
+check(all(i["modified"].startswith("1980-01-01") for i in items), "not all Modified are 1980-01-01: %r" % sorted(set(i["modified"] for i in items)))
+check(not any(i["encrypted"] == "+" for i in items), "archive unexpectedly encrypted")
+sys.exit(0 if ok else 1)
+PY
+then
+  fail_wine_probe zip-create-tmoff "7zz listing of the tm- created archive failed expectations"
+fi
+echo "  tm-: creation succeeded (6 files/3 dirs) and published probe.zip; 7zz t ok, 6 files/3 dirs, Modified 1980-01-01, unencrypted; readback BLOCKED-BY-WINE at TzSpecificLocalTimeToSystemTimeEx (rc=1)"
+
+echo "Wine limitation probes behaved as expected: source-built DOS-only ZIP normal; official x64 default-mtime ZIP creation blocked at SystemTimeToTzSpecificLocalTimeEx; official x64 DOS-only ZIP read and tm- ZIP readback blocked at TzSpecificLocalTimeToSystemTimeEx; tm- creation verified by 7zz before its readback block (no fake DLL, no skip counted as pass)"
 
 echo "== ARM64 compile-only checks (never executed) =="
 {

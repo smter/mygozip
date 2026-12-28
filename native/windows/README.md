@@ -17,19 +17,37 @@ adapter does not install the MSIX, run the bundled UI, sign anything, or make
 the product Windows-supported; real Windows, host write activation and
 platform acceptance remain gates.
 
-Official x64 **ZIP creation** currently crashes inside the pinned
-`K7Base.dll` because Wine 11 lacks
-`KERNEL32.SystemTimeToTzSpecificLocalTimeEx` and
-`KERNEL32.TzSpecificLocalTimeToSystemTimeEx` (the same probe with mtime
-disabled reaches the second API). Source-built x64 ZIP creation works, source
-and official x64 7z creation work, and extraction of 7z/ZIP works on both x64
-origins. The script records the official ZIP crash as a Wine limitation; it is
-not counted as a pass and no stub DLL is injected. The Go tests skip those
-official ZIP creation subtests only when the script sets
+Official x64 **ZIP creation** is limited under Wine 11. With default properties
+(mtime stored), creation aborts inside the pinned `K7Base.dll` at the missing
+`KERNEL32.SystemTimeToTzSpecificLocalTimeEx`. With `tm-` (mtime not stored),
+creation succeeds: it publishes a ZIP whose entries carry only DOS timestamps
+(1980-01-01), and 7zz reads it as unencrypted when no password is supplied.
+Reading that ZIP back with the official x64 Core then aborts at the second
+missing API, `KERNEL32.TzSpecificLocalTimeToSystemTimeEx`. Source-built x64 ZIP
+creation and readback work; source and official x64 7z creation work; extraction
+of 7z and of ZIPs whose entries carry the extended timestamp extra works on both
+x64 origins.
+
+Official x64 **DOS-time-only ZIP reads** are blocked under Wine 11 for the same
+reason. A ZIP whose entries carry only DOS date/time and no extended timestamp
+extra makes official x64 `inspect` abort at
+`KERNEL32.TzSpecificLocalTimeToSystemTimeEx` through the `kpidMTime` DOS-time
+conversion, before extraction can start. The source-built x64 Core inspects,
+tests and extracts that same ZIP normally; the adapter has no source-specific
+branch. Extraction of DOS-only ZIPs is verified on source-built only; official
+x64 extraction is verified for 7z and for ZIPs with the extended timestamp extra
+(the 7zz fixtures).
+
+The script records the official x64 blocked cases as Wine limitations: its
+dedicated probes assert `rc=1`, the exact missing API in stderr, and, for the
+default creation abort, that no archive is published. A blocked probe is never
+counted as a pass, and no stub DLL is injected. The Go tests skip the official
+ZIP creation subtests only when the script sets
 `MYGOZIP_WINCOM_TEST_WINE_ZIP_BLOCKED=1`; without that explicit Wine marker they
-attempt the real creation, so a real Windows host is not auto-skipped. A
-separate probe runs the crashing case on purpose and requires the missing-API
-signature.
+attempt the real creation, so a real Windows host is not auto-skipped.
+
+HIDDEN/SYSTEM attributes do not propagate through Wine's `os.Lstat`; see the
+attribute observation under "Not implemented or not verified".
 
 ## What the adapter does
 
@@ -219,14 +237,16 @@ node native/scripts/write-windows-manifest.mjs --module tmp/windows-safe-write/w
 bash native/scripts/test-windows-wine.sh
 ```
 
-`test-windows-wine.sh` owns `tmp/windows-safe-write/wine` as its private
-prefix; it never runs `wineserver -k` against a default prefix, never installs
-the MSIX and never runs the UI. Logs are written under
-`tmp/windows-safe-write/logs/`. The 7zz oracle
-(`MYGOZIP_ORACLE_7ZZ`, default `/opt/homebrew/bin/7zz`) creates the fixtures,
-its listings, and independently verifies created archives and committed trees.
-This is not the old probe report; the script runs the shipping adapter through
-the real worker protocol.
+`test-windows-wine.sh` owns `$WORK/wine` as its private prefix (default
+`tmp/windows-safe-write/wine`); it never runs `wineserver -k` against a default
+prefix, never installs the MSIX and never runs the UI. Logs are written under
+`$WORK/logs/`. The limitation probes are generated under
+`$WORK/windows-wine-limitations/` and compiled with `go test -c -overlay`, so no
+product Go file is modified; their logs are `logs/wine-probe-*.out/.err`. The 7zz
+oracle (`MYGOZIP_ORACLE_7ZZ`, default `/opt/homebrew/bin/7zz`) creates the
+fixtures, its listings, and independently verifies created archives and committed
+trees. This is not the old probe report; the script runs the shipping adapter
+through the real worker protocol.
 
 The script covers:
 
@@ -247,8 +267,20 @@ The script covers:
   no-echo fatals; manifest read/write mode tamper rejection;
 - independent 7zz oracle checks for both x64 origins on created archives and
   committed extraction trees. Source-built covers all 7z and ZIP creation
-  cases; official x64 covers 7z creation and all extraction cases, with the
-  official ZIP creation Wine limitation recorded by an explicit crash probe;
+  cases; official x64 covers 7z creation and extraction of 7z and
+  extended-timestamp ZIP cases. DOS-only ZIP extraction and official ZIP
+  creation are covered by the limitation probes below, not by the oracle;
+- Wine timezone limitation probes, each in its own process: a DOS-only ZIP
+  without the extended timestamp extra (generated by the script) is inspected,
+  tested and extracted by source-built x64 (2 items, test ok, extract ok) and
+  inspected by official x64 (expected rc=1 abort at
+  `TzSpecificLocalTimeToSystemTimeEx`); official x64 default-mtime ZIP creation
+  is expected to abort with rc=1 at `SystemTimeToTzSpecificLocalTimeEx` and
+  publish nothing; official x64 `tm-` ZIP creation succeeds with 6 files/3 dirs
+  and is checked by 7zz `t`/`l` (6 files, 3 dirs, Modified 1980-01-01,
+  unencrypted) before readback is expected to abort with rc=1 at
+  `TzSpecificLocalTimeToSystemTimeEx`. Blocked cases are recorded as Wine
+  limitations and never counted as passes;
 - ARM64 `CGO_ENABLED=0` compile/static checks only, never executed.
 
 Passing this script establishes the evidence above under Wine 11 x64
@@ -260,11 +292,25 @@ signed distribution or platform acceptance.
 
 - **Real Windows** x64 or ARM64 execution. All runtime evidence is Wine 11 x64
   simulation on macOS arm64. ARM64 is compile/static only.
-- **Official x64 ZIP creation under Wine 11**: blocked by the missing K7Base
-  timezone APIs described above; 7z creation and all extraction paths are
-  verified. Real Windows is expected to provide these APIs but has not run; the
-  Wine-only skip marker is not set there, so those subtests would attempt real
-  creation instead of skipping.
+- **Official x64 ZIP creation under Wine 11**: the default mtime path is
+  blocked at `SystemTimeToTzSpecificLocalTimeEx`. With `tm-`, creation succeeds
+  and produces a DOS-time ZIP (1980-01-01) that 7zz reads as unencrypted, but
+  readback is blocked at `TzSpecificLocalTimeToSystemTimeEx`. Source-built x64
+  ZIP creation and readback work. Real Windows is expected to provide these
+  APIs but has not run; the Wine-only skip marker is not set there, so those
+  subtests would attempt real creation instead of skipping.
+- **Official x64 DOS-only ZIP read/extract under Wine 11**: ZIP entries carrying
+  only DOS timestamps (no extended timestamp extra) abort official x64
+  `inspect` at `TzSpecificLocalTimeToSystemTimeEx`; source-built x64 inspects,
+  tests and extracts them normally. Official x64 extraction is verified for 7z
+  and for ZIPs with the extended timestamp extra. Real Windows is unverified.
+- **Windows attributes under Wine 11**: after `SetFileAttributes(0x26)`
+  (HIDDEN|SYSTEM), Wine reports `GetFileAttributes=0x26`, but Go `os.Lstat`
+  (`Win32FileAttributeData`) and the adapter's source scan both see `0x20`, so
+  the created archive stores `0x20` for that item. The adapter matches its source
+  scan; this is Wine's `Lstat` propagation behavior, not an adapter bug or an
+  attribute rewrite. HIDDEN/SYSTEM fidelity on real Windows is unverified;
+  check an attributes round-trip on real Windows.
 - **Host Windows write activation**: `internal/enginehost` still reports
   staged writes unsupported on Windows; that switch is a separate root unit.
   This unit only changes the Windows worker adapter, its manifest contract and

@@ -17,20 +17,22 @@ func WithPrompter(ctx context.Context, p Prompter) context.Context {
 	return context.WithValue(ctx, prompterContextKey{}, p)
 }
 
+// secretBox keeps the password bytes only in closure captures. Its fields are
+// function values, so fmt reflection over a Secret or a containing value never
+// reaches the byte slice.
 type secretBox struct {
-	b []byte
+	read func() []byte
+	wipe func()
 }
 
-// String keeps fmt from printing the secret bytes if a Secret is logged by
-// accident. Secret itself does not implement fmt.Stringer, json.Marshaler or
-// encoding.TextMarshaler.
-func (b *secretBox) String() string { return "[redacted]" }
-
 // Secret carries a password from a Prompter to one worker answer frame. It
-// deliberately exposes no String, JSON or byte accessor. The zero Secret
-// answers the prompt with null (cancel); use NewSecret(nil) for an empty
-// password. The client clears the shared bytes after the answer frame is
-// written, so a Secret must not be reused for a second prompt.
+// deliberately exposes no String, JSON or byte accessor. fmt can only reach
+// pointer and function values, so logging a Secret with any verb never prints
+// the password bytes (addresses may appear). The zero Secret answers the prompt
+// with null (cancel);
+// use NewSecret(nil) for an empty password. The client wipes the shared bytes
+// after the answer frame is written, so a Secret must not be reused for a
+// second prompt.
 type Secret struct {
 	box *secretBox
 }
@@ -38,15 +40,17 @@ type Secret struct {
 // NewSecret copies value into an opaque Secret.
 func NewSecret(value []byte) Secret {
 	cp := append([]byte(nil), value...)
-	return Secret{box: &secretBox{b: cp}}
+	return Secret{box: &secretBox{
+		read: func() []byte { return cp },
+		wipe: func() { clearBytes(cp); cp = nil },
+	}}
 }
 
 func (s *Secret) clear() {
 	if s == nil || s.box == nil {
 		return
 	}
-	clearBytes(s.box.b)
-	s.box.b = nil
+	s.box.wipe()
 	s.box = nil
 }
 
@@ -61,7 +65,7 @@ func encodeAnswer(promptID uint64, s Secret) []byte {
 	if s.box == nil {
 		payload = append(payload, "null"...)
 	} else {
-		payload = appendJSONString(payload, s.box.b)
+		payload = appendJSONString(payload, s.box.read())
 	}
 	return append(payload, '}')
 }

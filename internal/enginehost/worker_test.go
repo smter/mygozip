@@ -1230,12 +1230,28 @@ func TestRealWorkerEncryptedPrompt(t *testing.T) {
 	}
 	cases := []encCase{{"enc.7z", enc7z, password7z}, {"enc.zip", encZip, passwordZip}}
 	var prompts atomic.Int32
+	type capturedPassword struct {
+		backing []byte
+		secret  Secret
+	}
+	var captured []capturedPassword
+	recordPrompter := func(pw string) promptFunc {
+		return func(ctx context.Context, p Prompt) (Secret, error) {
+			prompts.Add(1)
+			if p.Kind != "password" || p.Message == "" {
+				return Secret{}, errors.New("invalid password prompt")
+			}
+			secret := NewSecret([]byte(pw))
+			captured = append(captured, capturedPassword{backing: secret.box.read(), secret: secret})
+			return secret, nil
+		}
+	}
 	for _, tc := range cases {
 		src, err := NewFileSource(tc.path)
 		if err != nil {
 			t.Fatalf("NewFileSource: %v", err)
 		}
-		pctx := WithPrompter(ctx, passwordPrompter(tc.password, &prompts))
+		pctx := WithPrompter(ctx, recordPrompter(tc.password))
 		listing, err := c.InspectIndexed(pctx, src, "")
 		if err != nil {
 			t.Fatalf("%s inspect with password: %v", tc.name, err)
@@ -1251,6 +1267,20 @@ func TestRealWorkerEncryptedPrompt(t *testing.T) {
 			t.Fatalf("%s TestResult = %+v", tc.name, res)
 		}
 	}
+	if len(captured) == 0 {
+		t.Fatalf("no password secrets were captured")
+	}
+	for i, got := range captured {
+		if left := got.secret.box.read(); left != nil {
+			t.Fatalf("captured secret %d still exposes %d bytes after the answer", i, len(left))
+		}
+		for j, b := range got.backing {
+			if b != 0 {
+				t.Fatalf("captured secret %d backing byte %d survived the answer", i, j)
+			}
+		}
+	}
+	t.Logf("captured %d password secrets; shared backing bytes are wiped", len(captured))
 	// 7z header encryption prompts for inspect and test; Zip AES leaves names
 	// readable, so inspect needs no password while test prompts once.
 	if got := prompts.Load(); got < 3 || got > 4 {

@@ -168,7 +168,7 @@ type Budget struct {
 	usedBytes     int64
 	activeSlots   int
 	retainedBytes int64
-	leases        map[string]*Lease
+	leases        map[string]*leaseState
 	waiters       []*waiter
 }
 
@@ -184,7 +184,7 @@ func NewBudget(p Policy) (*Budget, error) {
 	if err := p.Validate(); err != nil {
 		return nil, err
 	}
-	return &Budget{policy: p, leases: make(map[string]*Lease)}, nil
+	return &Budget{policy: p, leases: make(map[string]*leaseState)}, nil
 }
 
 // Policy returns the current policy snapshot.
@@ -316,8 +316,8 @@ func (b *Budget) Usage() Usage {
 		ActiveSlots:   b.activeSlots,
 		Queue:         b.queueStateLocked(),
 	}
-	for _, l := range b.leases {
-		switch l.state {
+	for _, s := range b.leases {
+		switch s.state {
 		case LeaseActive:
 			u.ActiveLeases++
 		case LeaseRetained:
@@ -334,10 +334,17 @@ func (b *Budget) QueueState() QueueState {
 	return b.queueStateLocked()
 }
 
-// Lease is one admitted reservation. It is created only by an admission, so
-// a queued or waiting request has no Lease. State transitions and accounting
-// are guarded by its budget mutex.
+// Lease is a handle to one admitted reservation. Copying a Lease value is safe:
+// every copy points at the same unexported canonical state, so the reservation
+// is settled at most once and no copy can spend or retain another lease accounting.
+// A queued or waiting request has no Lease. A nil Lease pointer or zero Lease
+// is invalid: query methods return zero values (State returns LeaseInvalid) and
+// settlement methods return an error matching ErrInvalid instead of panicking.
 type Lease struct {
+	s *leaseState
+}
+
+type leaseState struct {
 	budget    *Budget
 	taskID    string
 	bytes     int64
@@ -357,6 +364,9 @@ const (
 	LeaseRetained
 	// LeaseReleased holds nothing and its task id is free for reuse.
 	LeaseReleased
+	// LeaseInvalid is reported by State for a nil or zero Lease handle. It is
+	// never the state of an admitted reservation.
+	LeaseInvalid
 )
 
 // String returns a stable diagnostic name.
@@ -368,52 +378,100 @@ func (s LeaseState) String() string {
 		return "retained"
 	case LeaseReleased:
 		return "released"
+	case LeaseInvalid:
+		return "invalid"
 	default:
 		return "unknown"
 	}
 }
 
-// TaskID returns the opaque key this lease was admitted for.
-func (l *Lease) TaskID() string { return l.taskID }
+func (l *Lease) handle() *leaseState {
+	if l == nil {
+		return nil
+	}
+	return l.s
+}
+
+func invalidLeaseError() error {
+	return fmt.Errorf("%w: lease is nil, zero, or not admitted", ErrInvalid)
+}
+
+// TaskID returns the opaque key this lease was admitted for, or empty for an
+// invalid handle.
+func (l *Lease) TaskID() string {
+	if s := l.handle(); s != nil {
+		return s.taskID
+	}
+	return ""
+}
 
 // Bytes returns the reserved ceiling in logical bytes. It stays charged while
-// active or retained.
-func (l *Lease) Bytes() int64 { return l.bytes }
+// active or retained; an invalid handle reports zero.
+func (l *Lease) Bytes() int64 {
+	if s := l.handle(); s != nil {
+		return s.bytes
+	}
+	return 0
+}
 
 // Slots returns the slot reservation granted at admission. Slots are released
-// by Retain or by final settlement.
-func (l *Lease) Slots() int { return l.slots }
+// by Retain or by final settlement; an invalid handle reports zero.
+func (l *Lease) Slots() int {
+	if s := l.handle(); s != nil {
+		return s.slots
+	}
+	return 0
+}
 
 // Exclusive reports whether admission required the run to be alone.
-func (l *Lease) Exclusive() bool { return l.exclusive }
+func (l *Lease) Exclusive() bool {
+	if s := l.handle(); s != nil {
+		return s.exclusive
+	}
+	return false
+}
 
-// State returns the current lease state.
+// State returns the canonical lease state, or LeaseInvalid for a nil or zero
+// handle.
 func (l *Lease) State() LeaseState {
-	l.budget.mu.Lock()
-	defer l.budget.mu.Unlock()
-	return l.state
+	s := l.handle()
+	if s == nil || s.budget == nil {
+		return LeaseInvalid
+	}
+	b := s.budget
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return s.state
 }
 
 // Release settles an active lease after cleanup was proven: both its bytes and
-// slots are freed and queued admissions are dispatched. It is idempotent for a
-// released lease. Calling Release on a retained lease does not free retained
-// bytes and returns ErrLeaseRetained; call CleanupProven on that same lease
-// once cleanup is explicitly proven.
+// slots are freed and queued admissions are dispatched. All value copies see
+// and settle the same canonical state. It is idempotent for a released lease.
+// Calling Release on a retained lease does not free retained bytes and returns
+// ErrLeaseRetained; call CleanupProven on that same lease once cleanup is
+// explicitly proven.
 func (l *Lease) Release() error {
-	b := l.budget
+	s := l.handle()
+	if s == nil || s.budget == nil {
+		return invalidLeaseError()
+	}
+	b := s.budget
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	switch l.state {
+	switch s.state {
 	case LeaseReleased:
 		return nil
 	case LeaseRetained:
 		return ErrLeaseRetained
+	case LeaseActive:
+		if err := b.settleLocked(s); err != nil {
+			return err
+		}
+		b.dispatchLocked()
+		return nil
+	default:
+		return invalidLeaseError()
 	}
-	if err := b.settleLocked(l); err != nil {
-		return err
-	}
-	b.dispatchLocked()
-	return nil
 }
 
 // Retain records that cleanup was not proven. It immediately frees the
@@ -423,47 +481,81 @@ func (l *Lease) Release() error {
 // CleanupProven is called on this same lease or the process exits; warnings
 // never release them.
 func (l *Lease) Retain() error {
-	b := l.budget
+	s := l.handle()
+	if s == nil || s.budget == nil {
+		return invalidLeaseError()
+	}
+	b := s.budget
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	switch l.state {
+	switch s.state {
 	case LeaseRetained:
+		if err := b.requireCanonicalLocked(s); err != nil {
+			return err
+		}
 		return nil
 	case LeaseReleased:
 		return fmt.Errorf("%w: cannot retain a released lease", ErrInvalid)
+	case LeaseActive:
+		if err := b.requireCanonicalLocked(s); err != nil {
+			return err
+		}
+		if b.usedBytes < s.bytes || b.activeSlots < s.slots || b.retainedBytes > math.MaxInt64-s.bytes {
+			return fmt.Errorf("%w: lease accounting underflow or overflow", ErrInvalid)
+		}
+		b.activeSlots -= s.slots
+		b.retainedBytes += s.bytes
+		s.state = LeaseRetained
+		b.dispatchLocked()
+		return nil
+	default:
+		return invalidLeaseError()
 	}
-	if b.usedBytes < l.bytes || b.activeSlots < l.slots || b.retainedBytes > math.MaxInt64-l.bytes {
-		return fmt.Errorf("%w: lease accounting underflow or overflow", ErrInvalid)
-	}
-	b.activeSlots -= l.slots
-	b.retainedBytes += l.bytes
-	l.state = LeaseRetained
-	b.dispatchLocked()
-	return nil
 }
 
 // CleanupProven is the explicit proof that cleanup for this lease completed.
 // It releases the retained bytes of the lease (and, if still active, its slots)
-// and dispatches queued admissions. It only ever settles this lease, is
-// idempotent on a released lease, and is the only operation that can free bytes
-// retained by Retain. Calling it through another lease cannot release these
-// bytes.
+// and dispatches queued admissions. It only ever settles this canonical lease,
+// is idempotent on a released lease, and is the only operation that can free
+// bytes retained by Retain. Calling it through another lease cannot release
+// these bytes.
 func (l *Lease) CleanupProven() error {
-	b := l.budget
+	s := l.handle()
+	if s == nil || s.budget == nil {
+		return invalidLeaseError()
+	}
+	b := s.budget
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if l.state == LeaseReleased {
+	switch s.state {
+	case LeaseReleased:
 		return nil
+	case LeaseActive, LeaseRetained:
+		if err := b.settleLocked(s); err != nil {
+			return err
+		}
+		b.dispatchLocked()
+		return nil
+	default:
+		return invalidLeaseError()
 	}
-	if err := b.settleLocked(l); err != nil {
-		return err
+}
+
+// requireCanonicalLocked checks that s is still the exact state registered for
+// its task. The caller holds b.mu. It keeps settlement on the canonical
+// reservation even when callers hold value copies of the Lease handle.
+func (b *Budget) requireCanonicalLocked(s *leaseState) error {
+	if s == nil || s.budget != b || s.taskID == "" {
+		return invalidLeaseError()
 	}
-	b.dispatchLocked()
+	if cur, ok := b.leases[s.taskID]; !ok || cur != s {
+		return invalidLeaseError()
+	}
 	return nil
 }
 
 func (b *Budget) admitLocked(adm Admission) *Lease {
-	l := &Lease{
+	s := &leaseState{
 		budget:    b,
 		taskID:    adm.TaskID,
 		bytes:     adm.Bytes,
@@ -473,34 +565,40 @@ func (b *Budget) admitLocked(adm Admission) *Lease {
 	}
 	b.usedBytes += adm.Bytes
 	b.activeSlots += adm.Slots
-	b.leases[adm.TaskID] = l
-	return l
+	b.leases[adm.TaskID] = s
+	return &Lease{s: s}
 }
 
-func (b *Budget) settleLocked(l *Lease) error {
-	if l.state == LeaseReleased {
+func (b *Budget) settleLocked(s *leaseState) error {
+	if s == nil || s.budget != b {
+		return invalidLeaseError()
+	}
+	if s.state == LeaseReleased {
 		return nil
 	}
-	if b.usedBytes < l.bytes {
+	if err := b.requireCanonicalLocked(s); err != nil {
+		return err
+	}
+	if b.usedBytes < s.bytes {
 		return fmt.Errorf("%w: lease byte accounting underflow", ErrInvalid)
 	}
-	switch l.state {
+	switch s.state {
 	case LeaseActive:
-		if b.activeSlots < l.slots {
+		if b.activeSlots < s.slots {
 			return fmt.Errorf("%w: lease slot accounting underflow", ErrInvalid)
 		}
-		b.activeSlots -= l.slots
+		b.activeSlots -= s.slots
 	case LeaseRetained:
-		if b.retainedBytes < l.bytes {
+		if b.retainedBytes < s.bytes {
 			return fmt.Errorf("%w: retained byte accounting underflow", ErrInvalid)
 		}
-		b.retainedBytes -= l.bytes
+		b.retainedBytes -= s.bytes
 	default:
 		return fmt.Errorf("%w: unknown lease state", ErrInvalid)
 	}
-	b.usedBytes -= l.bytes
-	l.state = LeaseReleased
-	delete(b.leases, l.taskID)
+	b.usedBytes -= s.bytes
+	s.state = LeaseReleased
+	delete(b.leases, s.taskID)
 	return nil
 }
 

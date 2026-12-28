@@ -731,6 +731,11 @@ type Capabilities struct {
 	SnapshotID string             `json:"snapshotId"`
 	Build      BuildInfo          `json:"build"`
 	Formats    []FormatCapability `json:"formats"`
+	// SupportsSafeExtract reports that the live build can run the verified safe
+	// extraction path: the runtime can extract at least one format and both the
+	// read and safe-extraction gates are verified. ProjectCapabilities is its
+	// only producer; it never depends on write/create capability.
+	SupportsSafeExtract bool `json:"supportsSafeExtract"`
 }
 
 // Validate checks the snapshot identity, build and per-format invariants.

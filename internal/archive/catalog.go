@@ -634,6 +634,9 @@ type ProjectInput struct {
 // both in the catalog and present in the compiled runtime is omitted; a write
 // also needs its stage gate. Unknown runtime formats appear as read-only when
 // GateRead is verified. Formats absent from the runtime are never advertised.
+// SupportsSafeExtract is projected from the same runtime extractability plus
+// the verified read and safe-extraction gates; it is independent of write or
+// create capability.
 func ProjectCapabilities(in ProjectInput) (Capabilities, error) {
 	build := in.Build
 	if build.Protocol == 0 {
@@ -672,6 +675,7 @@ func ProjectCapabilities(in ProjectInput) (Capabilities, error) {
 		capByFormat[fc.Format] = &copyFC
 	}
 	runtimeFormats := map[Format]RuntimeFormat{}
+	supportsSafeExtract := false
 	for _, rf := range in.Runtime.Formats {
 		if rf.IsHashHandler {
 			continue
@@ -690,6 +694,9 @@ func ProjectCapabilities(in ProjectInput) (Capabilities, error) {
 		fc := FormatCapability{Format: f}
 		if in.Gates.Verified(GateRead) && rf.CanExtract {
 			fc.Read = true
+			if in.Gates.Verified(GateExtractSafe) {
+				supportsSafeExtract = true
+			}
 		}
 		if hasProfile && profile.Writable && rf.CanUpdate && in.Gates.Verified(profile.WriteGate) {
 			if writeMethods := compiledMethods(profile, in.Runtime); writeMethods != nil {
@@ -709,7 +716,7 @@ func ProjectCapabilities(in ProjectInput) (Capabilities, error) {
 		formats = append(formats, *fc)
 	}
 	sort.Slice(formats, func(i, j int) bool { return formats[i].Format < formats[j].Format })
-	result := Capabilities{SnapshotID: in.SnapshotID, Build: build, Formats: formats}
+	result := Capabilities{SnapshotID: in.SnapshotID, Build: build, Formats: formats, SupportsSafeExtract: supportsSafeExtract}
 	if err := result.Validate(); err != nil {
 		return Capabilities{}, fmt.Errorf("project capabilities: %w", err)
 	}

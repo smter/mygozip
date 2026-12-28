@@ -95,7 +95,8 @@ type Options struct {
 	// Zero or missing gates are unavailable, and write gates are never enabled
 	// without both the live write capability and a verified gate: GateCreate
 	// and GateNativeExtension stay false while the engine publishes no writable
-	// format, and GateExtractSafe requires GateCreate.
+	// format, and GateExtractSafe requires the live safe-extraction capability
+	// plus a verified gate without requiring GateCreate.
 	Gates archive.StageGates
 	// PlatformName is the host platform for command availability. Empty derives
 	// it from the build target (darwin => macOS, windows => Windows).

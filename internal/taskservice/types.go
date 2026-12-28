@@ -146,57 +146,91 @@ type TaskEvent struct {
 // record, settings, history or logs. Every answer gets a fresh opaque
 // enginehost.Secret copy. The service destroys it when the batch finishes or
 // the service closes; it must not be reused across sessions.
+//
+// The password bytes live only in closure captures inside box, mirroring
+// enginehost.Secret: its fields are function values, so fmt reflection over a
+// credential, its value copies or any containing value cannot reach the bytes.
+// Destroy wipes the shared backing bytes, and every copy shares that wipe.
 type BatchCredential struct {
-	mu        sync.Mutex
-	password  []byte
-	destroyed bool
+	box *credentialBox
+}
+
+// credentialBox keeps the batch password in closure state. withPassword exposes
+// the shared bytes only to the callback that copies them into a fresh Secret
+// under the same lock; wipe zeroes and drops the shared bytes; isDestroyed
+// reports the state. The closure captures are unreachable through reflection.
+type credentialBox struct {
+	withPassword func(func([]byte)) bool
+	wipe         func()
+	isDestroyed  func() bool
 }
 
 // NewBatchCredential copies password into a transient batch credential.
 func NewBatchCredential(password []byte) *BatchCredential {
-	return &BatchCredential{password: append([]byte(nil), password...)}
+	mu := &sync.Mutex{}
+	shared := append([]byte(nil), password...)
+	destroyed := false
+	return &BatchCredential{box: &credentialBox{
+		withPassword: func(yield func([]byte)) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			if destroyed {
+				return false
+			}
+			yield(shared)
+			return true
+		},
+		wipe: func() {
+			mu.Lock()
+			defer mu.Unlock()
+			for i := range shared {
+				shared[i] = 0
+			}
+			shared = nil
+			destroyed = true
+		},
+		isDestroyed: func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return destroyed
+		},
+	}}
 }
 
-// Destroy wipes the password bytes and makes the credential unusable. It is
-// safe to call more than once.
+// Destroy wipes the shared password bytes and makes the credential unusable.
+// It is safe to call more than once, on a nil or zero-value credential, and
+// from any goroutine.
 func (c *BatchCredential) Destroy() {
-	if c == nil {
+	if c == nil || c.box == nil {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.password != nil {
-		for i := range c.password {
-			c.password[i] = 0
-		}
-		c.password = nil
-	}
-	c.destroyed = true
+	c.box.wipe()
 }
 
-// IsDestroyed reports whether the credential was destroyed.
+// IsDestroyed reports whether the credential was destroyed. A nil or zero
+// value reports destroyed.
 func (c *BatchCredential) IsDestroyed() bool {
-	if c == nil {
+	if c == nil || c.box == nil {
 		return true
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.destroyed
+	return c.box.isDestroyed()
 }
 
 // Password answers one engine prompt with a fresh opaque Secret copy. It
 // implements enginehost.Prompter, so planning and running can use the same
-// explicit source without exposing the password bytes.
-func (c *BatchCredential) Password(ctx context.Context, prompt enginehost.Prompt) (enginehost.Secret, error) {
-	if c == nil {
+// explicit source without exposing the password bytes. The copy is taken while
+// the lock is held, so a concurrent Destroy never tears or observes it.
+func (c *BatchCredential) Password(_ context.Context, _ enginehost.Prompt) (enginehost.Secret, error) {
+	if c == nil || c.box == nil {
 		return enginehost.Secret{}, ErrCredentialDestroyed
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.destroyed {
+	var secret enginehost.Secret
+	if !c.box.withPassword(func(password []byte) {
+		secret = enginehost.NewSecret(password)
+	}) {
 		return enginehost.Secret{}, ErrCredentialDestroyed
 	}
-	return enginehost.NewSecret(c.password), nil
+	return secret, nil
 }
 
 func (s *Service) newTaskIDLocked() string {

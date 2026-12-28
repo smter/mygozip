@@ -95,8 +95,11 @@ func hostPlatform() archive.Platform {
 
 // effectiveGates intersects the caller's independently verified gates with the
 // live capability snapshot. A write gate is never enabled by configuration
-// alone: it also needs the engine to publish a writable format. Read is true
-// only when the live snapshot exposes a readable format.
+// alone: GateCreate and GateNativeExtension also need the engine to publish a
+// writable format. GateExtractSafe needs the live safe-extraction capability
+// projected by the engine plus a verified gate, and is independent of
+// GateCreate; the command catalog still checks the selected format is readable.
+// Read is true only when the live snapshot exposes a readable format.
 func effectiveGates(passed archive.StageGates, caps archive.Capabilities) archive.StageGates {
 	gates := make(archive.StageGates, len(passed)+4)
 	for gate, verified := range passed {
@@ -117,7 +120,7 @@ func effectiveGates(passed archive.StageGates, caps archive.Capabilities) archiv
 	gates[archive.GateRead] = readable
 	gates[archive.GateCreate] = writable && passed[archive.GateCreate]
 	gates[archive.GateNativeExtension] = extensionWritable && passed[archive.GateNativeExtension]
-	gates[archive.GateExtractSafe] = passed[archive.GateExtractSafe] && gates[archive.GateCreate]
+	gates[archive.GateExtractSafe] = caps.SupportsSafeExtract && passed[archive.GateExtractSafe]
 	return gates
 }
 

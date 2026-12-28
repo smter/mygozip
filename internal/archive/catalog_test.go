@@ -934,12 +934,15 @@ func TestProjectCapabilitiesRuntimeIntersection(t *testing.T) {
 
 func TestProjectCapabilitiesGatesAndPlatform(t *testing.T) {
 	runtime := catNativeRuntime()
-	if caps, err := archive.ProjectCapabilities(archive.ProjectInput{SnapshotID: "s", Build: catBuild(), Platform: archive.PlatformMacOS, Runtime: runtime, Gates: nil}); err != nil || len(caps.Formats) != 0 {
-		t.Fatalf("nil gates = %d formats, %v; want no formats", len(caps.Formats), err)
+	if caps, err := archive.ProjectCapabilities(archive.ProjectInput{SnapshotID: "s", Build: catBuild(), Platform: archive.PlatformMacOS, Runtime: runtime, Gates: nil}); err != nil || len(caps.Formats) != 0 || caps.SupportsSafeExtract {
+		t.Fatalf("nil gates = %d formats, safeExtract=%v, %v; want no formats and false", len(caps.Formats), caps.SupportsSafeExtract, err)
 	}
 	readOnly := catCapabilities(t, runtime, archive.PlatformMacOS, archive.StageGates{archive.GateRead: true})
 	if len(readOnly.Formats) == 0 {
 		t.Fatal("GateRead should expose readable formats")
+	}
+	if readOnly.SupportsSafeExtract {
+		t.Error("GateRead alone must not advertise safe extraction")
 	}
 	for _, fc := range readOnly.Formats {
 		if fc.Write {
@@ -961,6 +964,34 @@ func TestProjectCapabilitiesGatesAndPlatform(t *testing.T) {
 	zip, _ := createOnly.Format(archive.FormatZip)
 	if !zip.Write || !catContainsCodec(zip.WriteCodecs, archive.CodecStore) {
 		t.Errorf("zip create capability = %+v", zip)
+	}
+	if createOnly.SupportsSafeExtract {
+		t.Error("GateRead+GateCreate must not advertise safe extraction")
+	}
+	extractOnly := catCapabilities(t, runtime, archive.PlatformMacOS, archive.StageGates{archive.GateRead: true, archive.GateExtractSafe: true})
+	if !extractOnly.SupportsSafeExtract {
+		t.Error("GateRead+GateExtractSafe should advertise safe extraction")
+	}
+	if len(extractOnly.Formats) == 0 {
+		t.Fatal("GateRead+GateExtractSafe should expose readable formats")
+	}
+	for _, fc := range extractOnly.Formats {
+		if fc.Write {
+			t.Errorf("GateRead+GateExtractSafe must not advertise write: %+v", fc)
+		}
+		if !fc.Read {
+			t.Errorf("GateRead+GateExtractSafe format without read: %+v", fc)
+		}
+	}
+	onlyExtract := catCapabilities(t, runtime, archive.PlatformMacOS, archive.StageGates{archive.GateExtractSafe: true})
+	if onlyExtract.SupportsSafeExtract || len(onlyExtract.Formats) != 0 {
+		t.Errorf("GateExtractSafe without GateRead = %d formats, safeExtract=%v; want none and false", len(onlyExtract.Formats), onlyExtract.SupportsSafeExtract)
+	}
+	if all := catCapabilities(t, runtime, archive.PlatformMacOS, catAllGates()); !all.SupportsSafeExtract {
+		t.Error("all gates should advertise safe extraction")
+	}
+	if emptyRuntime, err := archive.ProjectCapabilities(archive.ProjectInput{SnapshotID: "s", Build: catBuild(), Platform: archive.PlatformMacOS, Runtime: archive.RuntimeSnapshot{}, Gates: catAllGates()}); err != nil || emptyRuntime.SupportsSafeExtract {
+		t.Errorf("empty runtime = safeExtract %v, err %v; want false and nil", emptyRuntime.SupportsSafeExtract, err)
 	}
 	extensionOnly := catCapabilities(t, catExtendedRuntime(), archive.PlatformMacOS, archive.StageGates{archive.GateRead: true, archive.GateCreate: true, archive.GateNativeExtension: true})
 	for _, format := range []archive.Format{archive.FormatZstd, archive.FormatBrotli, archive.FormatLZ4, archive.FormatLZ5, archive.FormatLizard} {

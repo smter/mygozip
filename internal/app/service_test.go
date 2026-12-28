@@ -329,6 +329,7 @@ func TestResolveCommandTaskBookmarkAndShareState(t *testing.T) {
 func TestEffectiveGatesNeedLiveCapabilityAndVerifiedGate(t *testing.T) {
 	readOnly := readableZipCaps(t)
 	writeCaps := testCapabilities(t, archive.FormatCapability{Format: archive.FormatZip, Read: true, Write: true})
+	writeCaps.SupportsSafeExtract = true
 	gates := effectiveGates(nil, writeCaps)
 	if gates[archive.GateRead] != true {
 		t.Fatalf("GateRead = %v, want true from live readable caps", gates[archive.GateRead])

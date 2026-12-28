@@ -121,6 +121,31 @@ struct PasswordSource
         password.Wipe_and_Empty();
         isDefined = false;
     }
+
+    void SetPassword(const char *utf8)
+    {
+        if (!utf8)
+            return;
+        password = FromUTF8(utf8);
+        isDefined = true;
+    }
+
+    // Returns false when no password is available (callback cancelled or no
+    // callback). Never silently returns an empty password as defined.
+    bool Ensure()
+    {
+        if (!isDefined) {
+            if (!callbacks || !callbacks->password)
+                return false;
+            char *given = callbacks->password(callbacks->context);
+            if (!given)
+                return false;
+            password = FromUTF8(given);
+            free(given);
+            isDefined = true;
+        }
+        return true;
+    }
 };
 
 class ProgressReporter
@@ -956,6 +981,11 @@ class UpdateUI final: public IUpdateCallbackUI2
     ProgressReporter _progress;
     UString _password;
     bool _hasPassword;
+    // The old archive password is used only when the update callback asks to
+    // decode old data (for example an encrypted solid block that is repacked).
+    // It stays distinct from the new archive password in _password.
+    UString _sourcePassword;
+    bool _hasSourcePassword;
     UInt64 _completed = 0;
 
     void Fail(const FString &path, const char *what, DWORD systemError)
@@ -974,10 +1004,19 @@ public:
     UInt64 FolderCount = 0;
     UInt64 FailureCount = 0;
 
-    UpdateUI(const NZCallbacks *callbacks, const char *password):
-        _callbacks(callbacks), _progress(callbacks), _password(FromUTF8(password)), _hasPassword(password != nullptr) {}
+    UpdateUI(const NZCallbacks *callbacks, const char *password, const char *sourcePassword = nullptr):
+        _callbacks(callbacks), _progress(callbacks), _password(FromUTF8(password)), _hasPassword(password != nullptr),
+        _sourcePassword(FromUTF8(sourcePassword)), _hasSourcePassword(sourcePassword != nullptr) {}
 
     void Finish() { _progress.Report(_completed, true); }
+
+    void Wipe()
+    {
+        _password.Wipe_and_Empty();
+        _hasPassword = false;
+        _sourcePassword.Wipe_and_Empty();
+        _hasSourcePassword = false;
+    }
 
     Z7_IFACE_IMP(IUpdateCallbackUI)
     Z7_IFACE_IMP(IDirItemsCallback)
@@ -1034,6 +1073,8 @@ HRESULT UpdateUI::CryptoGetTextPassword2(Int32 *passwordIsDefined, BSTR *passwor
 
 HRESULT UpdateUI::CryptoGetTextPassword(BSTR *password)
 {
+    if (_hasSourcePassword)
+        return StringToBstr(_sourcePassword, password);
     if (!_hasPassword)
         return E_ABORT;
     return StringToBstr(_password, password);
@@ -1805,3 +1846,8 @@ void nz_hash_destroy(NZHasher *hasher)
         hasher->Hasher->Release();
     delete hasher;
 }
+
+// The update pipeline is kept in its own file and included here so it can use
+// the internal password, update-UI and approved-output stream helpers without
+// exposing them outside this translation unit.
+#include "../update/update.h"

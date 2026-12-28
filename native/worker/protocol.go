@@ -156,6 +156,55 @@ type createToStageMsg struct {
 	Limits        *resourcebudget.Limits `json:"limits,omitempty"`
 }
 
+// updateToStageMsg updates an existing archive into a new archive inside the
+// inherited stage. The old archive is opened read-only from Source; the new
+// archive bytes are written only through the approved output callbacks at
+// Archive (a safe path relative to the stage). Passwords are never request
+// fields: the worker asks through role-typed prompt frames (sourcePassword
+// for the old archive, newPassword for the replacement archive).
+type updateFingerprintMsg struct {
+	Size         int64  `json:"size"`
+	MTimeNano    int64  `json:"mtimeNano"`
+	HeaderSHA256 string `json:"headerSha256"`
+}
+
+type updateInputMsg struct {
+	Source    string `json:"source"`
+	Path      string `json:"path"`
+	Size      *int64 `json:"size,omitempty"`
+	MTimeNano *int64 `json:"mtimeNano,omitempty"`
+}
+
+type updateRenameMsg struct {
+	Index uint32 `json:"index"`
+	Path  string `json:"path"`
+}
+
+type updateCommentMsg struct {
+	Index   uint32 `json:"index"`
+	Comment string `json:"comment"`
+}
+
+type updateToStageMsg struct {
+	Type                string                 `json:"type"`
+	ID                  uint64                 `json:"id"`
+	StageFD             int                    `json:"stageFd"`
+	StageIdentity       string                 `json:"stageIdentity"`
+	Archive             string                 `json:"archive"`
+	Source              string                 `json:"source"`
+	Format              string                 `json:"format"`
+	UpdateMode          string                 `json:"updateMode,omitempty"`
+	Inputs              []updateInputMsg       `json:"inputs,omitempty"`
+	DeleteIndices       []uint32               `json:"deleteIndices,omitempty"`
+	Renames             []updateRenameMsg      `json:"renames,omitempty"`
+	Comments            []updateCommentMsg     `json:"comments,omitempty"`
+	Properties          []propertyMsg          `json:"properties,omitempty"`
+	NeedsSourcePassword bool                   `json:"needsSourcePassword,omitempty"`
+	NeedsNewPassword    bool                   `json:"needsNewPassword,omitempty"`
+	SourceFingerprint   *updateFingerprintMsg  `json:"sourceFingerprint,omitempty"`
+	Limits              *resourcebudget.Limits `json:"limits,omitempty"`
+}
+
 type capabilitiesMsg struct {
 	Type string `json:"type"`
 	ID   uint64 `json:"id"`
@@ -184,6 +233,7 @@ var allowedKeys = map[string]map[string]bool{
 	"extract":         {"type": true, "id": true, "path": true, "destination": true},
 	"extractApproved": {"type": true, "id": true, "path": true, "stageFd": true, "stageIdentity": true, "entries": true, "limits": true},
 	"createToStage":   {"type": true, "id": true, "stageFd": true, "stageIdentity": true, "archive": true, "format": true, "inputs": true, "properties": true, "needsPassword": true, "limits": true},
+	"updateToStage":   {"type": true, "id": true, "stageFd": true, "stageIdentity": true, "archive": true, "source": true, "format": true, "updateMode": true, "inputs": true, "deleteIndices": true, "renames": true, "comments": true, "properties": true, "needsSourcePassword": true, "needsNewPassword": true, "sourceFingerprint": true, "limits": true},
 	"create":          {"type": true, "id": true, "archive": true, "format": true, "inputs": true, "properties": true, "needsPassword": true},
 	"hash":            {"type": true, "id": true, "inputs": true, "algorithms": true, "recursive": true},
 	"capabilities":    {"type": true, "id": true},
@@ -239,6 +289,8 @@ func decodeInbound(payload []byte) (any, *protoError) {
 		target = &extractApprovedMsg{}
 	case "createToStage":
 		target = &createToStageMsg{}
+	case "updateToStage":
+		target = &updateToStageMsg{}
 	case "create":
 		target = &createMsg{}
 	case "hash":
@@ -289,6 +341,8 @@ func requestID(m any) uint64 {
 	case *extractApprovedMsg:
 		return v.ID
 	case *createToStageMsg:
+		return v.ID
+	case *updateToStageMsg:
 		return v.ID
 	case *createMsg:
 		return v.ID
@@ -348,10 +402,29 @@ type doneMsg struct {
 	FailureCount *uint64      `json:"failureCount,omitempty"`
 	Archive      *archiveInfo `json:"archive,omitempty"`
 	Capabilities *engineCaps  `json:"capabilities,omitempty"`
+	// UpdateReceipt is present only in responses to updateToStage. Legacy
+	// create/extract/test/inspect done frames keep their exact shape.
+	UpdateReceipt *updateReceiptMsg `json:"updateReceipt,omitempty"`
 	// Hashes and HashFailures are the typed hash result. A per-item failure keeps
 	// status ok so partial honest results are not mistaken for a protocol error.
 	Hashes       []hashFileResult `json:"hashes,omitempty"`
 	HashFailures []hashFailure    `json:"hashFailures,omitempty"`
+}
+
+// updateReceiptMsg is the typed success receipt of updateToStage. It names the
+// operation, stage identity and staged archive, echoes the old-source
+// fingerprint the worker verified before and after the update, and carries the
+// closed item counts. It is not a content-acceptance proof: the host binds the
+// decoded old content and new inputs to the new archive itself.
+type updateReceiptMsg struct {
+	Operation          string `json:"operation"`
+	StageIdentity      string `json:"stageIdentity"`
+	StagedArchive      string `json:"stagedArchive"`
+	SourceSize         int64  `json:"sourceSize"`
+	SourceMTimeNano    int64  `json:"sourceMTimeNano"`
+	SourceHeaderSHA256 string `json:"sourceHeaderSha256"`
+	InputCount         int    `json:"inputCount"`
+	UpdateMode         string `json:"updateMode,omitempty"`
 }
 
 type errorMsg struct {

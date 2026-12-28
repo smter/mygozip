@@ -59,10 +59,14 @@ func supportsInspectPaging() bool {
 // helloAck field). Old hosts ignore unknown manifest keys; old workers lack the
 // key and keep receiving only the legacy inspect request from new hosts.
 func protocolFeatures() []string {
+	var features []string
 	if supportsInspectPaging() {
-		return []string{inspectPagedFeature}
+		features = append(features, inspectPagedFeature)
 	}
-	return nil
+	if supportsStagedUpdate() {
+		features = append(features, updateToStageFeature)
+	}
+	return features
 }
 
 // handleInspectPaged streams entries page by page and finishes with the normal

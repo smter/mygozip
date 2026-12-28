@@ -41,15 +41,21 @@ type winUpdateState struct {
 	items       []winCreateItem
 	password    string
 	hasPassword bool
-	total       uint64
-	completed   uint64
-	currentPath string
-	lastReport  time.Time
-	reported    bool
-	cancelled   bool
-	failures    uint64
-	fileCount   uint64
-	folderCount uint64
+	// Staged update of an existing archive. pairs is nil for create, which
+	// keeps the create-only callback behavior unchanged.
+	pairs             []winUpdatePair
+	oldArchive        uintptr
+	sourcePassword    string
+	hasSourcePassword bool
+	total             uint64
+	completed         uint64
+	currentPath       string
+	lastReport        time.Time
+	reported          bool
+	cancelled         bool
+	failures          uint64
+	fileCount         uint64
+	folderCount       uint64
 }
 
 func (st *winUpdateState) report(force bool) bool {
@@ -97,6 +103,8 @@ func (st *winUpdateState) clearPassword() {
 	st.mu.Lock()
 	st.password = ""
 	st.hasPassword = false
+	st.sourcePassword = ""
+	st.hasSourcePassword = false
 	st.mu.Unlock()
 }
 
@@ -156,6 +164,36 @@ func updateGetUpdateItemInfo(this, index, newData, newProps, indexInArchive uint
 	if obj == nil || obj.update == nil {
 		return winEFail
 	}
+	st := obj.update
+	if st.pairs != nil {
+		idx := int(uint32(index))
+		if idx < 0 || idx >= len(st.pairs) {
+			return winEInvalidArg
+		}
+		pair := st.pairs[idx]
+		if newData != 0 {
+			if pair.newData {
+				*(*int32)(winPtr(newData)) = 1
+			} else {
+				*(*int32)(winPtr(newData)) = 0
+			}
+		}
+		if newProps != 0 {
+			if pair.newProps {
+				*(*int32)(winPtr(newProps)) = 1
+			} else {
+				*(*int32)(winPtr(newProps)) = 0
+			}
+		}
+		if indexInArchive != 0 {
+			if pair.indexInArchive < 0 {
+				*(*uint32)(winPtr(indexInArchive)) = 0xFFFFFFFF
+			} else {
+				*(*uint32)(winPtr(indexInArchive)) = uint32(pair.indexInArchive)
+			}
+		}
+		return winSOK
+	}
 	_ = index
 	if newData != 0 {
 		*(*int32)(winPtr(newData)) = 1
@@ -181,6 +219,9 @@ func updateGetProperty(this, index, propID, value uintptr) uintptr {
 	winResetProp(pv)
 	st := obj.update
 	idx := int(uint32(index))
+	if st.pairs != nil {
+		return winUpdateGetProperty(st, idx, uint32(propID), value, pv)
+	}
 	if idx < 0 || idx >= len(st.items) {
 		return winEInvalidArg
 	}
@@ -234,6 +275,16 @@ func updateGetStream(this, index, inStream uintptr) uintptr {
 	*(*uintptr)(winPtr(inStream)) = 0
 	st := obj.update
 	idx := int(uint32(index))
+	if st.pairs != nil {
+		if idx < 0 || idx >= len(st.pairs) {
+			return winEInvalidArg
+		}
+		pair := st.pairs[idx]
+		if !pair.newData || pair.dirIndex < 0 || pair.dirIndex >= len(st.items) {
+			return winEFail
+		}
+		return winUpdateOpenStream(st, st.items[pair.dirIndex], inStream)
+	}
 	if idx < 0 || idx >= len(st.items) {
 		return winEInvalidArg
 	}
@@ -342,9 +393,14 @@ func updateCryptoGetTextPassword(this, password uintptr) uintptr {
 	st := obj.update
 	st.mu.Lock()
 	cancelled, has, pw := st.cancelled, st.hasPassword, st.password
+	hasSource, sourcePw := st.hasSourcePassword, st.sourcePassword
 	st.mu.Unlock()
 	if cancelled {
 		return winEAbort
+	}
+	if hasSource {
+		has = true
+		pw = sourcePw
 	}
 	if !has {
 		return winEAbort

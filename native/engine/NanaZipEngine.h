@@ -267,6 +267,77 @@ NZResult nz_create_to_output(const char *archiveName, const char *format,
                              const NZCreateOptions *options, const NZCallbacks *callbacks,
                              const NZOutputCallbacks *output);
 
+// Updating an existing archive writes a complete new archive through the output
+// callbacks (one file item, index 0). The existing archive at sourcePath is
+// opened read-only and is never modified. The request either adds/updates
+// filesystem inputs with one of the four NanaZip update modes, or applies
+// explicit delete/rename/comment operations to old archive item indices;
+// inputs and explicit operations cannot be mixed in one call. Renames of a
+// directory also rename its archived children, and deletes of a directory
+// also delete its archived children. Comments are stored only by handlers that
+// support item comments (ZIP); other handlers return NZStatusUnsupported. All
+// structures below are additive to C ABI version 2.
+typedef enum {
+    NZUpdateModeAddAndReplace = 0,
+    NZUpdateModeUpdateAndAdd = 1,
+    NZUpdateModeFreshen = 2,
+    NZUpdateModeSynchronize = 3,
+} NZUpdateMode;
+
+typedef struct {
+    // Absolute filesystem path of the file or directory to read.
+    const char *source;
+    // Safe relative archive path; its last component must equal the source's
+    // basename.
+    const char *path;
+} NZUpdateInput;
+
+typedef struct {
+    // Index in the old archive listing.
+    uint32_t index;
+    // Safe relative archive path the item is renamed to.
+    const char *path;
+} NZUpdateRename;
+
+typedef struct {
+    uint32_t index;
+    const char *comment;
+} NZUpdateComment;
+
+typedef struct {
+    // Absolute path of the existing archive, opened read-only.
+    const char *sourcePath;
+    // Engine format name ("7z", "zip", ...); must match the opened archive.
+    const char *format;
+    const NZUpdateInput *inputs;
+    uint32_t inputCount;
+    // NZUpdateMode; only used when inputs are present.
+    uint32_t updateMode;
+    const uint32_t *deleteIndices;
+    uint32_t deleteCount;
+    const NZUpdateRename *renames;
+    uint32_t renameCount;
+    const NZUpdateComment *comments;
+    uint32_t commentCount;
+    const NZProperty *properties;
+    uint32_t propertyCount;
+    // Password roles for this one call. sourcePassword decrypts the old
+    // archive (NULL asks callbacks->password when needed). newPassword
+    // encrypts the new archive; when NULL, an encrypted old archive keeps its
+    // encryption using the source password and a plain old archive stays
+    // plain. Missing or wrong old passwords make the call fail instead of
+    // silently writing a plain archive. Both stay in memory for this call only.
+    const char *sourcePassword;
+    const char *newPassword;
+} NZUpdateOptions;
+
+// Updates the existing archive at sourcePath and streams the complete new
+// archive bytes through output callbacks. No final destination path is opened;
+// the caller owns the staged output. On failure or cancel output->abort_item is
+// called and the source archive is never modified.
+NZResult nz_update_to_output(const char *archiveName, const NZUpdateOptions *options,
+                             const NZCallbacks *callbacks, const NZOutputCallbacks *output);
+
 #ifdef __cplusplus
 }
 #endif

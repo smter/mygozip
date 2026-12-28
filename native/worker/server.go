@@ -204,6 +204,8 @@ func (s *server) handle(req request) {
 		s.handleExtractApproved(se, m)
 	case *createToStageMsg:
 		s.handleCreateToStage(se, m)
+	case *updateToStageMsg:
+		s.handleUpdateToStage(se, m)
 	case *createMsg:
 		s.handleCreate(se, m)
 	case *hashMsg:

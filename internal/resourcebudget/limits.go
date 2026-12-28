@@ -1,6 +1,10 @@
-// Package resourcebudget is the pure logical-byte ledger used by a staged
-// write. It tracks reserved logical extents before bytes reach the staging
-// filesystem and has no I/O or third-party dependencies.
+// Package resourcebudget holds the pure logical resource policy for staged
+// writes: per-run ceilings and their derived stage splits, the per-file
+// stage byte ledger, listing-memory estimates, and the shared admission
+// ledger of run ceilings and concurrency slots. It tracks reserved logical
+// extents before bytes reach the staging filesystem and has no I/O or
+// third-party dependencies. Nothing here is a physical disk, RSS, or OS
+// quota, and nothing here is an OS sandbox.
 package resourcebudget
 
 import (

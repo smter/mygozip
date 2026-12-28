@@ -1,0 +1,166 @@
+{
+  "schema": 1,
+  "generatedAt": "2026-12-28T03:45:00Z",
+  "upstream": {
+    "repository": "https://github.com/M2Team/NanaZip.git",
+    "tag": "7.0.1935.0",
+    "tagObject": "5a02ab42a74cd9feb9fd25f23f0bf4d8b449447b",
+    "commit": "b41904d1c7d5ea8401af91b107f8f6c9411d3df5",
+    "version": "7.0.1935.0",
+    "licenseUrl": "https://github.com/M2Team/NanaZip/blob/b41904d1c7d5ea8401af91b107f8f6c9411d3df5/License.md"
+  },
+  "release": {
+    "pageUrl": "https://github.com/M2Team/NanaZip/releases/tag/7.0.1935.0",
+    "publishedAt": "2026-12-18T16:32:33Z",
+    "bundle": {
+      "name": "NanaZip_7.0.1935.0.msixbundle",
+      "url": "https://github.com/M2Team/NanaZip/releases/download/7.0.1935.0/NanaZip_7.0.1935.0.msixbundle",
+      "sha256": "7b1944649655e0d1ca908d5793410afd56755ff702718b8f87142f1fad839ca1",
+      "bytes": 12610492
+    },
+    "packages": {
+      "x64": {
+        "name": "NanaZipPackage_7.0.1935.0_x64.msix",
+        "sha256": "629389aeae4deeb830e8c27ce234033622ecfcf2ff5c8a1e4dec2dcf2377ffe6",
+        "bytes": 6204256
+      },
+      "arm64": {
+        "name": "NanaZipPackage_7.0.1935.0_arm64.msix",
+        "sha256": "6a0f9800979ed82d70399c804a53b22cfaeb971b256e683a157a8eaf8cd9a813",
+        "bytes": 6395472
+      }
+    }
+  },
+  "origins": {
+    "source-built-amd64": {
+      "kind": "source-built",
+      "arch": "amd64",
+      "priority": "preferred x64 origin",
+      "version": "",
+      "versionSource": "none",
+      "sourceNote": "MinGW-w64 GCC 16.2.0 self-build from the pinned stable tag and native patches (task-44 win-probe); not original M2Team release binaries and carries no PE version resource.",
+      "winBuildSha256": "124cb9882eeef2b58b5ef460de83720463277c0eaf0faf3802c1500922e15dd1",
+      "provenance": "tmp/native-engine-worker/win-experiment/win-build.json",
+      "files": [
+        {
+          "name": "NanaZip.Core.dll",
+          "role": "core",
+          "sha256": "0af77d6b2b9c973979a9d6446e1f896bcfedbb42a5796867c94dcb438631dfd4",
+          "bytes": 6448209,
+          "version": "",
+          "versionSource": "none"
+        }
+      ],
+      "licenseKeys": [
+        "nanazip",
+        "readme",
+        "mileMobility"
+      ]
+    },
+    "official-msix-amd64": {
+      "kind": "official-msix",
+      "arch": "amd64",
+      "priority": "control or fallback x64 origin",
+      "version": "7.0.1935.0",
+      "versionSource": "pe-fileversion",
+      "files": [
+        {
+          "name": "NanaZip.Core.dll",
+          "role": "core",
+          "sha256": "2db267f3bd03b502c660e00b3cf4618aaf42a7bcd79fa637b2eb21cb47dcfa25",
+          "bytes": 2083328,
+          "version": "7.0.1935.0",
+          "versionSource": "pe-fileversion"
+        },
+        {
+          "name": "NanaZip.Codecs.dll",
+          "role": "codecs",
+          "sha256": "37f976dbb211bd6f1c1c3b16a647baba1cee75611a3042c2d096db18fd2ee19f",
+          "bytes": 1442304,
+          "version": "7.0.1935.0",
+          "versionSource": "pe-fileversion"
+        },
+        {
+          "name": "K7Base.dll",
+          "role": "base",
+          "sha256": "e6a7f2314d715fce9cf53b474412999a32ca488097db8e8e12a1205844bb84e7",
+          "bytes": 64000,
+          "version": "7.0.1935.0",
+          "versionSource": "pe-fileversion"
+        }
+      ],
+      "licenseKeys": [
+        "nanazip",
+        "readme"
+      ]
+    },
+    "official-msix-arm64": {
+      "kind": "official-msix",
+      "arch": "arm64",
+      "priority": "only fixed origin for ARM64; compile and static metadata only, never executed here",
+      "version": "7.0.1935.0",
+      "versionSource": "pe-fileversion",
+      "files": [
+        {
+          "name": "NanaZip.Core.dll",
+          "role": "core",
+          "sha256": "34e7c0d6adfcacf13bcfdfdd6ecee5173d71b65f1e32a7e8d87d32d723b14e53",
+          "bytes": 2510848,
+          "version": "7.0.1935.0",
+          "versionSource": "pe-fileversion"
+        },
+        {
+          "name": "NanaZip.Codecs.dll",
+          "role": "codecs",
+          "sha256": "9ac8a82f55dc856f7d4861b6dee1c46a20f6ac59d20b5d01b03a4939c0f403e2",
+          "bytes": 1418752,
+          "version": "7.0.1935.0",
+          "versionSource": "pe-fileversion"
+        },
+        {
+          "name": "K7Base.dll",
+          "role": "base",
+          "sha256": "45424682958eac5a4c015818d7c97779106ff535d0e572e421fce9a98ce97bcc",
+          "bytes": 56832,
+          "version": "7.0.1935.0",
+          "versionSource": "pe-fileversion"
+        }
+      ],
+      "licenseKeys": [
+        "nanazip",
+        "readme"
+      ]
+    }
+  },
+  "licenses": {
+    "nanazip": {
+      "path": "NanaZip-License.md",
+      "source": "https://github.com/M2Team/NanaZip/blob/b41904d1c7d5ea8401af91b107f8f6c9411d3df5/License.md",
+      "sha256": "4123a8c6561828c4303d9bd7991189075f238461b216ce58aac5dd40a6fe0dbe",
+      "bytes": 27452,
+      "note": "NanaZip own source is MIT; SevenZip folders follow the 7-Zip License; third-party code keeps its own licenses. Binary redistribution must reproduce the notices; final BOM review is still required before shipping."
+    },
+    "readme": {
+      "path": "NanaZip-ReadMe.md",
+      "source": "https://github.com/M2Team/NanaZip/blob/b41904d1c7d5ea8401af91b107f8f6c9411d3df5/ReadMe.md",
+      "sha256": "2448c7e1fdd3116766b2125fbb99cb66165fcfe012a67729810cb7c2e26a50ff",
+      "bytes": 19375,
+      "note": "Upstream readme shipped as a notice; not a license."
+    },
+    "mileMobility": {
+      "path": "Mile.Mobility-License.md",
+      "source": "https://github.com/ProjectMile/Mile.Mobility/blob/e4f1c2eb60e902bfe5c8a4f0cbf492656018d3ce/License.md",
+      "sha256": "64fe7c7656d85f4efbcafa1ebbdc1e07e39d9657f9e3ddd041dd7e78d1572f7c",
+      "bytes": 1085,
+      "note": "MIT; covers the Mile.Mobility headers linked into the source-built Core."
+    }
+  },
+  "runtime": {
+    "tested": "Wine 11.0 x86-64 in its own private WINEPREFIX on macOS arm64; not a real Windows host",
+    "realWindows": false,
+    "arm64": "cross-compiled and statically inspected only; never executed",
+    "msixInstalled": false,
+    "uiRun": false,
+    "zsCodecs": "NanaZip.ZS.Codecs.dll is not loaded or enabled by this adapter; Brotli/LZ4/LZ5/Lizard remain a separate codec stage"
+  }
+}

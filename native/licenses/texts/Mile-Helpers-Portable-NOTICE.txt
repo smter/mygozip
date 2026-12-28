@@ -1,0 +1,30 @@
+/*
+ * PROJECT:    Mouri Internal Library Essentials
+ * FILE:       Mile.Helpers.Portable.Base.Unstaged.h
+ * PURPOSE:    Definition for unstaged portable essential helper functions
+ *
+ * LICENSE:    The MIT License
+ *
+ * MAINTAINER: MouriNaruto (Kenji.Mouri@outlook.com)
+ */
+
+/*
+ * PROJECT:    Mouri Internal Library Essentials
+ * FILE:       Mile.Helpers.Portable.Base.Unstaged.cpp
+ * PURPOSE:    Implementation for unstaged portable essential helper functions
+ *
+ * LICENSE:    The MIT License
+ *
+ * MAINTAINER: MouriNaruto (Kenji.Mouri@outlook.com)
+ */
+
+/*
+ * Portable subset of Mile.Helpers.CppBase (Mile.Windows.Helpers 1.0.1485,
+ * MIT, Kenji Mouri / M2-Team) for the POSIX NanaZip.Codecs build.
+ *
+ * Only the helpers NanaZip.Codecs calls are provided. ComObject keeps the
+ * upstream interface chaining and reference counting; IID lookup uses
+ * NzUuid<T>() instead of the MSVC __uuidof extension.
+ */
+
+MyGoZip distribution note: these are the Mile helper headers/copies used by the POSIX NanaZip.Codecs port and are licensed under the MIT License; the MIT license text is in Mile.Windows.Helpers-1.0.1485-License.md (Copyright (c) Kenji Mouri. All rights reserved.). native/codecs-port/src/mile_helpers_posix.cpp is original MyGoZip port code under the root LICENSE.

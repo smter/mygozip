@@ -1,0 +1,2426 @@
+{
+  "schema": 1,
+  "scope": "MyGoZip darwin-arm64 runtime: MyGoZip.app (MyGoZip executable + engine-worker + NanaZip.Core.so + NanaZip.ZS.Codecs.so + NanaZip.Codecs.so). Engineering license inventory, not a legal opinion and not a compliance certification.",
+  "generatedBy": "Curated by task-115 (license-bundle-source) from the pinned source trees; verified and packaged by native/scripts/collect-license-bundle.mjs.",
+  "pins": {
+    "repo": {
+      "name": "MyGoZip",
+      "license": "MIT",
+      "copyright": "Copyright (c) 2026 MyGoZip contributors",
+      "licensePath": "LICENSE",
+      "licenseSha256": "1727a7cafa943e5749cfdf345122a4ee30435426c85da7ec3b1c7d8da8806429"
+    },
+    "nanazip": {
+      "repository": "https://github.com/M2Team/NanaZip",
+      "tag": "7.0.1935.0",
+      "tagObject": "5a02ab42a74cd9feb9fd25f23f0bf4d8b449447b",
+      "commit": "b41904d1c7d5ea8401af91b107f8f6c9411d3df5",
+      "preparedMarker": "commit=b41904d1c7d5ea8401af91b107f8f6c9411d3df5\nmile=e4f1c2eb60e902bfe5c8a4f0cbf492656018d3ce\npatches=5cf93de72a1fc26b31e565e6425f49bf9f800355c657553099d096035deaf91f",
+      "licensePath": "License.md",
+      "licenseSha256": "7d2fafc68a01f7a4c3c9d31a2614f2f6677585110aa14c1a985364872be2e832",
+      "licenseBytes": 28059,
+      "patches": [
+        {
+          "file": "native/patches/0001-restore-upstream-7zip-posix-files.patch",
+          "sha256": "12c9de072f1760d83319fc4f2f890668942a2d33c2261b1477cca27fbd52f88b"
+        },
+        {
+          "file": "native/patches/0002-port-nanazip-modifications-to-posix.patch",
+          "sha256": "1e81f510078a26c559bad12485e465218343d9b7a62bf8ddc533dcf993cfe534"
+        }
+      ],
+      "patchOverallSha256": "5cf93de72a1fc26b31e565e6425f49bf9f800355c657553099d096035deaf91f"
+    },
+    "mileMobility": {
+      "repository": "https://github.com/ProjectMile/Mile.Mobility",
+      "commit": "e4f1c2eb60e902bfe5c8a4f0cbf492656018d3ce",
+      "licenseSha256": "64fe7c7656d85f4efbcafa1ebbdc1e07e39d9657f9e3ddd041dd7e78d1572f7c",
+      "licenseBytes": 1085
+    },
+    "go": {
+      "version": "go1.27.3",
+      "licenseSha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+      "licenseBytes": 1453,
+      "patentsSha256": "96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc",
+      "patentsBytes": 1303
+    },
+    "goModules": [
+      {
+        "module": "github.com/egoist/mygo",
+        "version": "v1.0.0-beta.17",
+        "licenseSha256": "f0b56f4ab53beb6e18c5e155219c2e2b6000b5475c0ae3ddb3af3894fd9349b4",
+        "licenseBytes": 1074
+      },
+      {
+        "module": "github.com/ebitengine/purego",
+        "version": "v0.11.1",
+        "licenseSha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+        "licenseBytes": 11357
+      },
+      {
+        "module": "github.com/go-text/typesetting",
+        "version": "v0.3.5",
+        "licenseSha256": "6b1bf94c77d7faa0ce94f8745595bfaf4c404f8b3873f5c2ce55ca15f8e44eca",
+        "licenseBytes": 3006
+      },
+      {
+        "module": "golang.org/x/sys",
+        "version": "v0.50.0",
+        "licenseSha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+        "licenseBytes": 1453
+      },
+      {
+        "module": "golang.org/x/text",
+        "version": "v0.43.0",
+        "licenseSha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+        "licenseBytes": 1453
+      }
+    ],
+    "mileJson": {
+      "package": "Mile.Json",
+      "version": "1.0.1057",
+      "repository": "https://github.com/ProjectMile/Mile.Json",
+      "nupkgSha256": "65102331b4dd23ac11ad47921fc535f93ee670013b06634e10662e14c3035d44",
+      "licenseSha256": "f9386d4176d4d4a609a95d43f057cbfab37725280ce8a6f7572f0c4adc522db1",
+      "note": "nuspec pins version and repository URL only; no git commit in the package; NuGet signature not verified."
+    },
+    "mileWindowsHelpers": {
+      "package": "Mile.Windows.Helpers",
+      "version": "1.0.1485",
+      "nupkgSha256": "6f9cb81a34346ff2d05394c4f67455adac0acd75aaf8d6852a3162a9a7160dd3",
+      "licenseSha256": "f9386d4176d4d4a609a95d43f057cbfab37725280ce8a6f7572f0c4adc522db1",
+      "note": "portable header subset derived in native/codecs-port/include/Mile.Helpers.CppBase.h; version-only pin."
+    },
+    "nlohmannJson": {
+      "version": "3.12.0",
+      "licenseSha256": "46a65cffd1ea955132d95a8dd921640714a8d6b537d2e4e482d31145ae95b603",
+      "evidence": {
+        "root": "repo",
+        "file": "native/codecs-port/third_party/mile-json/Mile.Json.Implementation/json.hpp",
+        "lines": "68-70",
+        "sha256": "9741feb5b9292ca5767528bc2a60336dbc629fa2fa78a50074af51e9293dd512"
+      }
+    },
+    "brotli": {
+      "version": "1.2.1",
+      "licenseSha256": "3d180008e36922a4e8daec11c34c7af264fed5962d07924aea928c38e8663c94",
+      "evidence": {
+        "root": "nanazip",
+        "file": "NanaZip.ZS.Codecs/Brotli/common/version.h",
+        "lines": "20-22",
+        "sha256": "df0ab24adec6905cb9f4d76f2fae87e8ec1dd462ff88379064afdcedab015e6d"
+      },
+      "note": "version-matched upstream tag v1.2.1; LICENSE not present in vendored tree."
+    },
+    "zstd": {
+      "version": "1.6.0",
+      "licenseSha256": "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8",
+      "selectedLicense": "BSD-3-Clause",
+      "alternative": "GPLv2 (upstream COPYING; not selected)",
+      "evidence": {
+        "root": "nanazip",
+        "file": "NanaZip.Codecs/Zstandard/zstd.h",
+        "lines": "112-114",
+        "sha256": "9f9f9bd2f5435297aa5768bab2177ce383d6f51762e94fc22ca299e2858139da"
+      },
+      "note": "version-matched upstream tag v1.6.0; LICENSE/COPYING not present in vendored tree."
+    },
+    "blake3": {
+      "version": "1.8.7",
+      "licenseA2Sha256": "00fcc7a934ddbc9ece2a7cc063ac788e284b703b1d705ccbba72d462aa97921e",
+      "licenseCC0Sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+      "evidence": {
+        "root": "nanazip",
+        "file": "NanaZip.Codecs/BLAKE3/blake3.h",
+        "lines": "33",
+        "sha256": "7fe2c39d4e1c30c4f53f7cb94f46e7649dbc6df6f2cfe0b3a17ae3f350ec21ef"
+      },
+      "note": "version-matched upstream tag 1.8.7; no license file in vendored tree."
+    },
+    "lizard": {
+      "version": "2.2.0",
+      "evidence": {
+        "root": "nanazip",
+        "file": "NanaZip.ZS.Codecs/Lizard/lizard_compress.h",
+        "lines": "71-73",
+        "sha256": "c31c268e2f98673ec73f79d0a43ac62f25062edf2cd103c2dff9c9faceebc1e9"
+      },
+      "note": "5 FSE/HUF entropy files are dual BSD-3/GPLv2; BSD-3 selected; original Yann Collet/Facebook copyrights retained."
+    },
+    "lz5": {
+      "version": "1.5.1",
+      "evidence": {
+        "root": "nanazip",
+        "file": "NanaZip.ZS.Codecs/LZ5/lz5.h",
+        "lines": "49-52",
+        "sha256": "47c4b6451b06399abd1d982cbefeb41a483c108eef701773dd30ce1a709aba56"
+      },
+      "note": "vendored headers carry full BSD-2 text."
+    },
+    "kanzi": {
+      "version": null,
+      "note": "no explicit version in the vendored NanaZip subset; no NOTICE file; identified only by pinned NanaZip tree."
+    },
+    "gmssl": {
+      "version": null,
+      "note": "no explicit version in the vendored SM3 subset; no NOTICE file; identified only by pinned NanaZip tree."
+    },
+    "rhash": {
+      "version": null,
+      "note": "no independent version pinned by NanaZip; per-file notices retained; upstream COPYING 0BSD differs from vendored headers."
+    },
+    "freebsd": {
+      "version": null,
+      "note": "FreeBSD UFS header subset in the pinned NanaZip tree; no independent version pinned."
+    }
+  },
+  "artifacts": [
+    {
+      "path": "Contents/MacOS/MyGoZip",
+      "role": "app executable",
+      "components": [
+        "mygozip",
+        "go-runtime",
+        "mygo",
+        "purego",
+        "go-text",
+        "x-sys",
+        "x-text"
+      ]
+    },
+    {
+      "path": "Contents/Resources/bin/engine-worker",
+      "role": "engine worker",
+      "components": [
+        "mygozip",
+        "go-runtime",
+        "x-sys",
+        "x-text",
+        "sevenzip",
+        "mile-mobility"
+      ]
+    },
+    {
+      "path": "Contents/Resources/bin/NanaZip.Core.so",
+      "role": "dynamic engine core",
+      "components": [
+        "mygozip",
+        "sevenzip",
+        "unrar",
+        "lzfse",
+        "lz4",
+        "xxhash",
+        "zstd",
+        "mile-mobility"
+      ]
+    },
+    {
+      "path": "Contents/Resources/bin/NanaZip.ZS.Codecs.so",
+      "role": "dynamic ZS codecs module",
+      "components": [
+        "sevenzip",
+        "brotli",
+        "kanzi",
+        "lizard",
+        "lz5",
+        "lz4",
+        "xxhash",
+        "zstd"
+      ]
+    },
+    {
+      "path": "Contents/Resources/bin/NanaZip.Codecs.so",
+      "role": "dynamic extra read-only formats and hashers module",
+      "components": [
+        "mygozip",
+        "nanazip",
+        "sevenzip",
+        "blake3",
+        "freebsd",
+        "gmssl",
+        "lz4",
+        "xxhash",
+        "zstd",
+        "rhash",
+        "mile-json",
+        "nlohmann-json",
+        "mile-helpers",
+        "mile-mobility"
+      ]
+    }
+  ],
+  "components": [
+    {
+      "id": "mygozip",
+      "name": "MyGoZip original code",
+      "noticesLabel": "MyGoZip",
+      "license": "MIT",
+      "copyright": [
+        "Copyright (c) 2026 MyGoZip contributors"
+      ],
+      "copyrightSource": "license-text",
+      "texts": [
+        "project-license"
+      ],
+      "sourceFiles": [],
+      "notes": "Original MyGoZip code: Go app/worker, native C ABI, POSIX shims, codecs-port overlay and port code, build scripts and patches authored by this project. Modifications to upstream files do not relicense the upstream files."
+    },
+    {
+      "id": "nanazip",
+      "name": "NanaZip own code",
+      "noticesLabel": "NanaZip",
+      "license": "MIT",
+      "copyright": [
+        "Copyright (c) M2-Team and Contributors. All rights reserved."
+      ],
+      "copyrightSource": "license-text",
+      "texts": [
+        "nanazip-license"
+      ],
+      "sourceFiles": [],
+      "notes": "NanaZip own source is MIT per License.md lines 7-9, excluding SevenZip folders and third-party libraries."
+    },
+    {
+      "id": "sevenzip",
+      "name": "7-Zip / NanaZip SevenZip code",
+      "noticesLabel": "7-Zip",
+      "license": "7-Zip License (LGPL-2.1-or-later; unRAR restriction for RAR code; LZFSE BSD-3 for LZFSE code)",
+      "copyright": [
+        "7-Zip Copyright (C) 1999-2021 Igor Pavlov."
+      ],
+      "copyrightSource": "license-text",
+      "texts": [
+        "nanazip-license",
+        "lgpl-2.1"
+      ],
+      "sourceFiles": [],
+      "notes": "Statically linked in engine-worker (68 SevenZip source files from NanaZip.Universal/SevenZip) and compiled into NanaZip.Core.so, NanaZip.ZS.Codecs.so and NanaZip.Codecs.so. RAR code is compiled only into NanaZip.Core.so."
+    },
+    {
+      "id": "unrar",
+      "name": "unRAR-derived RAR decoders in NanaZip.Core.so",
+      "noticesLabel": "unRAR",
+      "license": "7-Zip License with unRAR license restriction",
+      "copyright": [
+        "All copyrights to original unRAR code are owned by Alexander Roshal."
+      ],
+      "copyrightSource": "license-text",
+      "texts": [
+        "nanazip-license"
+      ],
+      "sourceFiles": [],
+      "notes": "RAR1/2/3/5 decoders, handlers and crypto are compiled into NanaZip.Core.so only; product reads RAR and does not create RAR archives. The restriction text is in NanaZip-License.md lines 152-165 and quoted in THIRD_PARTY_NOTICES.md."
+    },
+    {
+      "id": "lzfse",
+      "name": "LZFSE decoder",
+      "noticesLabel": "LZFSE",
+      "license": "BSD-3-Clause (Apple) as embedded in the 7-Zip License",
+      "copyright": [
+        "Copyright (c) 2015-2016, Apple Inc. All rights reserved."
+      ],
+      "copyrightSource": "license-text",
+      "texts": [
+        "nanazip-license"
+      ],
+      "sourceFiles": [],
+      "notes": "LzfseDecoder.cpp is compiled into NanaZip.Core.so; the BSD-3 text is embedded in NanaZip-License.md lines 113-149."
+    },
+    {
+      "id": "go-runtime",
+      "name": "Go runtime and standard library",
+      "noticesLabel": "Go",
+      "license": "BSD-3-Clause and Go PATENTS grant",
+      "copyright": [
+        "Copyright 2009 The Go Authors."
+      ],
+      "copyrightSource": "license-text",
+      "texts": [
+        "go-license",
+        "go-patents"
+      ],
+      "sourceFiles": [],
+      "notes": "go1.27.3; statically linked into the MyGoZip executable and engine-worker."
+    },
+    {
+      "id": "mygo",
+      "name": "github.com/egoist/mygo v1.0.0-beta.17",
+      "noticesLabel": "github.com/egoist/mygo",
+      "license": "MIT",
+      "copyright": [
+        "Copyright (c) 2026 MyGo contributors"
+      ],
+      "copyrightSource": "license-text",
+      "texts": [
+        "mygo-license"
+      ],
+      "sourceFiles": [],
+      "notes": "Resolved by go.mod/go.sum; license copied from the Go module cache."
+    },
+    {
+      "id": "purego",
+      "name": "github.com/ebitengine/purego v0.11.1",
+      "noticesLabel": "purego",
+      "license": "Apache-2.0",
+      "copyright": [],
+      "copyrightSource": "license-text",
+      "texts": [
+        "purego-license"
+      ],
+      "sourceFiles": [],
+      "notes": "Apache-2.0 module LICENSE; no NOTICE file and no copyright line in the module LICENSE (attribution is the module path/version)."
+    },
+    {
+      "id": "go-text",
+      "name": "github.com/go-text/typesetting v0.3.5",
+      "noticesLabel": "go-text/typesetting",
+      "license": "Unlicense OR BSD-3-Clause",
+      "copyright": [
+        "Copyright 2021 The go-text authors"
+      ],
+      "copyrightSource": "license-text",
+      "texts": [
+        "go-text-typesetting-license"
+      ],
+      "sourceFiles": [],
+      "notes": "Resolved by go.mod/go.sum; license copied from the Go module cache."
+    },
+    {
+      "id": "x-sys",
+      "name": "golang.org/x/sys v0.50.0",
+      "noticesLabel": "golang.org/x/sys",
+      "license": "BSD-3-Clause and Go PATENTS grant",
+      "copyright": [
+        "Copyright 2009 The Go Authors."
+      ],
+      "copyrightSource": "license-text",
+      "texts": [
+        "x-sys-license",
+        "x-sys-patents"
+      ],
+      "sourceFiles": [],
+      "notes": "Resolved by go.mod/go.sum; license copied from the Go module cache."
+    },
+    {
+      "id": "x-text",
+      "name": "golang.org/x/text v0.43.0",
+      "noticesLabel": "golang.org/x/text",
+      "license": "BSD-3-Clause and Go PATENTS grant",
+      "copyright": [
+        "Copyright 2009 The Go Authors."
+      ],
+      "copyrightSource": "license-text",
+      "texts": [
+        "x-text-license",
+        "x-text-patents"
+      ],
+      "sourceFiles": [],
+      "notes": "Resolved by go.mod/go.sum; license copied from the Go module cache."
+    },
+    {
+      "id": "mile-mobility",
+      "name": "Mile.Mobility",
+      "noticesLabel": "Mile.Mobility",
+      "license": "MIT",
+      "copyright": [
+        "Copyright (c) Kenji Mouri. All rights reserved."
+      ],
+      "copyrightSource": "license-text",
+      "texts": [
+        "mile-mobility-license"
+      ],
+      "sourceFiles": [
+        {
+          "root": "mileDeps",
+          "file": "Mile.Mobility/Mile.Mobility.Portable.Types.h",
+          "sha256": "3026c3487a544a45873490bb8f6f543c26fe06947c1b31784021cf6c989330f8"
+        },
+        {
+          "root": "mileDeps",
+          "file": "Mile.Mobility/Mile.Mobility.Utilities.FixedInteger.c",
+          "sha256": "412826c48be82d6a2c035b5753b969bf54e693e8c82850f84477a4be5ceac0bc"
+        },
+        {
+          "root": "mileDeps",
+          "file": "Mile.Mobility/Mile.Mobility.Utilities.MemoryAccess.c",
+          "sha256": "8af4ed44b0137b431cc7ba88ec26ac33b795a5650d6d161451c3d1bc0d3ae9bd"
+        }
+      ],
+      "notes": "Commit e4f1c2eb60e902bfe5c8a4f0cbf492656018d3ce. Headers are used by the project shim and Core; FixedInteger/MemoryAccess C sources are compiled into NanaZip.Codecs.so."
+    },
+    {
+      "id": "mile-json",
+      "name": "Mile.Json 1.0.1057",
+      "noticesLabel": "Mile.Json",
+      "license": "MIT",
+      "copyright": [
+        "Copyright (c) Kenji Mouri. All rights reserved."
+      ],
+      "copyrightSource": "license-text",
+      "texts": [
+        "mile-json-license"
+      ],
+      "sourceFiles": [
+        {
+          "root": "repo",
+          "file": "native/codecs-port/third_party/mile-json/Mile.Json.h",
+          "sha256": "724bcd74be27f1dbeafc5f8b9b48199ff4a8a919a55cdca340d57bee89b787db"
+        },
+        {
+          "root": "repo",
+          "file": "native/codecs-port/third_party/mile-json/Mile.Json.cpp",
+          "sha256": "c76821d836cedc248c2f2a86df924cdf0a7a299d99f6d32f7a7667b4df52ee00"
+        },
+        {
+          "root": "repo",
+          "file": "native/codecs-port/third_party/mile-json/Mile.Json.Implementation/json.hpp",
+          "sha256": "9741feb5b9292ca5767528bc2a60336dbc629fa2fa78a50074af51e9293dd512"
+        },
+        {
+          "root": "repo",
+          "file": "native/codecs-port/third_party/mile-json/Mile.Json.nuspec",
+          "sha256": "5254bbae62f3831ce1ca56689c253b6435147b05dbf9f103253fb1c621f607b6"
+        }
+      ],
+      "notes": "NuGet 1.0.1057; repository copy under native/codecs-port/third_party/mile-json matches the extracted package (nupkg sha256 65102331...). nuspec records the repository URL but no git commit; NuGet signature not verified here."
+    },
+    {
+      "id": "nlohmann-json",
+      "name": "nlohmann/json 3.12.0 (embedded in Mile.Json)",
+      "noticesLabel": "nlohmann/json",
+      "license": "MIT",
+      "copyright": [
+        "Copyright (c) 2013-2025 Niels Lohmann"
+      ],
+      "copyrightSource": "license-text",
+      "texts": [
+        "nlohmann-json-license"
+      ],
+      "sourceFiles": [
+        {
+          "root": "repo",
+          "file": "native/codecs-port/third_party/mile-json/Mile.Json.Implementation/json.hpp",
+          "sha256": "9741feb5b9292ca5767528bc2a60336dbc629fa2fa78a50074af51e9293dd512"
+        }
+      ],
+      "notes": "Version 3.12.0 pinned by json.hpp macros lines 68-70; header carries SPDX MIT + copyright; full MIT text is the version-matched upstream LICENSE.MIT."
+    },
+    {
+      "id": "mile-helpers",
+      "name": "Mile.Windows.Helpers 1.0.1485 portable subset and Mile helper copies",
+      "noticesLabel": "Mile.Windows.Helpers",
+      "license": "MIT",
+      "copyright": [
+        "Copyright (c) Kenji Mouri. All rights reserved."
+      ],
+      "copyrightSource": "license-text",
+      "texts": [
+        "mile-windows-helpers-license",
+        "mile-helpers-notice"
+      ],
+      "sourceFiles": [
+        {
+          "root": "repo",
+          "file": "native/codecs-port/include/Mile.Helpers.CppBase.h",
+          "sha256": "83f8bffb3621bf0fdca929af7d9f0785250debe8436fb80910285dd3b29a6096"
+        },
+        {
+          "root": "repo",
+          "file": "native/codecs-port/src/mile_helpers_posix.cpp",
+          "sha256": "0cd702b9f3019a5c8d2d65fb631440285f6f1dd7290f5f23fcac404f21fd0412"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Mile.Helpers.Portable.Base.Unstaged.h",
+          "sha256": "000928f956ef187a06a0ea43790dc988a073ce00987e5499d7279cdc54d8c17e"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Mile.Helpers.Portable.Base.Unstaged.cpp",
+          "sha256": "07774ba225e7a02cab8a4109773268e2dc0d0c213fd8f262a6b40d89e7b5f354"
+        }
+      ],
+      "notes": "Derived portable header native/codecs-port/include/Mile.Helpers.CppBase.h states it is a portable subset of Mile.Windows.Helpers 1.0.1485; NanaZip.Codecs carries Mile.Helpers.Portable.Base.Unstaged.{h,cpp} (header says LICENSE: The MIT License, maintainer MouriNaruto). License text from NuGet Mile.Windows.Helpers 1.0.1485; version-only pin."
+    },
+    {
+      "id": "brotli",
+      "name": "Brotli 1.2.1",
+      "noticesLabel": "Brotli",
+      "license": "MIT",
+      "copyright": [
+        "Copyright 2010 Google Inc. All Rights Reserved.",
+        "Copyright 2013 Google Inc. All Rights Reserved.",
+        "Copyright 2014 Google Inc. All Rights Reserved.",
+        "Copyright 2015 Google Inc. All Rights Reserved.",
+        "Copyright 2016 Google Inc. All Rights Reserved.",
+        "Copyright 2017 Google Inc. All Rights Reserved.",
+        "Copyright 2025 Google Inc. All Rights Reserved."
+      ],
+      "copyrightSource": "source-headers",
+      "texts": [
+        "brotli-license",
+        "brotli-notice"
+      ],
+      "sourceFiles": [
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/common/constants.c",
+          "sha256": "f5fff418bfa46c4f9ea5dd9e7d57304346ad18510fd9d6951a94d5a92b260b59"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/common/context.c",
+          "sha256": "fd4b87933b27ec274a29042e849e9fea74ba41877cacc408fa222bd20216f503"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/common/dictionary.c",
+          "sha256": "0f8604c39f5cd78858a67014014da64fea7cbd9d92e326445af031164853fd71"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/common/platform.c",
+          "sha256": "2624fdc26225103deaf8da2668af812d18644a9487df829fcec9937b69b20745"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/common/shared_dictionary.c",
+          "sha256": "e1ddba038a2dce4d25569a0d8e7b85d4256f2d51d70fbcebc431d5a50bae5230"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/common/transform.c",
+          "sha256": "455da93cfcaeef9a498705dc305f18ef076de0dfe0c84d6a30d92cf0c8b0134d"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/dec/bit_reader.c",
+          "sha256": "23cf066c06f9733cc70346dde0db3a6bba72eb895c2c1791ab50799159d8368d"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/dec/dec_static_init.c",
+          "sha256": "10ab58807fee1e96e12e9808d3dfa74db8078ae78cb053b0525736727e28cc08"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/dec/decode.c",
+          "sha256": "89bd174aa6c70e8fc47c818cd56d5db8e7063f4f69d29e93f336181a8ae25f53"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/dec/huffman.c",
+          "sha256": "0734f2047c35cb80ec7ac3792ff7292496fe9bb73a50123f0d218df12f66f5cd"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/dec/prefix.c",
+          "sha256": "b05c509af855690743e83aeb0d3cc9f983415b1ea5ffbd8cde8c8a161044ec49"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/dec/state.c",
+          "sha256": "3a4631a05717c88d26ff2dc7a689bc1f234d7bbdbb86f629d08ecb510ab85499"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/backward_references.c",
+          "sha256": "dc8595399fc90810d0bbf670807bb98c47dea5ef29d88748b124c86a6cc10018"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/backward_references_hq.c",
+          "sha256": "08adee45b3dcf2b9dffdde9600cacacc585e6bb3aec001269742e1c7aebbb713"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/bit_cost.c",
+          "sha256": "89ddd028ec38cc03c2b5f60544d0a463845c859f324ac25c428ccfb4f3c203b0"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/block_splitter.c",
+          "sha256": "5584071e1d5179265f59bd0007cadd994c2786c9f465fea473f0ec86234af04d"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/brotli_bit_stream.c",
+          "sha256": "becaf8b21504cfb7f01cb0419eddf1cd0b6f4be55872650ef9b1e6766c49c506"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/cluster.c",
+          "sha256": "be1f8aae0247066e5481e38c19ce24b3d00ff55cf9713358c05b8cd35061614e"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/command.c",
+          "sha256": "a4b5e97fdb0d54af964d91259d097e43b081f91582a1451a1e9a4791623020c9"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/compound_dictionary.c",
+          "sha256": "cecd057d047a9b7e0b88d4761f7580b89265a461d6077bdb11a4846ae996829c"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/compress_fragment.c",
+          "sha256": "0ed15c0b98a05c12ac16ab8d573a9a25a0527fec49a09d7310096b41cf1196e0"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/compress_fragment_two_pass.c",
+          "sha256": "cc52d01d085bbb6d1e73125d284b0f6f8798c7830adc67f0fe16de94546d2ca8"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/dictionary_hash.c",
+          "sha256": "bba03246aa9d618be706cd6c30d1da9f55cd6e8ac051f6523d6bdbfe304ca493"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/enc_static_init.c",
+          "sha256": "91dd1c1485a56a02a1ef85a133dc2269663168513381daa144ac94b5e0b85737"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/encode.c",
+          "sha256": "858a1f3e59c900b7128b2e6a9fcadd20ac5f22f5c84e71559bf73bb284249cb1"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/encoder_dict.c",
+          "sha256": "5e448ee756562b41ca24111c3f52ce1f3177a3b0cc353a6da7735b6e4e4b1fd7"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/entropy_encode.c",
+          "sha256": "b378423e38ee45e37a0a480e014327094e390ce7ba556b9bf0ac60d39c486389"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/fast_log.c",
+          "sha256": "d36eca7995691eaeef738c2ef40fd0d0c1140f9d22b2d2c4d3232f237a8aebe9"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/histogram.c",
+          "sha256": "897b484c7e32958a085cc82cca851a2b5945ded9edde7c64fa1f1db2fddf048c"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/literal_cost.c",
+          "sha256": "e7176160018283488e476723df950ddb39f06316b7ca95bba9147a09aa3f49ac"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/memory.c",
+          "sha256": "25aea4c31dceb9f7b1b1789aaa99573277bfb6f231d4e417dbab134da8e5bb49"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/metablock.c",
+          "sha256": "8aff473260e836e5b4ae5133aa54576aa45c16035592ade7ba4641fcdd81b48d"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/static_dict.c",
+          "sha256": "39c539752a2e62c8c3196345b71a4c580caf894229b971d9fd5f7d0a27cbaa78"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/static_dict_lut.c",
+          "sha256": "48da2de5bc8e92280cea82266f9e77b8c16441299a7a782ded7e2fa43eb56940"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/enc/utf8_util.c",
+          "sha256": "13589b448fd9b621e37fcb3c00feb3dc3fd700db36bf5dc4b4749a08084cf954"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Brotli/common/version.h",
+          "sha256": "df0ab24adec6905cb9f4d76f2fae87e8ec1dd462ff88379064afdcedab015e6d"
+        }
+      ],
+      "notes": "35 compiled sources in NanaZip.ZS.Codecs.so. Version 1.2.1 from Brotli/common/version.h:20-22. Vendored tree has no LICENSE file; MIT text is version-matched upstream tag v1.2.1; copyright lines are collected from compiled headers."
+    },
+    {
+      "id": "kanzi",
+      "name": "Kanzi",
+      "noticesLabel": "Kanzi",
+      "license": "Apache-2.0",
+      "copyright": [
+        "Copyright 2011-2026 Frederic Langlet"
+      ],
+      "copyrightSource": "source-headers",
+      "texts": [
+        "apache-2.0",
+        "kanzi-notice"
+      ],
+      "sourceFiles": [
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/Event.cpp",
+          "sha256": "2e34fb07e0430578707618bf322992d3764f31575011551bcd18fc089888a00c"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/Global.cpp",
+          "sha256": "92b386197223fa5c122788e7439e8d29da8924d845763724d28b9fee5a197bcf"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/bitstream/DebugInputBitStream.cpp",
+          "sha256": "1c202fec99d5afdbd9a292a35c83fd58fa794c2d74d1bc10f5995c5e4cde24f1"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/bitstream/DebugOutputBitStream.cpp",
+          "sha256": "51e86cd164f3a0b24fc2bae55e0a9e3b9bc3ccf588f4e47bb64187d9b3549f80"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/bitstream/DefaultInputBitStream.cpp",
+          "sha256": "ca8f01cecac673cc7f198792b06823a31169749c8229faa71c4e79c37db9f801"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/bitstream/DefaultOutputBitStream.cpp",
+          "sha256": "fd6bc4c75fcc4f3cd09142b0e7555da5d524a833ad5398ebb1087380e292f488"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/entropy/ANSRangeDecoder.cpp",
+          "sha256": "3c2321c6ac9bfa66effec5a459d0f9f6eda0f38a2d637bcb15556d32692fe11b"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/entropy/ANSRangeEncoder.cpp",
+          "sha256": "38f4cc92d9b205f7c76269d150eb7d2f7fec621e3d3e2e5fa5c40a257033c0a0"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/entropy/BinaryEntropyDecoder.cpp",
+          "sha256": "9c59ea450ee5ef61feee86ac8f0895a98e7d4c0f3de51f077cd256ac61badb95"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/entropy/BinaryEntropyEncoder.cpp",
+          "sha256": "25f74a2d82575dd16ccd8a5911e41b91538df0db04d18f061c1af97e8a2aa59d"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/entropy/CMPredictor.cpp",
+          "sha256": "50f9d6fa99ac40432101cf98d5218ed80320ecd515199888df35d9d13b086fa8"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/entropy/EntropyUtils.cpp",
+          "sha256": "3c740bcaebb778094c92a91f9dab8e246716211d70502d90b7fe3d88f23127bf"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/entropy/ExpGolombDecoder.cpp",
+          "sha256": "13288e5bfa7186cdfed9b5272291e4d268d76fdb8c525cb57f88d289e21cc9df"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/entropy/ExpGolombEncoder.cpp",
+          "sha256": "a8c754cfbd3240369c89e7acdb3e8ab312def914af369a61835ee2ea4f0b661c"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/entropy/FPAQDecoder.cpp",
+          "sha256": "dca8b63df8558584d58b8a345122992ee4e69a5ce344cf627b128a4566b1688f"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/entropy/FPAQEncoder.cpp",
+          "sha256": "a1f537c5d53dc0f4ca1ed662aae99b1f601f6357413435e99ba27b50899cbf7b"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/entropy/HuffmanCommon.cpp",
+          "sha256": "e9a3943f50a876841988a7fadc894fef11a032740418d67b57e66d66fb35afd4"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/entropy/HuffmanDecoder.cpp",
+          "sha256": "a4c92990204a9e99f9040f107913a77a4d4851ff7d2270017583753f3673e0c9"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/entropy/HuffmanEncoder.cpp",
+          "sha256": "14c19b47b44aaab61b528fd4f2f12bed87ba11158ee80da3050a635fa7d0ede3"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/entropy/RangeDecoder.cpp",
+          "sha256": "93636aa6088359d65105a486dfc412ed4c53607189353f69efec1a8f97622d79"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/entropy/RangeEncoder.cpp",
+          "sha256": "4d3d35bb7f6fd43a6d631baaa1924b416e8d8d821410d3ebd90bf2f2186c9beb"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/entropy/TPAQPredictor.cpp",
+          "sha256": "95d0fc4912879b159b4c242c1375f199314f128cafd9cccc364d01c608a79af4"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/io/CompressedInputStream.cpp",
+          "sha256": "3f8bd76c7efb48b7f536b0c4eeb99746fbc0d9d7ecd5eedef240f530a50f7600"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/io/CompressedOutputStream.cpp",
+          "sha256": "7dbecf15f34d100626bcf39f9a0b88b3dc0e0c58792d3a3d442f58c2655345f7"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/transform/AliasCodec.cpp",
+          "sha256": "5bb1ab1aa3aca10614b9d0a53acd5fb1f9316eb64a836188777ce56904577a74"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/transform/BWT.cpp",
+          "sha256": "60c93cf5c179a5d33d166a5d58e1a6758e1393aae63a5affe2ed710a8eae9043"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/transform/BWTBlockCodec.cpp",
+          "sha256": "fece9cd93e1297bf04b50a31b9ae7c167332af20e4ff924d8cd4f6836b009d27"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/transform/BWTS.cpp",
+          "sha256": "bc65595cbbcb48430d6114e02a7ab3b82bd8bea9c5d2e380bbdd8a38490af035"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/transform/DivSufSort.cpp",
+          "sha256": "d0e11075eab7101fd9e6675ae1e585b8a9329247cf60cdd3ad7ec40dd8d2abe9"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/transform/EXECodec.cpp",
+          "sha256": "bb0f7e04069dd6933b0b094c92ca95e0459fa794976c3b8599ed36334f193ece"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/transform/FSDCodec.cpp",
+          "sha256": "5b80b30b0c76fab517f958756bb8e7619deb970cf09a8d0f80cd1b20547baa95"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/transform/LZCodec.cpp",
+          "sha256": "a09c2c9e6a88bab18e7807dc754cac0e7ed18519abd1f737ca9a6b4cdd6d9bb8"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/transform/RLT.cpp",
+          "sha256": "c6c124d46e5c677fb4d46cdccb68634ff74047f5c51cc78d000c5216e52c326c"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/transform/ROLZCodec.cpp",
+          "sha256": "62da05882ae9c18cdb57ea292f3efaaca25cadf293c58387ba1fa38e80c16562"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/transform/SBRT.cpp",
+          "sha256": "60be5bf74d7454f5c95035108b22e5572a3932f9919196a918b9ef65e12c72ff"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/transform/SRT.cpp",
+          "sha256": "11c3a6047619760ea38ba2b27228ef8a5e839549c28bda1d056613a6b540d10a"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/transform/TextCodec.cpp",
+          "sha256": "c7f613d3c8ee08c7f4b3e4b9cd3f4838668e6fb84a59bb9a3f20329e549ed4fa"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/transform/UTFCodec.cpp",
+          "sha256": "726c44644c6a25f2b2e3c558b66ff1275887346d229dc9bb878f6dc83a2abb12"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/transform/ZRLT.cpp",
+          "sha256": "fc5c7df7d28b37c7a08c07394ab866a9000be027f81c93e5c908e53e27eb8947"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Kanzi/util/WallTimer.cpp",
+          "sha256": "181bd24cf4b0f39995500fa2b88f459eab7d41b6f5da9515673e5b5befc24b17"
+        }
+      ],
+      "notes": "40 compiled sources in NanaZip.ZS.Codecs.so. No explicit version in the vendored subset; identified by the pinned NanaZip tree only. No NOTICE file in the vendored tree; full Apache-2.0 text included."
+    },
+    {
+      "id": "lizard",
+      "name": "Lizard 2.2.0 (plus FSE/HUF entropy subset)",
+      "noticesLabel": "Lizard",
+      "license": "BSD-2-Clause for Lizard files; BSD-3-Clause (selected) or GPLv2 (not selected) for 5 FSE/HUF entropy files",
+      "copyright": [
+        "Copyright (C) 2011-2015, Yann Collet",
+        "Copyright (C) 2011-2016, Yann Collet",
+        "Copyright (C) 2016-2017, Przemyslaw Skibinski",
+        "Copyright (C) 2016-2017, Przemyslaw Skibinski <inikep@gmail.com>",
+        "Copyright (c) 2013-2020, Yann Collet, Facebook, Inc.",
+        "Copyright (c) 2016-2020, Yann Collet, Facebook, Inc."
+      ],
+      "copyrightSource": "source-headers",
+      "texts": [
+        "lizard-notice",
+        "lizard-fse-huf-notice",
+        "zstd-license"
+      ],
+      "sourceFiles": [
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Lizard/entropy/lizard_entropy_common.c",
+          "sha256": "f5e53899a78ba43c60a22699dca5c6bd2e862f67c7a1697381bd4bdbe832c9fc"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Lizard/entropy/lizard_fse_compress.c",
+          "sha256": "b1c4ddb2cdfc9d47f3e4f6dd6d78f0396744c5ea5c481fe03dce897addbea921"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Lizard/entropy/lizard_fse_decompress.c",
+          "sha256": "390ec6e9bb112a0efe76ded94961c0d9a1a2c0132b426e3297a2a89094b23880"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Lizard/entropy/lizard_huf_compress.c",
+          "sha256": "629d544b38c944db49d772f22eb271e8f93c175b700992a4016344e2a953e89a"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Lizard/entropy/lizard_huf_decompress.c",
+          "sha256": "b40eaca47caacceb1deb979c877bd11b228ae7928a43d1f77e8ca22a135b2541"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Lizard/lizard_compress.c",
+          "sha256": "0bc398b2d7c9ed6f3f3b7384dafe71b4cf31513a5a2183959d49df98cee7e438"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Lizard/lizard_decompress.c",
+          "sha256": "6b6c6c2a604b2208c08e63d468268e318321c819c3e7a03068d884465e857fc8"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/Lizard/lizard_frame.c",
+          "sha256": "c0e03d1414c477b35dd17c23ccd0c4185bff01b48d0fb039d89d60acb9b6e101"
+        }
+      ],
+      "notes": "8 compiled sources in NanaZip.ZS.Codecs.so. Version 2.2.0 from Lizard/lizard_compress.h:71-73. 3 Lizard files are BSD-2; 5 files under Lizard/entropy are Yann Collet/Facebook BSD-3/GPLv2 dual. BSD-3 selected; conditions taken from Zstd v1.6.0 LICENSE, original Yann Collet/Facebook copyright notices retained. Vendored tree has no LICENSE/COPYING."
+    },
+    {
+      "id": "lz5",
+      "name": "LZ5 1.5.1",
+      "noticesLabel": "LZ5",
+      "license": "BSD-2-Clause",
+      "copyright": [
+        "Copyright (C) 2011-2015, Yann Collet.",
+        "Copyright (C) 2015, Przemyslaw Skibinski <inikep@gmail.com>"
+      ],
+      "copyrightSource": "source-headers",
+      "texts": [
+        "lz5-notice"
+      ],
+      "sourceFiles": [
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/LZ5/lz5.c",
+          "sha256": "41efb4e96d65bc26edde5481e75b8bc72e834bd0fd3847a4d78213ccba45153d"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/LZ5/lz5frame.c",
+          "sha256": "380d87b0d092ab0e486a383e1520c8051364e8db42003ec672fe59015672f939"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.ZS.Codecs/LZ5/lz5hc.c",
+          "sha256": "90ba8d317166a6e17f7c3ef261c92ebf5bc772bc14c9c334be2b769f3ef34432"
+        }
+      ],
+      "notes": "3 compiled sources in NanaZip.ZS.Codecs.so. Version v1.5.1 from LZ5/lz5.h:49-52. Vendored headers contain full BSD-2 text."
+    },
+    {
+      "id": "lz4",
+      "name": "LZ4",
+      "noticesLabel": "LZ4",
+      "license": "BSD-2-Clause",
+      "copyright": [
+        "Copyright (c) Yann Collet. All rights reserved."
+      ],
+      "copyrightSource": "source-headers",
+      "texts": [
+        "lz4-notice"
+      ],
+      "sourceFiles": [
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/LZ4/lz4.c",
+          "sha256": "b1a9c6491e3ee5029ae3abf381d39594f1cc0717b70b90f9c07951c5be529ba3"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/LZ4/lz4frame.c",
+          "sha256": "610f3f16302f338d87abd117f989c24d7876619932e87a1387d50730f0ca22d3"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/LZ4/lz4hc.c",
+          "sha256": "98414fd7b3a7cffa2eeaba7419bef12b994f7cc014cf5bfee80e2451841b3d32"
+        }
+      ],
+      "notes": "3 compiled sources in NanaZip.Core.so, NanaZip.ZS.Codecs.so and NanaZip.Codecs.so. Vendored headers contain full BSD-2 text. No independent version pin; source is the NanaZip tree."
+    },
+    {
+      "id": "xxhash",
+      "name": "xxHash",
+      "noticesLabel": "xxHash",
+      "license": "BSD-2-Clause",
+      "copyright": [
+        "Copyright (C) 2012-2023 Yann Collet"
+      ],
+      "copyrightSource": "source-headers",
+      "texts": [
+        "xxhash-notice"
+      ],
+      "sourceFiles": [
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/xxHash/xxhash.c",
+          "sha256": "5037853561ab633110e5b3ca8f9028edff1d6b005fdcbcacacd05423e6adfed4"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/xxHash/xxhash.h",
+          "sha256": "e29320186129d267a3bbcc1472cba0b8455ccb456216013da34ef9894b19ad32"
+        }
+      ],
+      "notes": "1 compiled source (and header) in NanaZip.Core.so, NanaZip.ZS.Codecs.so and NanaZip.Codecs.so. Vendored header contains full BSD-2 text. No independent version pin; source is the NanaZip tree."
+    },
+    {
+      "id": "zstd",
+      "name": "Zstandard 1.6.0",
+      "noticesLabel": "Zstandard",
+      "license": "BSD-3-Clause selected (upstream also offers GPLv2; not selected)",
+      "copyright": [
+        "Copyright (C) 2013-2015, Yann Collet",
+        "Copyright (C) 2013-2015, Yann Collet.",
+        "Copyright (C) 2013-2016, Yann Collet",
+        "Copyright (C) 2013-2016, Yann Collet.",
+        "Copyright (C) 2014-2015, Yann Collet.",
+        "Copyright (C) 2014-2016, Yann Collet.",
+        "Copyright (C) 2015, Yann Collet.",
+        "Copyright (C) 2015-2016, Yann Collet.",
+        "Copyright (C) 2016, Yann Collet.",
+        "Copyright (c) 2016 Tino Reichardt",
+        "Copyright (c) Meta Platforms, Inc. and affiliates.",
+        "Copyright (c) Yann Collet, Meta Platforms, Inc. and affiliates."
+      ],
+      "copyrightSource": "source-headers",
+      "texts": [
+        "zstd-license",
+        "zstd-notice"
+      ],
+      "sourceFiles": [
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/common/debug.c",
+          "sha256": "6ddb63bace9a02b0f0de762dfb2ab62f4db9459baa5c54d0ddd454628a984c71"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/common/entropy_common.c",
+          "sha256": "a51921c315de0bb0d4314ef0adb906124ad1d49c85162371d5e824039d2d9010"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/common/error_private.c",
+          "sha256": "f26171a7939658ce5ec494ed81b8ee4f28fdc73fcf3ea4f3440919c982091427"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/common/fse_decompress.c",
+          "sha256": "4a039a8a81962fd66246bbdce9ef2a9c2b09324a941c315d0ad79e33526d260d"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/common/pool.c",
+          "sha256": "83d6e4da315306f5fec4e9ef597b59c3e1cc7492ef63219d3f37a7f74ade3f8c"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/common/threading.c",
+          "sha256": "3cccda7882881eefed5bec29b9c7665374f7dc26331c00cbb4f1c9c4a505d281"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/common/zstd_common.c",
+          "sha256": "7cfef40598388a0e0fae34255dd43e4015220be44e46b25c4c882ad4208b2ed8"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/compress/fse_compress.c",
+          "sha256": "2bb1b35b5c0a547a3ffee4dc1d96364490c64136806b332b8d053b94fb2d57df"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/compress/hist.c",
+          "sha256": "c0d29072ca065da88d0f64e305b503fd7512c9581367c09465abf2cf42b3a7b5"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/compress/huf_compress.c",
+          "sha256": "1d9609c8d856fb17a1568559b234fe76ac810270143b44dc19500b2e9478610f"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/compress/zstd_compress.c",
+          "sha256": "1e8a1071ed4841e0c4953b8b976d9519ffb3a1da7b285c5c8a9ae76e364a8be9"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/compress/zstd_compress_literals.c",
+          "sha256": "1171c9acf8324d88bdb55e0892acf9510383ba8f4f0cc190b9c7ec45b6d0f76f"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/compress/zstd_compress_sequences.c",
+          "sha256": "55e86800becc8d6e8a25fae9ac3457e883c6f0f87cb93a4af77825decad0ebfe"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/compress/zstd_compress_superblock.c",
+          "sha256": "cba68d14f668a42072b38489f1b9d26d9291872af94a1c38ccc436e288762c9b"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/compress/zstd_double_fast.c",
+          "sha256": "b496d2dd4459b90d806bfb32e1dd5003db8a4de663b5b8c39ce136374170554b"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/compress/zstd_fast.c",
+          "sha256": "c8fff272960ed571f18fcc9fa62380fa81a1c2617c3d2ce45746c1d7b9bf55d1"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/compress/zstd_lazy.c",
+          "sha256": "9a5db074bef405aa489ad52e9803644ba1d98125319992c2239267db141118ee"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/compress/zstd_ldm.c",
+          "sha256": "e41ba3179029f813b2d03a1d103deb0199d562a17ed1334bb2eee81b1b74048f"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/compress/zstd_opt.c",
+          "sha256": "69f0d25da6fa4083d173f88d81561f545990b3f77ab991bc47c90c4f16c331eb"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/compress/zstd_preSplit.c",
+          "sha256": "8e4cd29d31e632473e0197189d005fd73458e7b5dad2751d4ea100da794188f4"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/compress/zstdmt_compress.c",
+          "sha256": "92f873557a326ba4cdb1a399f4b07600fc4cdac67147cf322337a51afdcb453a"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/decompress/huf_decompress.c",
+          "sha256": "64294d339cd97e4e0ff3b9a3d918d347d26b960023031b4c2a2a3a81d5bd0971"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/decompress/zstd_ddict.c",
+          "sha256": "654834c3d2fa017a58fc5e5def8cd06c5dba22daffdfd81b82f8169277c91d83"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/decompress/zstd_decompress.c",
+          "sha256": "adf0dd738a36017da174cc6c298d55ea4939d7318357493bf73c27d39e63ef9b"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/decompress/zstd_decompress_block.c",
+          "sha256": "87f0fd25fe463a4070647fbc1f9b1b6514a415961c933ba5efc555ce9e4ca70f"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/legacy/zstd_v01.c",
+          "sha256": "a9cf2327151d85bca1990354d022207cb1694d1adb68a86f083e3bf5ec2b7298"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/legacy/zstd_v02.c",
+          "sha256": "7764fefc4cbbe997088a9d331a168940aeed51b24b6fb6d972ab6235000181d9"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/legacy/zstd_v03.c",
+          "sha256": "404978153a740f43e5e8c6c2cd18d0a71db09e61fd06d55824051b733182cd39"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/legacy/zstd_v04.c",
+          "sha256": "ef466dea636bd0b2fe38df0142c86d767c32a15af8ef27a7609d759fd6a001a5"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/legacy/zstd_v05.c",
+          "sha256": "d05f2e33a2647680d74249147242b7a03de4b074aaff595262c451f32f52f66e"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/legacy/zstd_v06.c",
+          "sha256": "0d2d4d41ac4a0d96edcdfad42d51189b693548429860f3fc8b89ce2e06a1093f"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/legacy/zstd_v07.c",
+          "sha256": "a3ed59c64f9b40f9737b3db905d880037a41745ba70c1c671732cc5847803a47"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/Zstandard/zstd.h",
+          "sha256": "9f9f9bd2f5435297aa5768bab2177ce383d6f51762e94fc22ca299e2858139da"
+        }
+      ],
+      "notes": "32 compiled sources in NanaZip.Core.so and NanaZip.Codecs.so; compress/hist.c in NanaZip.ZS.Codecs.so. Version 1.6.0 from Zstandard/zstd.h:112-114. Vendored tree has no LICENSE/COPYING; BSD-3 text is version-matched upstream tag v1.6.0; GPLv2 option not relied on."
+    },
+    {
+      "id": "blake3",
+      "name": "BLAKE3 1.8.7",
+      "noticesLabel": "BLAKE3",
+      "license": "CC0-1.0 OR Apache-2.0",
+      "copyright": [
+        "Copyright 2019 Jack O'Connor and Samuel Neves"
+      ],
+      "copyrightSource": "license-text",
+      "texts": [
+        "blake3-license-a2",
+        "blake3-license-cc0"
+      ],
+      "sourceFiles": [
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/BLAKE3/blake3.c",
+          "sha256": "867fb623d81365b59a8c6794da4e13b7fed5982bb286fb924c5ed2145089737e"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/BLAKE3/blake3_dispatch.c",
+          "sha256": "331a595fd0dbaf58834b1ecdff3d737dba83f89935c7ed813509a01092ce957c"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/BLAKE3/blake3_portable.c",
+          "sha256": "ea26282050719410324a46dff14061d80702dec59972e14429d06345996184e4"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/BLAKE3/blake3_neon.c",
+          "sha256": "96c2cdadd812a2f533dd9ddd17a16d6811a29d219a86a80c7fc3ad2e87ed1fc5"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/BLAKE3/blake3.h",
+          "sha256": "7fe2c39d4e1c30c4f53f7cb94f46e7649dbc6df6f2cfe0b3a17ae3f350ec21ef"
+        }
+      ],
+      "notes": "4 compiled sources (+ blake3.h) in NanaZip.Codecs.so. Version 1.8.7 from BLAKE3/blake3.h:33. Vendored files carry no license/copyright header or file; both upstream license options are included, no NOTICE file known."
+    },
+    {
+      "id": "gmssl",
+      "name": "GmSSL SM3 subset",
+      "noticesLabel": "GmSSL",
+      "license": "Apache-2.0",
+      "copyright": [
+        "Copyright 2014-2024 The GmSSL Project. All Rights Reserved.",
+        "Copyright 2014-2023 The GmSSL Project. All Rights Reserved.",
+        "Copyright 2014-2022 The GmSSL Project. All Rights Reserved."
+      ],
+      "copyrightSource": "source-headers",
+      "texts": [
+        "apache-2.0",
+        "gmssl-notice"
+      ],
+      "sourceFiles": [
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/GmSSL/sm3_arm64.c",
+          "sha256": "9778515db23e0b40fd17a3d3ceaf39888f8fe42600c890173f1f0718d9d8a47d"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/GmSSL/sm3.h",
+          "sha256": "710ce7535ccc03687c35a63d3f24357cff9c58cfac23c36abe8f5c8f571690b6"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/GmSSL/endian.h",
+          "sha256": "4693fb66ef973387bc0542e785ba4146e904f711a034a93ecaac5db4c39875d4"
+        }
+      ],
+      "notes": "1 compiled source (sm3_arm64.c) in NanaZip.Codecs.so on arm64 (x86 uses sm3_sse.c). No explicit version; no NOTICE in vendored subset; full Apache-2.0 text included."
+    },
+    {
+      "id": "freebsd",
+      "name": "FreeBSD UFS headers",
+      "noticesLabel": "FreeBSD",
+      "license": "BSD-3-Clause (fs.h, dir.h); BSD-2-Clause AND BSD-3-Clause (dinode.h)",
+      "copyright": [
+        "Copyright (c) 1982, 1986, 1993",
+        "Copyright (c) 1982, 1986, 1989, 1993",
+        "Copyright (c) 1982, 1989, 1993",
+        "Copyright (c) 2002 Networks Associates Technology, Inc.",
+        "(c) UNIX System Laboratories, Inc."
+      ],
+      "copyrightSource": "source-headers",
+      "texts": [
+        "freebsd-notice"
+      ],
+      "sourceFiles": [
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/FreeBSD/fs.h",
+          "sha256": "22c1de62a516d6eef1248fb8f3a58f4602e24a4f1bde0ef20b1958a37fce5cff"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/FreeBSD/dir.h",
+          "sha256": "cf05b6d01a71b8caea1b38db5bfb8940e4126504e826ac42170bd5b690f12e8b"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/FreeBSD/dinode.h",
+          "sha256": "1dfba75454cb3097460cf23d1d7dfc2843e902ee5094befff73ab7d419aa915e"
+        }
+      ],
+      "notes": "Filesystem-format header definitions included by NanaZip.Codecs.Archive.Ufs.cpp; full license texts are in the leading comment blocks. No independent version pin; source is the NanaZip tree."
+    },
+    {
+      "id": "rhash",
+      "name": "RHash",
+      "noticesLabel": "RHash",
+      "license": "per-file permissive notices (MIT/ISC-style); upstream COPYING is 0BSD but differs",
+      "copyright": [
+        "Copyright (c) 2007, Aleksey Kravchenko <rhash.admin@gmail.com>",
+        "Copyright (c) 2008, Aleksey Kravchenko <rhash.admin@gmail.com>",
+        "Copyright (c) 2009, Aleksey Kravchenko <rhash.admin@gmail.com>",
+        "Copyright (c) 2011, Aleksey Kravchenko <rhash.admin@gmail.com>",
+        "Copyright (c) 2012, Samuel Neves <sneves@dei.uc.pt>",
+        "Copyright (c) 2019, Aleksey Kravchenko <rhash.admin@gmail.com>",
+        "Copyright (c) 2020, Aleksey Kravchenko <rhash.admin@gmail.com>",
+        "Copyright (c) 2021, Aleksey Kravchenko <rhash.admin@gmail.com>"
+      ],
+      "copyrightSource": "source-headers",
+      "texts": [
+        "rhash-notice"
+      ],
+      "sourceFiles": [
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/RHash/blake2b.c",
+          "sha256": "946da3e47249949ef5ec45af945442e400754104290f3fbf3d5ceb31240403a6"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/RHash/byte_order.c",
+          "sha256": "92128633a7d603bafd35823ff954c9cccc3f8b533930b84fdc69734867da28fd"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/RHash/edonr.c",
+          "sha256": "24fbdaa5568daefaf97416a18789f1bdde21ee85b66ec010aaca682e36706285"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/RHash/gost12.c",
+          "sha256": "630e53d5cc8fac63a4e48e11db888dca4dd01fe582ba2e3ab9a42debc2a8350d"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/RHash/gost94.c",
+          "sha256": "85ae0a926650dc361bf313935714a72fdac5052741f16c68c462c8397b0c0deb"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/RHash/has160.c",
+          "sha256": "76f9a24c8345a7399bfeac58a5d21c88b246e3d57f28ccfdab4d49daae34319c"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/RHash/hex.c",
+          "sha256": "de18e08d6c524fca80a2dd4b5717709bdc76d5383fc1873c92ffaaeee415a38f"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/RHash/rhash_util.c",
+          "sha256": "0d82715feb85d7503127ad4d50ffbc5bf03438134453114193da810d1ff5b531"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/RHash/ripemd-160.c",
+          "sha256": "85abe5f3fc92ddb93934e0973983eb519e966223f89aa4dfdb755d5ce8d9c159"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/RHash/snefru.c",
+          "sha256": "a8f2cd436a6029ac666c55f5e42913411abdd1c838bafd0f6089e0612b452f8f"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/RHash/tiger.c",
+          "sha256": "043374b564f815cbfa6cc132c5bf808f8d4340af1b6c45b5434d97196ecf835a"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/RHash/tiger_sbox.c",
+          "sha256": "fc8e547d9b401cb5e0cc39f9dfb958b3f4cb44c9193348fb1dfd0a8c9c04541a"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/RHash/tth.c",
+          "sha256": "fc03657917f058c4ba2c6da625f27c0834574c71c2e8d94bccb7e768761c9124"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/RHash/whirlpool.c",
+          "sha256": "f7e583a29c32e7dab5fd4c57dc1928302ed69e787a93d16a4768df5acb393825"
+        },
+        {
+          "root": "nanazip",
+          "file": "NanaZip.Codecs/RHash/whirlpool_sbox.c",
+          "sha256": "2cdc7a8c0b71fb28f7543427afe9a80e2d4fa2e4ae6a103c9e3d807a2559d437"
+        }
+      ],
+      "notes": "15 compiled sources in NanaZip.Codecs.so. Per-file license headers retained verbatim; upstream RHash COPYING (0BSD) differs; no independent RHash version pinned; source is the NanaZip tree."
+    }
+  ],
+  "texts": [
+    {
+      "id": "project-license",
+      "repoPath": "LICENSE",
+      "bundlePath": "LICENSE",
+      "sha256": "1727a7cafa943e5749cfdf345122a4ee30435426c85da7ec3b1c7d8da8806429",
+      "bytes": 1077,
+      "license": "MIT",
+      "components": [
+        "mygozip"
+      ],
+      "origin": {
+        "kind": "repo-file",
+        "path": "LICENSE",
+        "sha256": "1727a7cafa943e5749cfdf345122a4ee30435426c85da7ec3b1c7d8da8806429"
+      },
+      "note": "Root project license. Applies to original MyGoZip code only; third-party and upstream components keep their own licenses listed in THIRD_PARTY_NOTICES.md."
+    },
+    {
+      "id": "nanazip-license",
+      "repoPath": "native/licenses/texts/NanaZip-License.md",
+      "bundlePath": "licenses/NanaZip-License.md",
+      "sha256": "7d2fafc68a01f7a4c3c9d31a2614f2f6677585110aa14c1a985364872be2e832",
+      "bytes": 28059,
+      "license": "NanaZip own code MIT; SevenZip folders 7-Zip License (LGPL-2.1-or-later plus unRAR restriction and LZFSE BSD-3-Clause); NanaZip logo/icons CC BY-ND 4.0 (not used); third-party libraries under their own licenses",
+      "components": [
+        "nanazip",
+        "sevenzip",
+        "unrar",
+        "lzfse"
+      ],
+      "origin": {
+        "kind": "pinned-nanazip",
+        "file": "License.md",
+        "commit": "b41904d1c7d5ea8401af91b107f8f6c9411d3df5",
+        "sha256": "7d2fafc68a01f7a4c3c9d31a2614f2f6677585110aa14c1a985364872be2e832"
+      },
+      "note": "Byte copy of the License.md in the prepared NanaZip 7.0.1935.0 tree used by the build (CRLF+BOM). The tag raw copy (LF, sha256 52e65041428f0706beadbb427e8c960c10c66aed40ef428266d11d52081478ec) and the tracked LF+BOM copy native/windows/licenses/NanaZip-License.md (sha256 4123a8c6...) are the same content after BOM/CRLF normalization. The build manifest records this prepared-tree sha256 as licenses.nanazip.sha256."
+    },
+    {
+      "id": "lgpl-2.1",
+      "repoPath": "native/licenses/texts/LGPL-2.1.txt",
+      "bundlePath": "licenses/LGPL-2.1.txt",
+      "sha256": "20e50fe7aae3e56378ebf0417d9de904f55a0e61e4df315333e632a4d3555d95",
+      "bytes": 26419,
+      "license": "LGPL-2.1",
+      "components": [
+        "sevenzip",
+        "lzfse"
+      ],
+      "origin": {
+        "kind": "upstream-canonical",
+        "url": "https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt",
+        "version": "LGPL-2.1",
+        "fetchedAt": "2026-12-28",
+        "sha256": "20e50fe7aae3e56378ebf0417d9de904f55a0e61e4df315333e632a4d3555d95"
+      },
+      "note": "GNU LGPL 2.1 canonical text. NanaZip-License.md embeds the 7-Zip License notice and links to gnu.org for the full LGPL text."
+    },
+    {
+      "id": "apache-2.0",
+      "repoPath": "native/licenses/texts/Apache-2.0.txt",
+      "bundlePath": "licenses/Apache-2.0.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "bytes": 11358,
+      "license": "Apache-2.0",
+      "components": [
+        "purego",
+        "kanzi",
+        "gmssl"
+      ],
+      "origin": {
+        "kind": "upstream-canonical",
+        "url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+        "version": "Apache-2.0",
+        "fetchedAt": "2026-12-28",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "note": "Apache License 2.0 canonical text. No NOTICE file was found in the purego module, the vendored Kanzi tree, or the vendored GmSSL subset; none is fabricated here."
+    },
+    {
+      "id": "go-license",
+      "repoPath": "native/licenses/texts/Go-1.27.3-LICENSE.txt",
+      "bundlePath": "licenses/Go-1.27.3-LICENSE.txt",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+      "bytes": 1453,
+      "license": "BSD-3-Clause",
+      "components": [
+        "go-runtime"
+      ],
+      "origin": {
+        "kind": "goroot",
+        "goVersion": "go1.27.3",
+        "file": "LICENSE",
+        "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+      },
+      "note": "Copied from the local Go 1.27.3 toolchain GOROOT (license); Go runtime and standard library are statically linked into the app and engine-worker."
+    },
+    {
+      "id": "go-patents",
+      "repoPath": "native/licenses/texts/Go-1.27.3-PATENTS.txt",
+      "bundlePath": "licenses/Go-1.27.3-PATENTS.txt",
+      "sha256": "96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc",
+      "bytes": 1303,
+      "license": "BSD-3-Clause + Go PATENTS grant",
+      "components": [
+        "go-runtime"
+      ],
+      "origin": {
+        "kind": "goroot",
+        "goVersion": "go1.27.3",
+        "file": "PATENTS",
+        "sha256": "96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc"
+      },
+      "note": "Copied from the local Go 1.27.3 toolchain GOROOT (patent grant); Go runtime and standard library are statically linked into the app and engine-worker."
+    },
+    {
+      "id": "mygo-license",
+      "repoPath": "native/licenses/texts/mygo-v1.0.0-beta.17-LICENSE.txt",
+      "bundlePath": "licenses/mygo-v1.0.0-beta.17-LICENSE.txt",
+      "sha256": "f0b56f4ab53beb6e18c5e155219c2e2b6000b5475c0ae3ddb3af3894fd9349b4",
+      "bytes": 1074,
+      "license": "MIT",
+      "components": [
+        "mygo"
+      ],
+      "origin": {
+        "kind": "module-cache",
+        "module": "github.com/egoist/mygo",
+        "version": "v1.0.0-beta.17",
+        "file": "LICENSE",
+        "sha256": "f0b56f4ab53beb6e18c5e155219c2e2b6000b5475c0ae3ddb3af3894fd9349b4"
+      },
+      "note": "Copied from the Go module cache entry actually resolved by go.mod/go.sum for the app/worker build."
+    },
+    {
+      "id": "purego-license",
+      "repoPath": "native/licenses/texts/purego-v0.11.1-LICENSE.txt",
+      "bundlePath": "licenses/purego-v0.11.1-LICENSE.txt",
+      "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+      "bytes": 11357,
+      "license": "Apache-2.0",
+      "components": [
+        "purego"
+      ],
+      "origin": {
+        "kind": "module-cache",
+        "module": "github.com/ebitengine/purego",
+        "version": "v0.11.1",
+        "file": "LICENSE",
+        "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"
+      },
+      "note": "Copied from the Go module cache entry actually resolved by go.mod/go.sum for the app/worker build."
+    },
+    {
+      "id": "go-text-typesetting-license",
+      "repoPath": "native/licenses/texts/go-text-typesetting-v0.3.5-LICENSE.txt",
+      "bundlePath": "licenses/go-text-typesetting-v0.3.5-LICENSE.txt",
+      "sha256": "6b1bf94c77d7faa0ce94f8745595bfaf4c404f8b3873f5c2ce55ca15f8e44eca",
+      "bytes": 3006,
+      "license": "Unlicense OR BSD-3-Clause",
+      "components": [
+        "go-text"
+      ],
+      "origin": {
+        "kind": "module-cache",
+        "module": "github.com/go-text/typesetting",
+        "version": "v0.3.5",
+        "file": "LICENSE",
+        "sha256": "6b1bf94c77d7faa0ce94f8745595bfaf4c404f8b3873f5c2ce55ca15f8e44eca"
+      },
+      "note": "Copied from the Go module cache entry actually resolved by go.mod/go.sum for the app/worker build."
+    },
+    {
+      "id": "x-sys-license",
+      "repoPath": "native/licenses/texts/x-sys-v0.50.0-LICENSE.txt",
+      "bundlePath": "licenses/x-sys-v0.50.0-LICENSE.txt",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+      "bytes": 1453,
+      "license": "BSD-3-Clause",
+      "components": [
+        "x-sys"
+      ],
+      "origin": {
+        "kind": "module-cache",
+        "module": "golang.org/x/sys",
+        "version": "v0.50.0",
+        "file": "LICENSE",
+        "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+      },
+      "note": "Copied from the Go module cache entry actually resolved by go.mod/go.sum for the app/worker build."
+    },
+    {
+      "id": "x-sys-patents",
+      "repoPath": "native/licenses/texts/x-sys-v0.50.0-PATENTS.txt",
+      "bundlePath": "licenses/x-sys-v0.50.0-PATENTS.txt",
+      "sha256": "96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc",
+      "bytes": 1303,
+      "license": "Go PATENTS grant",
+      "components": [
+        "x-sys"
+      ],
+      "origin": {
+        "kind": "module-cache",
+        "module": "golang.org/x/sys",
+        "version": "v0.50.0",
+        "file": "PATENTS",
+        "sha256": "96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc"
+      },
+      "note": "Copied from the Go module cache entry actually resolved by go.mod/go.sum for the app/worker build."
+    },
+    {
+      "id": "x-text-license",
+      "repoPath": "native/licenses/texts/x-text-v0.43.0-LICENSE.txt",
+      "bundlePath": "licenses/x-text-v0.43.0-LICENSE.txt",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+      "bytes": 1453,
+      "license": "BSD-3-Clause",
+      "components": [
+        "x-text"
+      ],
+      "origin": {
+        "kind": "module-cache",
+        "module": "golang.org/x/text",
+        "version": "v0.43.0",
+        "file": "LICENSE",
+        "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+      },
+      "note": "Copied from the Go module cache entry actually resolved by go.mod/go.sum for the app/worker build."
+    },
+    {
+      "id": "x-text-patents",
+      "repoPath": "native/licenses/texts/x-text-v0.43.0-PATENTS.txt",
+      "bundlePath": "licenses/x-text-v0.43.0-PATENTS.txt",
+      "sha256": "96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc",
+      "bytes": 1303,
+      "license": "Go PATENTS grant",
+      "components": [
+        "x-text"
+      ],
+      "origin": {
+        "kind": "module-cache",
+        "module": "golang.org/x/text",
+        "version": "v0.43.0",
+        "file": "PATENTS",
+        "sha256": "96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc"
+      },
+      "note": "Copied from the Go module cache entry actually resolved by go.mod/go.sum for the app/worker build."
+    },
+    {
+      "id": "mile-mobility-license",
+      "repoPath": "native/licenses/texts/Mile.Mobility-License.md",
+      "bundlePath": "licenses/Mile.Mobility-License.md",
+      "sha256": "64fe7c7656d85f4efbcafa1ebbdc1e07e39d9657f9e3ddd041dd7e78d1572f7c",
+      "bytes": 1085,
+      "license": "MIT",
+      "components": [
+        "mile-mobility"
+      ],
+      "origin": {
+        "kind": "pinned-file",
+        "root": "mileDeps",
+        "file": "License.md",
+        "commit": "e4f1c2eb60e902bfe5c8a4f0cbf492656018d3ce",
+        "sha256": "64fe7c7656d85f4efbcafa1ebbdc1e07e39d9657f9e3ddd041dd7e78d1572f7c"
+      },
+      "note": "Byte copy of Mile.Mobility License.md at commit e4f1c2eb60e902bfe5c8a4f0cbf492656018d3ce (also present in native/windows/licenses/Mile.Mobility-License.md with the same sha256)."
+    },
+    {
+      "id": "mile-json-license",
+      "repoPath": "native/licenses/texts/Mile.Json-1.0.1057-License.md",
+      "bundlePath": "licenses/Mile.Json-1.0.1057-License.md",
+      "sha256": "f9386d4176d4d4a609a95d43f057cbfab37725280ce8a6f7572f0c4adc522db1",
+      "bytes": 1106,
+      "license": "MIT",
+      "components": [
+        "mile-json"
+      ],
+      "origin": {
+        "kind": "nuget-package-copy",
+        "package": "Mile.Json",
+        "version": "1.0.1057",
+        "nupkgSha256": "65102331b4dd23ac11ad47921fc535f93ee670013b06634e10662e14c3035d44",
+        "file": "License.md",
+        "repoPath": "native/codecs-port/third_party/mile-json/License.md",
+        "sha256": "f9386d4176d4d4a609a95d43f057cbfab37725280ce8a6f7572f0c4adc522db1"
+      },
+      "note": "NuGet Mile.Json 1.0.1057 License.md; the same bytes are in the extracted package and in native/codecs-port/third_party/mile-json/License.md. nuspec pins the version and repository URL but no git commit."
+    },
+    {
+      "id": "nlohmann-json-license",
+      "repoPath": "native/licenses/texts/nlohmann-json-v3.12.0-LICENSE.MIT.txt",
+      "bundlePath": "licenses/nlohmann-json-v3.12.0-LICENSE.MIT.txt",
+      "sha256": "46a65cffd1ea955132d95a8dd921640714a8d6b537d2e4e482d31145ae95b603",
+      "bytes": 1076,
+      "license": "MIT",
+      "components": [
+        "nlohmann-json"
+      ],
+      "origin": {
+        "kind": "upstream-canonical",
+        "url": "https://raw.githubusercontent.com/nlohmann/json/v3.12.0/LICENSE.MIT",
+        "version": "v3.12.0",
+        "fetchedAt": "2026-12-28",
+        "sha256": "46a65cffd1ea955132d95a8dd921640714a8d6b537d2e4e482d31145ae95b603"
+      },
+      "note": "nlohmann/json version 3.12.0 is pinned by the macros in the embedded json.hpp (lines 68-70). The vendored json.hpp only carries an SPDX MIT header; this is the version-matched upstream LICENSE.MIT. Full MIT text is not present inside the Mile.Json package."
+    },
+    {
+      "id": "mile-windows-helpers-license",
+      "repoPath": "native/licenses/texts/Mile.Windows.Helpers-1.0.1485-License.md",
+      "bundlePath": "licenses/Mile.Windows.Helpers-1.0.1485-License.md",
+      "sha256": "f9386d4176d4d4a609a95d43f057cbfab37725280ce8a6f7572f0c4adc522db1",
+      "bytes": 1106,
+      "license": "MIT",
+      "components": [
+        "mile-helpers"
+      ],
+      "origin": {
+        "kind": "nuget-package",
+        "package": "Mile.Windows.Helpers",
+        "version": "1.0.1485",
+        "nupkgSha256": "6f9cb81a34346ff2d05394c4f67455adac0acd75aaf8d6852a3162a9a7160dd3",
+        "file": "License.md",
+        "sha256": "f9386d4176d4d4a609a95d43f057cbfab37725280ce8a6f7572f0c4adc522db1"
+      },
+      "note": "NuGet Mile.Windows.Helpers 1.0.1485 License.md. The repository only carries the derived portable header native/codecs-port/include/Mile.Helpers.CppBase.h and NanaZip copies of Mile helpers; the NuGet package is the license source for that subset."
+    },
+    {
+      "id": "brotli-license",
+      "repoPath": "native/licenses/texts/Brotli-v1.2.1-LICENSE.txt",
+      "bundlePath": "licenses/Brotli-v1.2.1-LICENSE.txt",
+      "sha256": "3d180008e36922a4e8daec11c34c7af264fed5962d07924aea928c38e8663c94",
+      "bytes": 1084,
+      "license": "MIT",
+      "components": [
+        "brotli"
+      ],
+      "origin": {
+        "kind": "upstream-canonical",
+        "url": "https://raw.githubusercontent.com/google/brotli/v1.2.1/LICENSE",
+        "version": "v1.2.1",
+        "fetchedAt": "2026-12-28",
+        "sha256": "3d180008e36922a4e8daec11c34c7af264fed5962d07924aea928c38e8663c94"
+      },
+      "note": "Brotli 1.2.1 is the version declared by the vendored NanaZip.ZS.Codecs/Brotli/common/version.h (major 1, minor 2, patch 1). The prepared NanaZip tree contains no Brotli LICENSE file; this is the version-matched upstream tag text, not a vendored file."
+    },
+    {
+      "id": "blake3-license-a2",
+      "repoPath": "native/licenses/texts/BLAKE3-1.8.7-LICENSE_A2.txt",
+      "bundlePath": "licenses/BLAKE3-1.8.7-LICENSE_A2.txt",
+      "sha256": "00fcc7a934ddbc9ece2a7cc063ac788e284b703b1d705ccbba72d462aa97921e",
+      "bytes": 11361,
+      "license": "Apache-2.0 (one of two options, with CC0-1.0)",
+      "components": [
+        "blake3"
+      ],
+      "origin": {
+        "kind": "upstream-canonical",
+        "url": "https://raw.githubusercontent.com/BLAKE3-team/BLAKE3/1.8.7/LICENSE_A2",
+        "version": "1.8.7",
+        "fetchedAt": "2026-12-28",
+        "sha256": "00fcc7a934ddbc9ece2a7cc063ac788e284b703b1d705ccbba72d462aa97921e"
+      },
+      "note": "BLAKE3 1.8.7 is the version declared by NanaZip.Codecs/BLAKE3/blake3.h:33. The vendored BLAKE3 directory has no LICENSE file. The upstream A2 text carries the attribution \"Copyright 2019 Jack O'Connor and Samuel Neves\" in its appendix. Both license options are shipped; no NOTICE file is known for BLAKE3."
+    },
+    {
+      "id": "blake3-license-cc0",
+      "repoPath": "native/licenses/texts/BLAKE3-1.8.7-LICENSE_CC0.txt",
+      "bundlePath": "licenses/BLAKE3-1.8.7-LICENSE_CC0.txt",
+      "sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+      "bytes": 7048,
+      "license": "CC0-1.0 (one of two options, with Apache-2.0)",
+      "components": [
+        "blake3"
+      ],
+      "origin": {
+        "kind": "upstream-canonical",
+        "url": "https://raw.githubusercontent.com/BLAKE3-team/BLAKE3/1.8.7/LICENSE_CC0",
+        "version": "1.8.7",
+        "fetchedAt": "2026-12-28",
+        "sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499"
+      },
+      "note": "CC0-1.0 option for BLAKE3 1.8.7, included together with the Apache-2.0 option so either may be relied on."
+    },
+    {
+      "id": "zstd-license",
+      "repoPath": "native/licenses/texts/Zstandard-v1.6.0-LICENSE.txt",
+      "bundlePath": "licenses/Zstandard-v1.6.0-LICENSE.txt",
+      "sha256": "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8",
+      "bytes": 1549,
+      "license": "BSD-3-Clause (selected; upstream also offers GPLv2)",
+      "components": [
+        "zstd"
+      ],
+      "origin": {
+        "kind": "upstream-canonical",
+        "url": "https://raw.githubusercontent.com/facebook/zstd/v1.6.0/LICENSE",
+        "version": "v1.6.0",
+        "fetchedAt": "2026-12-28",
+        "sha256": "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8"
+      },
+      "note": "Zstandard 1.6.0 is the version declared by NanaZip.Codecs/Zstandard/zstd.h:112-114. The prepared tree has no Zstandard LICENSE or COPYING; this is the version-matched upstream BSD-3-Clause text. Zstd source headers state a dual BSD-style/GPLv2 choice; this distribution selects BSD-3-Clause and does not rely on the GPLv2 option. The BSD-3 conditions are also the same-conditions text used for the FSE/HUF subset under Lizard, whose own original Yann Collet/Facebook copyright notices are preserved separately in Lizard-FSE-HUF-NOTICE.txt."
+    },
+    {
+      "id": "lz4-notice",
+      "repoPath": "native/licenses/texts/LZ4-NOTICE.txt",
+      "bundlePath": "licenses/LZ4-NOTICE.txt",
+      "sha256": "211bae9099c3af3f241c5e7e86d55b7451f8ee6817b51323946580a5c9b42b38",
+      "bytes": 4878,
+      "license": "BSD-2-Clause",
+      "components": [
+        "lz4"
+      ],
+      "origin": {
+        "kind": "extracted-from-source",
+        "headerFiles": [
+          "NanaZip.Codecs/LZ4/lz4.c",
+          "NanaZip.Codecs/LZ4/lz4frame.c",
+          "NanaZip.Codecs/LZ4/lz4hc.c"
+        ],
+        "note": "Leading license comment blocks extracted from the pinned NanaZip tree; BOM stripped and CRLF normalized to LF. Source file hashes are recorded in the component sourceFiles."
+      }
+    },
+    {
+      "id": "xxhash-notice",
+      "repoPath": "native/licenses/texts/xxHash-NOTICE.txt",
+      "bundlePath": "licenses/xxHash-NOTICE.txt",
+      "sha256": "1ba395f2f5a758c59d11d13af4800b1d047c64a9edafd68d3d2f1b1900661e8f",
+      "bytes": 3308,
+      "license": "BSD-2-Clause",
+      "components": [
+        "xxhash"
+      ],
+      "origin": {
+        "kind": "extracted-from-source",
+        "headerFiles": [
+          "NanaZip.Codecs/xxHash/xxhash.c",
+          "NanaZip.Codecs/xxHash/xxhash.h"
+        ],
+        "note": "Leading license comment blocks extracted from the pinned NanaZip tree; BOM stripped and CRLF normalized to LF. Source file hashes are recorded in the component sourceFiles."
+      }
+    },
+    {
+      "id": "lizard-notice",
+      "repoPath": "native/licenses/texts/Lizard-2.2.0-NOTICE.txt",
+      "bundlePath": "licenses/Lizard-2.2.0-NOTICE.txt",
+      "sha256": "420cd2e6db39708185f2ea8d9190d2da56e6d6044d0369216fd3fa9d93d92f9a",
+      "bytes": 4832,
+      "license": "BSD-2-Clause",
+      "components": [
+        "lizard"
+      ],
+      "origin": {
+        "kind": "extracted-from-source",
+        "headerFiles": [
+          "NanaZip.ZS.Codecs/Lizard/lizard_compress.c",
+          "NanaZip.ZS.Codecs/Lizard/lizard_decompress.c",
+          "NanaZip.ZS.Codecs/Lizard/lizard_frame.c"
+        ],
+        "note": "Leading license comment blocks extracted from the pinned NanaZip tree; BOM stripped and CRLF normalized to LF. Source file hashes are recorded in the component sourceFiles."
+      }
+    },
+    {
+      "id": "lizard-fse-huf-notice",
+      "repoPath": "native/licenses/texts/Lizard-FSE-HUF-NOTICE.txt",
+      "bundlePath": "licenses/Lizard-FSE-HUF-NOTICE.txt",
+      "sha256": "99a028c64ed62c4c892eae032a8b7251e457a7fa2534c3511d8f3a296b5360c6",
+      "bytes": 4013,
+      "license": "BSD-3-Clause (selected) or GPLv2 (not selected)",
+      "components": [
+        "lizard"
+      ],
+      "origin": {
+        "kind": "extracted-from-source",
+        "headerFiles": [
+          "NanaZip.ZS.Codecs/Lizard/entropy/lizard_entropy_common.c",
+          "NanaZip.ZS.Codecs/Lizard/entropy/lizard_fse_compress.c",
+          "NanaZip.ZS.Codecs/Lizard/entropy/lizard_fse_decompress.c",
+          "NanaZip.ZS.Codecs/Lizard/entropy/lizard_huf_compress.c",
+          "NanaZip.ZS.Codecs/Lizard/entropy/lizard_huf_decompress.c"
+        ],
+        "note": "Leading license comment blocks extracted from the pinned NanaZip tree; BOM stripped and CRLF normalized to LF. Source file hashes are recorded in the component sourceFiles."
+      }
+    },
+    {
+      "id": "lz5-notice",
+      "repoPath": "native/licenses/texts/LZ5-1.5.1-NOTICE.txt",
+      "bundlePath": "licenses/LZ5-1.5.1-NOTICE.txt",
+      "sha256": "4df51aa8dd9b5c14a50099007f35b7cee01141ab9cb8db1770be51273720a16c",
+      "bytes": 4737,
+      "license": "BSD-2-Clause",
+      "components": [
+        "lz5"
+      ],
+      "origin": {
+        "kind": "extracted-from-source",
+        "headerFiles": [
+          "NanaZip.ZS.Codecs/LZ5/lz5.c",
+          "NanaZip.ZS.Codecs/LZ5/lz5frame.c",
+          "NanaZip.ZS.Codecs/LZ5/lz5hc.c"
+        ],
+        "note": "Leading license comment blocks extracted from the pinned NanaZip tree; BOM stripped and CRLF normalized to LF. Source file hashes are recorded in the component sourceFiles."
+      }
+    },
+    {
+      "id": "rhash-notice",
+      "repoPath": "native/licenses/texts/RHash-NOTICE.txt",
+      "bundlePath": "licenses/RHash-NOTICE.txt",
+      "sha256": "21b42b117a6b9b3fe434bbb81cec25615415593167048af437733d65ab8c93b9",
+      "bytes": 15006,
+      "license": "per-file permissive (MIT/ISC-style) notices; upstream COPYING is 0BSD but differs",
+      "components": [
+        "rhash"
+      ],
+      "origin": {
+        "kind": "extracted-from-source",
+        "headerFiles": [
+          "NanaZip.Codecs/RHash/blake2b.c",
+          "NanaZip.Codecs/RHash/byte_order.c",
+          "NanaZip.Codecs/RHash/edonr.c",
+          "NanaZip.Codecs/RHash/gost12.c",
+          "NanaZip.Codecs/RHash/gost94.c",
+          "NanaZip.Codecs/RHash/has160.c",
+          "NanaZip.Codecs/RHash/hex.c",
+          "NanaZip.Codecs/RHash/rhash_util.c",
+          "NanaZip.Codecs/RHash/ripemd-160.c",
+          "NanaZip.Codecs/RHash/snefru.c",
+          "NanaZip.Codecs/RHash/tiger.c",
+          "NanaZip.Codecs/RHash/tiger_sbox.c",
+          "NanaZip.Codecs/RHash/tth.c",
+          "NanaZip.Codecs/RHash/whirlpool.c",
+          "NanaZip.Codecs/RHash/whirlpool_sbox.c"
+        ],
+        "note": "Leading license comment blocks extracted from the pinned NanaZip tree; BOM stripped and CRLF normalized to LF. Source file hashes are recorded in the component sourceFiles."
+      }
+    },
+    {
+      "id": "freebsd-notice",
+      "repoPath": "native/licenses/texts/FreeBSD-UFS-headers-NOTICE.txt",
+      "bundlePath": "licenses/FreeBSD-UFS-headers-NOTICE.txt",
+      "sha256": "e6dbf29557df6a0f401e6d04f8a7ab20cce1d6b50ba833834e05daf9bff9a63d",
+      "bytes": 7315,
+      "license": "BSD-3-Clause (fs.h, dir.h) and BSD-2-Clause AND BSD-3-Clause (dinode.h)",
+      "components": [
+        "freebsd"
+      ],
+      "origin": {
+        "kind": "extracted-from-source",
+        "headerFiles": [
+          "NanaZip.Codecs/FreeBSD/fs.h",
+          "NanaZip.Codecs/FreeBSD/dir.h",
+          "NanaZip.Codecs/FreeBSD/dinode.h"
+        ],
+        "note": "Leading license comment blocks extracted from the pinned NanaZip tree; BOM stripped and CRLF normalized to LF. Source file hashes are recorded in the component sourceFiles."
+      }
+    },
+    {
+      "id": "gmssl-notice",
+      "repoPath": "native/licenses/texts/GmSSL-NOTICE.txt",
+      "bundlePath": "licenses/GmSSL-NOTICE.txt",
+      "sha256": "43b7cc68fc004ef41e6ea8f85795a88931959f1d602a3dac8fcd71a54c314016",
+      "bytes": 1104,
+      "license": "Apache-2.0",
+      "components": [
+        "gmssl"
+      ],
+      "origin": {
+        "kind": "extracted-from-source",
+        "headerFiles": [
+          "NanaZip.Codecs/GmSSL/sm3_arm64.c",
+          "NanaZip.Codecs/GmSSL/sm3.h",
+          "NanaZip.Codecs/GmSSL/endian.h"
+        ],
+        "note": "Leading license comment blocks extracted from the pinned NanaZip tree; BOM stripped and CRLF normalized to LF. Source file hashes are recorded in the component sourceFiles."
+      }
+    },
+    {
+      "id": "kanzi-notice",
+      "repoPath": "native/licenses/texts/Kanzi-NOTICE.txt",
+      "bundlePath": "licenses/Kanzi-NOTICE.txt",
+      "sha256": "8de8268343f59545857d13f2a01146ae4a86be6f6aa835f2bf58e9fda621d953",
+      "bytes": 977,
+      "license": "Apache-2.0",
+      "components": [
+        "kanzi"
+      ],
+      "origin": {
+        "kind": "extracted-from-source",
+        "headerFiles": [
+          "NanaZip.ZS.Codecs/Kanzi/Event.cpp"
+        ],
+        "note": "Leading license block from Kanzi/Event.cpp (all 40 compiled Kanzi files carry the same header) plus a distribution note."
+      }
+    },
+    {
+      "id": "brotli-notice",
+      "repoPath": "native/licenses/texts/Brotli-1.2.1-NOTICE.txt",
+      "bundlePath": "licenses/Brotli-1.2.1-NOTICE.txt",
+      "sha256": "97b9e99ca7f77efdb181f1fef126da4b9ea435984871f1678c841b6749e843fe",
+      "bytes": 969,
+      "license": "MIT",
+      "components": [
+        "brotli"
+      ],
+      "origin": {
+        "kind": "collected-from-source",
+        "note": "Copyright lines collected from the 35 compiled Brotli files in the pinned NanaZip tree; full MIT text from the version-matched upstream tag."
+      }
+    },
+    {
+      "id": "zstd-notice",
+      "repoPath": "native/licenses/texts/Zstandard-1.6.0-NOTICE.txt",
+      "bundlePath": "licenses/Zstandard-1.6.0-NOTICE.txt",
+      "sha256": "daed8ded8e354dbca2371a65a9cebaadc869a37451d7473504a8ef2e0372b2dc",
+      "bytes": 2488,
+      "license": "BSD-3-Clause (selected) or GPLv2 (not selected)",
+      "components": [
+        "zstd"
+      ],
+      "origin": {
+        "kind": "collected-from-source",
+        "note": "Copyright lines collected from the compiled Zstandard files in the pinned NanaZip tree; leading blocks from zstd.h and compress/hist.c; full BSD-3 text from the version-matched upstream tag."
+      }
+    },
+    {
+      "id": "mile-helpers-notice",
+      "repoPath": "native/licenses/texts/Mile-Helpers-Portable-NOTICE.txt",
+      "bundlePath": "licenses/Mile-Helpers-Portable-NOTICE.txt",
+      "sha256": "d4c38bb20b7dbd633cdc0483c666c077e878175c1913204572527107ec469283",
+      "bytes": 1275,
+      "license": "MIT",
+      "components": [
+        "mile-helpers"
+      ],
+      "origin": {
+        "kind": "extracted-from-source",
+        "headerFiles": [
+          "NanaZip.Codecs/Mile.Helpers.Portable.Base.Unstaged.h",
+          "NanaZip.Codecs/Mile.Helpers.Portable.Base.Unstaged.cpp",
+          "native/codecs-port/include/Mile.Helpers.CppBase.h"
+        ],
+        "note": "Leading license blocks from the Mile helper files in the pinned NanaZip tree and the repository-derived portable header, plus a distribution note."
+      }
+    }
+  ],
+  "extractedNotices": [
+    {
+      "text": "lz4-notice",
+      "component": "lz4",
+      "headerFiles": [
+        "NanaZip.Codecs/LZ4/lz4.c",
+        "NanaZip.Codecs/LZ4/lz4frame.c",
+        "NanaZip.Codecs/LZ4/lz4hc.c"
+      ],
+      "mustContain": [
+        "Copyright (c) Yann Collet. All rights reserved.",
+        "BSD 2-Clause License"
+      ],
+      "copyrightSource": "source-headers"
+    },
+    {
+      "text": "xxhash-notice",
+      "component": "xxhash",
+      "headerFiles": [
+        "NanaZip.Codecs/xxHash/xxhash.c",
+        "NanaZip.Codecs/xxHash/xxhash.h"
+      ],
+      "mustContain": [
+        "Copyright (C) 2012-2023 Yann Collet",
+        "BSD 2-Clause License"
+      ],
+      "copyrightSource": "source-headers"
+    },
+    {
+      "text": "lizard-notice",
+      "component": "lizard",
+      "headerFiles": [
+        "NanaZip.ZS.Codecs/Lizard/lizard_compress.c",
+        "NanaZip.ZS.Codecs/Lizard/lizard_decompress.c",
+        "NanaZip.ZS.Codecs/Lizard/lizard_frame.c"
+      ],
+      "mustContain": [
+        "Copyright (C) 2011-2015, Yann Collet",
+        "Copyright (C) 2016-2017, Przemyslaw Skibinski",
+        "BSD 2-Clause License"
+      ],
+      "copyrightSource": "source-headers"
+    },
+    {
+      "text": "lizard-fse-huf-notice",
+      "component": "lizard",
+      "headerFiles": [
+        "NanaZip.ZS.Codecs/Lizard/entropy/lizard_entropy_common.c",
+        "NanaZip.ZS.Codecs/Lizard/entropy/lizard_fse_compress.c",
+        "NanaZip.ZS.Codecs/Lizard/entropy/lizard_fse_decompress.c",
+        "NanaZip.ZS.Codecs/Lizard/entropy/lizard_huf_compress.c",
+        "NanaZip.ZS.Codecs/Lizard/entropy/lizard_huf_decompress.c"
+      ],
+      "mustContain": [
+        "Copyright (c) 2016-2020, Yann Collet, Facebook, Inc.",
+        "Copyright (c) 2013-2020, Yann Collet, Facebook, Inc.",
+        "BSD-style license",
+        "GPLv2",
+        "You may select, at your option, one of the above-listed licenses."
+      ],
+      "copyrightSource": "source-headers"
+    },
+    {
+      "text": "lz5-notice",
+      "component": "lz5",
+      "headerFiles": [
+        "NanaZip.ZS.Codecs/LZ5/lz5.c",
+        "NanaZip.ZS.Codecs/LZ5/lz5frame.c",
+        "NanaZip.ZS.Codecs/LZ5/lz5hc.c"
+      ],
+      "mustContain": [
+        "Copyright (C) 2011-2015, Yann Collet",
+        "Copyright (C) 2015, Przemyslaw Skibinski",
+        "BSD 2-Clause License"
+      ],
+      "copyrightSource": "source-headers"
+    },
+    {
+      "text": "rhash-notice",
+      "component": "rhash",
+      "headerFiles": [
+        "NanaZip.Codecs/RHash/blake2b.c",
+        "NanaZip.Codecs/RHash/byte_order.c",
+        "NanaZip.Codecs/RHash/edonr.c",
+        "NanaZip.Codecs/RHash/gost12.c",
+        "NanaZip.Codecs/RHash/gost94.c",
+        "NanaZip.Codecs/RHash/has160.c",
+        "NanaZip.Codecs/RHash/hex.c",
+        "NanaZip.Codecs/RHash/rhash_util.c",
+        "NanaZip.Codecs/RHash/ripemd-160.c",
+        "NanaZip.Codecs/RHash/snefru.c",
+        "NanaZip.Codecs/RHash/tiger.c",
+        "NanaZip.Codecs/RHash/tiger_sbox.c",
+        "NanaZip.Codecs/RHash/tth.c",
+        "NanaZip.Codecs/RHash/whirlpool.c",
+        "NanaZip.Codecs/RHash/whirlpool_sbox.c"
+      ],
+      "mustContain": [
+        "Copyright (c) 2007, Aleksey Kravchenko",
+        "Copyright (c) 2008, Aleksey Kravchenko",
+        "Copyright (c) 2009, Aleksey Kravchenko",
+        "Copyright (c) 2011, Aleksey Kravchenko",
+        "Copyright (c) 2012, Samuel Neves",
+        "Copyright (c) 2019, Aleksey Kravchenko",
+        "Copyright (c) 2020, Aleksey Kravchenko",
+        "Copyright (c) 2021, Aleksey Kravchenko",
+        "Permission to use, copy, modify, and/or distribute this software for any"
+      ],
+      "copyrightSource": "source-headers"
+    },
+    {
+      "text": "freebsd-notice",
+      "component": "freebsd",
+      "headerFiles": [
+        "NanaZip.Codecs/FreeBSD/fs.h",
+        "NanaZip.Codecs/FreeBSD/dir.h",
+        "NanaZip.Codecs/FreeBSD/dinode.h"
+      ],
+      "mustContain": [
+        "Copyright (c) 2002 Networks Associates Technology, Inc.",
+        "Copyright (c) 1982, 1986, 1993",
+        "Copyright (c) 1982, 1986, 1989, 1993",
+        "Copyright (c) 1982, 1989, 1993",
+        "(c) UNIX System Laboratories, Inc."
+      ],
+      "copyrightSource": "source-headers"
+    },
+    {
+      "text": "gmssl-notice",
+      "component": "gmssl",
+      "headerFiles": [
+        "NanaZip.Codecs/GmSSL/sm3_arm64.c",
+        "NanaZip.Codecs/GmSSL/sm3.h",
+        "NanaZip.Codecs/GmSSL/endian.h"
+      ],
+      "mustContain": [
+        "Copyright 2014-2024 The GmSSL Project. All Rights Reserved.",
+        "Copyright 2014-2023 The GmSSL Project. All Rights Reserved.",
+        "Copyright 2014-2022 The GmSSL Project. All Rights Reserved.",
+        "Apache License, Version 2.0"
+      ],
+      "copyrightSource": "source-headers"
+    },
+    {
+      "text": "kanzi-notice",
+      "component": "kanzi",
+      "headerFiles": [
+        "NanaZip.ZS.Codecs/Kanzi/Event.cpp"
+      ],
+      "mustContain": [
+        "Copyright 2011-2026 Frederic Langlet",
+        "Apache License, Version 2.0"
+      ],
+      "copyrightSource": "source-headers"
+    },
+    {
+      "text": "brotli-notice",
+      "component": "brotli",
+      "headerFiles": [],
+      "mustContain": [
+        "Copyright 2010 Google Inc. All Rights Reserved.",
+        "Copyright 2013 Google Inc. All Rights Reserved.",
+        "Copyright 2014 Google Inc. All Rights Reserved.",
+        "Copyright 2015 Google Inc. All Rights Reserved.",
+        "Copyright 2016 Google Inc. All Rights Reserved.",
+        "Copyright 2017 Google Inc. All Rights Reserved.",
+        "Copyright 2025 Google Inc. All Rights Reserved.",
+        "Distributed under MIT license."
+      ],
+      "copyrightSource": "source-headers"
+    },
+    {
+      "text": "zstd-notice",
+      "component": "zstd",
+      "headerFiles": [
+        "NanaZip.Codecs/Zstandard/zstd.h",
+        "NanaZip.Codecs/Zstandard/compress/hist.c"
+      ],
+      "mustContain": [
+        "Copyright (C) 2013-2015, Yann Collet",
+        "Copyright (C) 2013-2015, Yann Collet.",
+        "Copyright (C) 2013-2016, Yann Collet",
+        "Copyright (C) 2013-2016, Yann Collet.",
+        "Copyright (C) 2014-2015, Yann Collet.",
+        "Copyright (C) 2014-2016, Yann Collet.",
+        "Copyright (C) 2015, Yann Collet.",
+        "Copyright (C) 2015-2016, Yann Collet.",
+        "Copyright (C) 2016, Yann Collet.",
+        "Copyright (c) 2016 Tino Reichardt",
+        "Copyright (c) Meta Platforms, Inc. and affiliates.",
+        "Copyright (c) Yann Collet, Meta Platforms, Inc. and affiliates.",
+        "You may select, at your option, one of the above-listed licenses."
+      ],
+      "copyrightSource": "source-headers"
+    },
+    {
+      "text": "mile-helpers-notice",
+      "component": "mile-helpers",
+      "headerFiles": [
+        "NanaZip.Codecs/Mile.Helpers.Portable.Base.Unstaged.h",
+        "NanaZip.Codecs/Mile.Helpers.Portable.Base.Unstaged.cpp"
+      ],
+      "repoHeaderFiles": [
+        "native/codecs-port/include/Mile.Helpers.CppBase.h"
+      ],
+      "mustContain": [
+        "The MIT License",
+        "MouriNaruto (Kenji.Mouri@outlook.com)"
+      ],
+      "copyrightSource": "license-text"
+    }
+  ],
+  "buildEvidence": [
+    {
+      "root": "nanazip",
+      "file": "NanaZip.Core/NanaZip.Core.vcxproj",
+      "sha256": "2cde1bbfc95713df541c40918183fd66a0dd970c51623e2e584ad6b01cf5582f"
+    },
+    {
+      "root": "nanazip",
+      "file": "NanaZip.ZS.Codecs/NanaZip.ZS.Codecs.vcxproj",
+      "sha256": "f3bf6a34c7bbfabc359b41fca7dbefb1373c0f57a58bb3e0242269b83d9583bd"
+    },
+    {
+      "root": "nanazip",
+      "file": "NanaZip.Universal/NanaZip.Universal.Console.vcxproj",
+      "sha256": "e3bb379b85672848505c79b5a616b0b5a96114d708d0be91ca81a193d931ffb8"
+    },
+    {
+      "root": "nanazip",
+      "file": "NanaZip.Codecs/NanaZip.Codecs.vcxproj",
+      "sha256": "38d8e55b9ffe392e09704f684aa0de463ecf9e57aa428d3a0eac508bc2f7626f"
+    },
+    {
+      "root": "nanazip",
+      "file": "NanaZip.Core/SevenZip/CPP/7zip/Compress/LzfseDecoder.cpp",
+      "sha256": "dfa7e8ab7794801200fbb2064520f923b078de52d10f956492e4226387fd23ce"
+    },
+    {
+      "root": "nanazip",
+      "file": "NanaZip.Core/SevenZip/CPP/7zip/Compress/Rar1Decoder.cpp",
+      "sha256": "64e10bd3c6b6a509500c114f0d2d892bfe45f3b9b17c8559d262c8084a13a630"
+    },
+    {
+      "root": "nanazip",
+      "file": "NanaZip.Core/SevenZip/CPP/7zip/Compress/Rar5Decoder.cpp",
+      "sha256": "3ab9d5cfbb3eb182f33d1e694e89a0726e43e1a5426f5410ffefbb45320e36dd"
+    }
+  ],
+  "notCompiled": [
+    {
+      "name": "littlefs",
+      "reason": "Only the NanaZip MIT handler/specification source (NanaZip.Codecs.Archive.Littlefs.cpp) is compiled; no littlefs library code is linked."
+    },
+    {
+      "name": "zfsondisk",
+      "reason": "Only the NanaZip MIT handler/specification source is compiled; zfsondisk is a format reference, not linked code."
+    }
+  ],
+  "buildOnly": "NanaZip.Universal console front end, engine-probe, libNanaZipEngine.a, Windows artifacts, test oracles and JS/web scaffold are not part of this runtime bundle. If engine-probe or libNanaZipEngine.a are redistributed later, the same 7-Zip License/third-party terms apply."
+}

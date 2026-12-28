@@ -1,0 +1,46 @@
+Zstandard 1.6.0 - compiled-source copyright notices
+
+Source: NanaZip.Codecs/Zstandard in NanaZip 7.0.1935.0 (commit b41904d1c7d5ea8401af91b107f8f6c9411d3df5).
+Compiled into NanaZip.Core.so (32 files), NanaZip.Codecs.so (32 files) and NanaZip.ZS.Codecs.so (compress/hist.c).
+
+Leading blocks from zstd.h and compress/hist.c:
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under both the BSD-style license (found in the
+ * LICENSE file in the root directory of this source tree) and the GPLv2 (found
+ * in the COPYING file in the root directory of this source tree).
+ * You may select, at your option, one of the above-listed licenses.
+ */
+
+/* ******************************************************************
+ * hist : Histogram functions
+ * part of Finite State Entropy project
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ *  You can contact the author at :
+ *  - FSE source repository : https://github.com/Cyan4973/FiniteStateEntropy
+ *  - Public forum : https://groups.google.com/forum/#!forum/lz4c
+ *
+ * This source code is licensed under both the BSD-style license (found in the
+ * LICENSE file in the root directory of this source tree) and the GPLv2 (found
+ * in the COPYING file in the root directory of this source tree).
+ * You may select, at your option, one of the above-listed licenses.
+****************************************************************** */
+
+Copyright lines collected from all compiled Zstandard files:
+  Copyright (C) 2013-2015, Yann Collet
+  Copyright (C) 2013-2015, Yann Collet.
+  Copyright (C) 2013-2016, Yann Collet
+  Copyright (C) 2013-2016, Yann Collet.
+  Copyright (C) 2014-2015, Yann Collet.
+  Copyright (C) 2014-2016, Yann Collet.
+  Copyright (C) 2015, Yann Collet.
+  Copyright (C) 2015-2016, Yann Collet.
+  Copyright (C) 2016, Yann Collet.
+  Copyright (c) 2016 Tino Reichardt
+  Copyright (c) Meta Platforms, Inc. and affiliates.
+  Copyright (c) Yann Collet, Meta Platforms, Inc. and affiliates.
+
+MyGoZip distribution note: Zstandard source headers state that the code is licensed under both the BSD-style license and GPLv2; this distribution selects BSD-3-Clause and reproduces the version-matched upstream v1.6.0 LICENSE in Zstandard-v1.6.0-LICENSE.txt. The GPLv2 option (upstream COPYING) is not relied on. The individual copyright notices above are retained; the Meta Platforms copyright line in the upstream LICENSE is not substituted for other authors' notices.

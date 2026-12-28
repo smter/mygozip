@@ -40,6 +40,8 @@ if [ ! -x "$PROBE" ]; then
   echo "== building codecs-probe"
   xcrun clang++ -std=c++20 -arch arm64 -mmacosx-version-min=11.0 \
     -I "$NATIVE/codecs-port/include" \
+    -I "$SRC/NanaZip.Specification" \
+    -include "$NATIVE/codecs-port/include/NanaZip.Codecs.PosixCompat.h" \
     "$NATIVE/codecs-port/tests/codecs-probe.cpp" -o "$PROBE" -ldl \
     > "$LOGS/build-probe.log" 2>&1 || { tail -30 "$LOGS/build-probe.log"; fail "codecs-probe build failed"; }
 fi

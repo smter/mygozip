@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"context"
 	"fmt"
 	"sort"
 )
@@ -382,4 +383,41 @@ func buildState(info PlatformInfo, live Snapshot, owned ownedState, ownedExists 
 	state.NeedsReapply = state.OpenWith.NeedsReapply || state.ContextMenu.NeedsReapply
 	state.Reasons = dedupeReasons(append(append([]Reason(nil), state.OpenWith.Reasons...), state.ContextMenu.Reasons...))
 	return state, nil
+}
+
+// KnownOwnedInspector is an optional read-only adapter capability. The core
+// passes a sorted copy of the item IDs from strictly loaded ownership state
+// as discovery hints before an actual Inspect, so adapters with self-managed
+// side metadata can still observe their own obsolete keys. Hints never carry
+// values or fingerprints, never make an item owned, and never bypass the
+// core's fingerprint/CAS checks; the core still decides ownership. Adapters
+// that do not implement it keep the plain Inspect behavior.
+type KnownOwnedInspector interface {
+	InspectWithKnownOwned(ctx context.Context, known []ItemID) (Snapshot, error)
+}
+
+// ownedItemHints returns a sorted copy of the strictly loaded owned-state item
+// IDs. An absent state yields no hints; a malformed state is rejected earlier
+// and never produces hints.
+func ownedItemHints(owned ownedState, exists bool) []ItemID {
+	if !exists || len(owned.Entries) == 0 {
+		return nil
+	}
+	ids := make([]ItemID, 0, len(owned.Entries))
+	for _, entry := range owned.Entries {
+		ids = append(ids, entry.ID)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
+// inspectAdapter passes a local copy of the hints to adapters that implement
+// KnownOwnedInspector. The hints are read-only: each call gets its own copy,
+// no shared mutable adapter state is involved, and adapters without the
+// optional interface behave exactly as before.
+func inspectAdapter(ctx context.Context, adapter Adapter, hints []ItemID) (Snapshot, error) {
+	if known, ok := adapter.(KnownOwnedInspector); ok {
+		return known.InspectWithKnownOwned(ctx, append([]ItemID(nil), hints...))
+	}
+	return adapter.Inspect(ctx)
 }

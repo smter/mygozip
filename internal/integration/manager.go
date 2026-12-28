@@ -85,19 +85,21 @@ func (m *Manager) readObserved(ctx context.Context) (PlatformInfo, Snapshot, own
 	if err := validatePlatformInfo(info); err != nil {
 		return PlatformInfo{}, Snapshot{}, ownedState{}, false, err
 	}
-	live, err := m.adapter.Inspect(ctx)
-	if err != nil {
-		return PlatformInfo{}, Snapshot{}, ownedState{}, false, fmt.Errorf("integration adapter inspect: %w", err)
-	}
-	if err := live.validate(); err != nil {
-		return PlatformInfo{}, Snapshot{}, ownedState{}, false, err
-	}
 	owned, exists, err := loadOwnedState(m.stateDir)
 	if err != nil {
 		return PlatformInfo{}, Snapshot{}, ownedState{}, false, err
 	}
 	if exists && owned.Platform != info.Platform {
 		return PlatformInfo{}, Snapshot{}, ownedState{}, false, ErrStatePlatform
+	}
+	// Hints come only from the strictly loaded self-owned state and are passed
+	// before the actual Inspect; invalid state failed above and yields none.
+	live, err := inspectAdapter(ctx, m.adapter, ownedItemHints(owned, exists))
+	if err != nil {
+		return PlatformInfo{}, Snapshot{}, ownedState{}, false, fmt.Errorf("integration adapter inspect: %w", err)
+	}
+	if err := live.validate(); err != nil {
+		return PlatformInfo{}, Snapshot{}, ownedState{}, false, err
 	}
 	return info, live, owned, exists, nil
 }
@@ -337,6 +339,10 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 			return result, err
 		}
 	}
+	// Read-only discovery hints from the strictly loaded ownership state. They
+	// are passed by value to each actual adapter Inspect and never grant
+	// ownership; fingerprint/CAS checks below still decide every claim.
+	hints := ownedItemHints(loaded, loadedExists)
 
 	info, err := m.adapter.Info(ctx)
 	if err != nil {
@@ -348,7 +354,7 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 	if loadedExists && loaded.Platform != info.Platform {
 		return result, ErrStatePlatform
 	}
-	live, err := m.adapter.Inspect(ctx)
+	live, err := inspectAdapter(ctx, m.adapter, hints)
 	if err != nil {
 		return result, fmt.Errorf("integration adapter inspect: %w", err)
 	}
@@ -544,7 +550,7 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 			outcomes[i].Error = stateDirErr.Error()
 			break
 		}
-		fresh, ierr := m.adapter.Inspect(ctx)
+		fresh, ierr := inspectAdapter(ctx, m.adapter, hints)
 		if ierr != nil {
 			e := fmt.Errorf("integration adapter inspect before step: %w", ierr)
 			outcomes[i].Status = StepFailed
@@ -624,7 +630,7 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 				observedOK := false
 				var after Snapshot
 				for attempt := 0; attempt < maxPostFailureInspectAttempts; attempt++ {
-					cand, aerr := m.adapter.Inspect(rollbackCtx)
+					cand, aerr := inspectAdapter(rollbackCtx, m.adapter, hints)
 					if aerr != nil {
 						joinFail(fmt.Errorf("integration adapter inspect after failed %s: %w", step.Op, aerr))
 						continue
@@ -692,7 +698,7 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 			break
 		}
 
-		after, aerr := m.adapter.Inspect(rollbackCtx)
+		after, aerr := inspectAdapter(rollbackCtx, m.adapter, hints)
 		if aerr != nil {
 			e := fmt.Errorf("integration adapter inspect after step: %w", aerr)
 			outcomes[i].Status = StepFailed
@@ -756,7 +762,7 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 	// must verify with Inspect before it can be reported complete.
 	liveUnknown := false
 	inspectAfterOperation := func() {
-		after, aerr := m.adapter.Inspect(rollbackCtx)
+		after, aerr := inspectAdapter(rollbackCtx, m.adapter, hints)
 		if aerr != nil {
 			liveUnknown = true
 			e := fmt.Errorf("integration adapter inspect after operation: %w", aerr)
@@ -807,7 +813,7 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 			idx := rec.idx
 			step := rec.step
 			key := step.Item.key()
-			priorLive, lerr := m.adapter.Inspect(rollbackCtx)
+			priorLive, lerr := inspectAdapter(rollbackCtx, m.adapter, hints)
 			var rbErr error
 			if lerr != nil {
 				rbErr = fmt.Errorf("integration rollback inspect: %w", lerr)
@@ -841,7 +847,7 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 					if merr := m.adapter.Mutate(rollbackCtx, step.compensation()); merr != nil {
 						rbErr = fmt.Errorf("integration rollback %s %s: %w", step.Op, step.Item.ID, merr)
 					} else {
-						after, aerr := m.adapter.Inspect(rollbackCtx)
+						after, aerr := inspectAdapter(rollbackCtx, m.adapter, hints)
 						if aerr != nil {
 							rbErr = fmt.Errorf("integration rollback verify: %w", aerr)
 						} else if verr := after.validate(); verr != nil {

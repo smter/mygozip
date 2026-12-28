@@ -66,6 +66,32 @@ func testCapabilities(t *testing.T) archive.Capabilities {
 	}
 }
 
+func levelRange(from, to archive.CompressionLevel) []archive.CompressionLevel {
+	levels := make([]archive.CompressionLevel, 0, int(to)-int(from)+1)
+	for level := int(from); level <= int(to); level++ {
+		levels = append(levels, archive.CompressionLevel(level))
+	}
+	return levels
+}
+
+// nativeLevelCapabilities adds Brotli and Lizard handler ranges as schema
+// fixtures; it does not claim either handler is built or available.
+func nativeLevelCapabilities(t *testing.T) archive.Capabilities {
+	t.Helper()
+	caps := testCapabilities(t)
+	caps.Formats = append(caps.Formats,
+		archive.FormatCapability{
+			Format: archive.FormatBrotli, Read: true, Write: true,
+			WriteLevels: mustLevelSet(t, levelRange(0, 11)...),
+		},
+		archive.FormatCapability{
+			Format: archive.FormatLizard, Read: true, Write: true,
+			WriteLevels: mustLevelSet(t, levelRange(10, 49)...),
+		},
+	)
+	return caps
+}
+
 func resolved7zParameters(t *testing.T, level archive.LevelSelection) *archive.ResolvedParameters {
 	t.Helper()
 	omit, err := archive.NewAutoOmitParameter("fb")
@@ -155,12 +181,12 @@ func TestCompressionLevelDistinguishesMaximumFromUltra(t *testing.T) {
 		t.Errorf("Ultra must report exactly Ultra: isUltra=%v isMaximum=%v",
 			archive.LevelUltra.IsUltra(), archive.LevelUltra.IsMaximum())
 	}
-	for level := 0; level <= 9; level++ {
+	for level := 0; level <= 49; level++ {
 		if !archive.CompressionLevel(level).Valid() {
 			t.Errorf("level %d should be valid", level)
 		}
 	}
-	for _, level := range []archive.CompressionLevel{10, 11, 100, 255} {
+	for _, level := range []archive.CompressionLevel{50, 51, 100, 255} {
 		if level.Valid() {
 			t.Errorf("level %d should be invalid", level)
 		}
@@ -190,14 +216,17 @@ func TestLevelSetRejectsLevelsOutsideScale(t *testing.T) {
 	if !empty.Empty() || empty.Contains(0) {
 		t.Errorf("empty set should be empty and contain nothing")
 	}
-	if _, err := archive.NewLevelSet(7, 10); !errors.Is(err, archive.ErrInvalid) {
-		t.Errorf("NewLevelSet(7, 10) error = %v, want ErrInvalid", err)
+	if _, err := archive.NewLevelSet(7, 50); !errors.Is(err, archive.ErrInvalid) {
+		t.Errorf("NewLevelSet(7, 50) error = %v, want ErrInvalid", err)
 	}
-	if err := archive.LevelSet(1 << 12).Validate(); !errors.Is(err, archive.ErrInvalid) {
-		t.Errorf("LevelSet with bit above 9: error = %v, want ErrInvalid", err)
+	if err := archive.LevelSet(1 << 50).Validate(); !errors.Is(err, archive.ErrInvalid) {
+		t.Errorf("LevelSet with bit above 49: error = %v, want ErrInvalid", err)
 	}
 	if err := archive.LevelSet(1 << 9).Validate(); err != nil {
 		t.Errorf("LevelSet with Ultra bit should be valid: %v", err)
+	}
+	if err := archive.LevelSet(1 << 49).Validate(); err != nil {
+		t.Errorf("LevelSet with native level 49 bit should be valid: %v", err)
 	}
 }
 
@@ -292,6 +321,8 @@ func TestLevelSelectionJSONRoundTrip(t *testing.T) {
 		{"store", selection(t, archive.LevelStore), `0`},
 		{"maximum", selection(t, archive.LevelMaximum), `7`},
 		{"ultra", selection(t, archive.LevelUltra), `9`},
+		{"brotli native", selection(t, 11), `11`},
+		{"lizard native", selection(t, 49), `49`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -307,7 +338,7 @@ func TestLevelSelectionJSONRoundTrip(t *testing.T) {
 			}
 		})
 	}
-	for _, raw := range []string{`10`, `-1`, `256`, `"7"`, `null`, `"AUTO"`, `1.5`, `true`} {
+	for _, raw := range []string{`50`, `-1`, `256`, `"7"`, `null`, `"AUTO"`, `1.5`, `true`} {
 		var sel archive.LevelSelection
 		if err := json.Unmarshal([]byte(raw), &sel); err == nil {
 			t.Errorf("Unmarshal(%s) should fail, got %+v", raw, sel)
@@ -882,7 +913,7 @@ func TestCapabilitiesValidation(t *testing.T) {
 			fc.WriteCodecs = []archive.Codec{archive.CodecStore}
 			c.Formats = append(c.Formats, fc)
 		}},
-		{"level bit above 9", func(c *archive.Capabilities) { c.Formats[2].WriteLevels = archive.LevelSet(1 << 12) }},
+		{"level bit above 49", func(c *archive.Capabilities) { c.Formats[2].WriteLevels = archive.LevelSet(1) << 50 }},
 		{"invalid codec", func(c *archive.Capabilities) {
 			c.Formats[2].WriteCodecs = []archive.Codec{"Bad Codec"}
 		}},
@@ -1029,5 +1060,428 @@ func TestRequestCarriesSelectionsAndNoCredentialField(t *testing.T) {
 	must(t, json.Unmarshal(data, &decoded))
 	if !reflect.DeepEqual(decoded, req) {
 		t.Errorf("round trip mismatch:\n got %+v\nwant %+v", decoded, req)
+	}
+}
+
+func TestRequestJSONRejectsCredentialParameters(t *testing.T) {
+	const secret = "hunter2-secret-value"
+	for _, key := range []string{"password", "passwd", "pwd", "secret", "p"} {
+		t.Run("marshal "+key, func(t *testing.T) {
+			req := archive.Request{
+				Operation:        archive.OperationCreate,
+				CustomParameters: []archive.Property{{Key: key, Value: secret}},
+			}
+			_, err := json.Marshal(req)
+			if !errors.Is(err, archive.ErrCredentialParameter) {
+				t.Fatalf("Marshal() error = %v, want ErrCredentialParameter", err)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("Marshal() error leaks parameter value: %v", err)
+			}
+		})
+		t.Run("unmarshal "+key, func(t *testing.T) {
+			payload := `{"operation":"create","targetDir":"/tmp/target","customParameters":[{"key":"` + key + `","value":"` + secret + `"}]}`
+			before := archive.Request{Operation: archive.OperationExtract, TargetDir: "/keep"}
+			target := before
+			err := json.Unmarshal([]byte(payload), &target)
+			if !errors.Is(err, archive.ErrCredentialParameter) {
+				t.Fatalf("Unmarshal() error = %v, want ErrCredentialParameter", err)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("Unmarshal() error leaks parameter value: %v", err)
+			}
+			if !reflect.DeepEqual(target, before) {
+				t.Fatalf("Unmarshal() changed receiver on failure: got %+v, want %+v", target, before)
+			}
+		})
+	}
+}
+
+func TestRequestJSONRoundTripsValidCustomParametersAndDraft(t *testing.T) {
+	dir := t.TempDir()
+	req := archive.Request{
+		Operation:  archive.OperationCreate,
+		Inputs:     []string{filepath.Join(dir, "in.txt")},
+		TargetDir:  dir,
+		Format:     archive.Format7z,
+		Codec:      archive.CodecLZMA2,
+		Level:      selection(t, archive.LevelMaximum),
+		Encryption: archive.Encryption{Mode: archive.EncryptionAES256},
+		CustomParameters: []archive.Property{
+			{Key: "pass", Value: "2"},
+			{Key: "d", Value: "64MiB"},
+		},
+		Overwrite: archive.OverwriteAsk,
+	}
+	data, err := json.Marshal(req)
+	must(t, err)
+	text := string(data)
+	for _, want := range []string{`"key":"pass"`, `"value":"2"`, `"level":7`, `"operation":"create"`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("request JSON missing %s: %s", want, text)
+		}
+	}
+	for _, forbidden := range []string{`"password"`, `"secret"`, "hunter2"} {
+		if strings.Contains(strings.ToLower(text), forbidden) {
+			t.Errorf("request JSON must not contain %s: %s", forbidden, text)
+		}
+	}
+	var decoded archive.Request
+	must(t, json.Unmarshal(data, &decoded))
+	if !reflect.DeepEqual(decoded, req) {
+		t.Errorf("round trip mismatch:\n got %+v\nwant %+v", decoded, req)
+	}
+
+	draft := archive.Request{CustomParameters: []archive.Property{{Key: "pass", Value: "2"}}}
+	draftJSON, err := json.Marshal(draft)
+	must(t, err)
+	var decodedDraft archive.Request
+	must(t, json.Unmarshal(draftJSON, &decodedDraft))
+	if !reflect.DeepEqual(decodedDraft, draft) {
+		t.Errorf("draft round trip mismatch:\n got %+v\nwant %+v", decodedDraft, draft)
+	}
+}
+
+func TestRequestJSONRejectsInvalidCustomOverrides(t *testing.T) {
+	const secret = "hunter2-secret-value"
+	cases := []struct {
+		name string
+		prop archive.Property
+		want error
+	}{
+		{"reserved level key", archive.Property{Key: "x", Value: "7"}, archive.ErrInvalid},
+		{"reserved method key", archive.Property{Key: "m", Value: "LZMA2"}, archive.ErrInvalid},
+		{"uppercase credential key", archive.Property{Key: "Password", Value: secret}, archive.ErrCredentialParameter},
+		{"empty key", archive.Property{Key: "", Value: secret}, archive.ErrInvalid},
+		{"value with newline", archive.Property{Key: "d", Value: secret + "\n"}, archive.ErrInvalid},
+		{"value with equals", archive.Property{Key: "d", Value: secret + "=1"}, archive.ErrInvalid},
+		{"empty value", archive.Property{Key: "d", Value: ""}, archive.ErrInvalid},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := json.Marshal(archive.Request{CustomParameters: []archive.Property{tc.prop}})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Marshal() error = %v, want %v", err, tc.want)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("Marshal() error leaks parameter value: %v", err)
+			}
+		})
+	}
+}
+
+func TestHashPlanRejectsCompressionParameters(t *testing.T) {
+	dir := t.TempDir()
+	ref := archive.ArchiveRef{Path: filepath.Join(dir, "input.7z")}
+	hashPlan := archive.OperationPlan{
+		PlanID: "plan-hash-1", SnapshotID: testSnapshot, Build: testBuild(),
+		Operation: archive.OperationHash, Format: archive.Format7z,
+		Source:    archive.Source{Archive: &ref, Fingerprint: "sha256:archive-fingerprint"},
+		Overwrite: archive.OverwriteAsk,
+	}
+	must(t, hashPlan.Validate())
+	must(t, hashPlan.ValidateAgainst(testCapabilities(t)))
+
+	withParams := hashPlan
+	withParams.Parameters = resolved7zParameters(t, selection(t, archive.LevelMaximum))
+	if err := withParams.Validate(); !errors.Is(err, archive.ErrInvalid) {
+		t.Fatalf("hash plan with parameters: Validate() = %v, want ErrInvalid", err)
+	}
+	if err := withParams.ValidateAgainst(testCapabilities(t)); !errors.Is(err, archive.ErrInvalid) {
+		t.Fatalf("hash plan with parameters: ValidateAgainst() = %v, want ErrInvalid", err)
+	}
+}
+
+func TestCreateAndModifyParameterRules(t *testing.T) {
+	dir := t.TempDir()
+	ref := archive.ArchiveRef{Path: filepath.Join(dir, "input.7z")}
+	modify := archive.OperationPlan{
+		PlanID: "plan-modify-params", SnapshotID: testSnapshot, Build: testBuild(),
+		Operation: archive.OperationModify, Format: archive.Format7z,
+		Source:     archive.Source{Archive: &ref, Fingerprint: "sha256:archive-fingerprint"},
+		Parameters: resolved7zParameters(t, selection(t, archive.LevelMaximum)),
+		Overwrite:  archive.OverwriteAsk,
+	}
+	must(t, modify.Validate())
+	must(t, modify.ValidateAgainst(testCapabilities(t)))
+
+	create := createPlan(t, archive.Format7z, nil)
+	if err := create.Validate(); !errors.Is(err, archive.ErrInvalid) {
+		t.Fatalf("create plan without parameters: Validate() = %v, want ErrInvalid", err)
+	}
+}
+
+func TestPlanRejectsCredentialParametersWithoutLeakingValue(t *testing.T) {
+	const secret = "hunter2-secret-value"
+	for _, key := range []string{"password", "passwd", "pwd", "secret", "p"} {
+		t.Run(key, func(t *testing.T) {
+			plan := createPlan(t, archive.Format7z, &archive.ResolvedParameters{
+				Codec:      archive.CodecLZMA2,
+				Level:      selection(t, archive.LevelMaximum),
+				Encryption: archive.Encryption{Mode: archive.EncryptionAES256, EncryptHeaders: true},
+				Parameters: []archive.ParameterValue{{Key: key, State: archive.Custom, Value: secret}},
+			})
+			checks := []struct {
+				name string
+				err  error
+			}{
+				{"Validate", plan.Validate()},
+				{"ValidateAgainst", plan.ValidateAgainst(testCapabilities(t))},
+			}
+			for _, check := range checks {
+				if !errors.Is(check.err, archive.ErrCredentialParameter) {
+					t.Fatalf("%s() error = %v, want ErrCredentialParameter", check.name, check.err)
+				}
+				if strings.Contains(check.err.Error(), secret) {
+					t.Fatalf("%s() error leaks parameter value: %v", check.name, check.err)
+				}
+			}
+		})
+	}
+
+	pass, err := archive.NewCustomParameter("pass", "2")
+	must(t, err)
+	plan := createPlan(t, archive.FormatZip, &archive.ResolvedParameters{
+		Codec:      archive.CodecDeflate,
+		Level:      selection(t, archive.LevelNormal),
+		Encryption: archive.Encryption{Mode: archive.EncryptionNone},
+		Parameters: []archive.ParameterValue{pass},
+	})
+	must(t, plan.ValidateAgainst(testCapabilities(t)))
+	if got, ok := propertyValue(plan, "pass"); !ok || got != "2" {
+		t.Fatalf("pass property = %q, %v; want 2, true", got, ok)
+	}
+}
+
+func TestNativeLevelsExtendTheDomainWithoutOverflow(t *testing.T) {
+	for _, tc := range []struct {
+		level archive.CompressionLevel
+		json  string
+	}{
+		{11, `11`},
+		{49, `49`},
+	} {
+		sel, err := archive.ExplicitLevel(tc.level)
+		must(t, err)
+		data, err := json.Marshal(sel)
+		must(t, err)
+		if string(data) != tc.json {
+			t.Fatalf("Marshal(%d) = %s, want %s", tc.level, data, tc.json)
+		}
+		var decoded archive.LevelSelection
+		must(t, json.Unmarshal(data, &decoded))
+		got, ok := decoded.Level()
+		if !ok || got != tc.level {
+			t.Fatalf("decoded level = %d, %v; want %d, true", got, ok, tc.level)
+		}
+	}
+	for _, level := range []archive.CompressionLevel{50, 51, 100, 255} {
+		if level.Valid() {
+			t.Fatalf("level %d should be outside the known domain", level)
+		}
+		if _, err := archive.ExplicitLevel(level); !errors.Is(err, archive.ErrInvalid) {
+			t.Fatalf("ExplicitLevel(%d) error = %v, want ErrInvalid", level, err)
+		}
+		if _, err := archive.NewLevelSet(level); !errors.Is(err, archive.ErrInvalid) {
+			t.Fatalf("NewLevelSet(%d) error = %v, want ErrInvalid", level, err)
+		}
+	}
+	for _, raw := range []string{`50`, `255`} {
+		var sel archive.LevelSelection
+		if err := json.Unmarshal([]byte(raw), &sel); err == nil {
+			t.Fatalf("Unmarshal(%s) should fail, got %+v", raw, sel)
+		}
+	}
+	native, err := archive.NewLevelSet(11, 49)
+	must(t, err)
+	if got, want := native.Levels(), []archive.CompressionLevel{11, 49}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("Levels() = %v, want %v", got, want)
+	}
+	if native.Contains(50) || native.Contains(10) {
+		t.Fatalf("native level set contains an unwanted level: %v", native.Levels())
+	}
+	if err := (archive.LevelSet(1) << 49).Validate(); err != nil {
+		t.Fatalf("LevelSet bit 49 should be valid: %v", err)
+	}
+	if err := (archive.LevelSet(1) << 50).Validate(); !errors.Is(err, archive.ErrInvalid) {
+		t.Fatalf("LevelSet bit 50 error = %v, want ErrInvalid", err)
+	}
+	if !archive.AutoLevel().IsAuto() {
+		t.Fatal("zero level selection must stay Auto")
+	}
+	store := selection(t, archive.LevelStore)
+	if store.IsAuto() {
+		t.Fatal("explicit Store level must not collapse into Auto")
+	}
+	if data, err := json.Marshal(store); err != nil || string(data) != `0` {
+		t.Fatalf("Store marshal = %s, %v; want 0", data, err)
+	}
+
+	req := archive.Request{Level: selection(t, 11)}
+	reqJSON, err := json.Marshal(req)
+	must(t, err)
+	if !strings.Contains(string(reqJSON), `"level":11`) {
+		t.Fatalf("request JSON = %s, want level 11", reqJSON)
+	}
+	var decodedReq archive.Request
+	must(t, json.Unmarshal(reqJSON, &decodedReq))
+	if got, ok := decodedReq.Level.Level(); !ok || got != 11 {
+		t.Fatalf("decoded request level = %d, %v; want 11, true", got, ok)
+	}
+}
+
+func TestNativeLevelsRequireCapabilityAllowance(t *testing.T) {
+	nativeCaps := nativeLevelCapabilities(t)
+	must(t, nativeCaps.Validate())
+	standardCaps := testCapabilities(t)
+	cases := []struct {
+		name   string
+		caps   archive.Capabilities
+		format archive.Format
+		level  archive.CompressionLevel
+		wantX  string
+		want   error
+	}{
+		{"Brotli 11", nativeCaps, archive.FormatBrotli, 11, "11", nil},
+		{"Lizard 49", nativeCaps, archive.FormatLizard, 49, "49", nil},
+		{"Brotli 12", nativeCaps, archive.FormatBrotli, 12, "", archive.ErrUnsupported},
+		{"Lizard 9", nativeCaps, archive.FormatLizard, 9, "", archive.ErrUnsupported},
+		{"7z 11", standardCaps, archive.Format7z, 11, "", archive.ErrUnsupported},
+		{"7z 49", standardCaps, archive.Format7z, 49, "", archive.ErrUnsupported},
+		{"Zip 11", standardCaps, archive.FormatZip, 11, "", archive.ErrUnsupported},
+		{"Zip 49", standardCaps, archive.FormatZip, 49, "", archive.ErrUnsupported},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := createPlan(t, tc.format, &archive.ResolvedParameters{
+				Level:      selection(t, tc.level),
+				Encryption: archive.Encryption{Mode: archive.EncryptionNone},
+			})
+			err := plan.ValidateAgainst(tc.caps)
+			if tc.want != nil {
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("ValidateAgainst() = %v, want %v", err, tc.want)
+				}
+				return
+			}
+			must(t, err)
+			if got, ok := propertyValue(plan, "x"); !ok || got != tc.wantX {
+				t.Fatalf("property x = %q, %v; want %q, true", got, ok, tc.wantX)
+			}
+		})
+	}
+}
+
+func TestNativeLevelPlanJSONRoundTrip(t *testing.T) {
+	caps := nativeLevelCapabilities(t)
+	plan := createPlan(t, archive.FormatLizard, &archive.ResolvedParameters{
+		Level:      selection(t, 49),
+		Encryption: archive.Encryption{Mode: archive.EncryptionNone},
+	})
+	must(t, plan.ValidateAgainst(caps))
+	data, err := json.Marshal(plan)
+	must(t, err)
+	if !strings.Contains(string(data), `"level":49`) {
+		t.Fatalf("plan JSON = %s, want level 49", data)
+	}
+	var decoded archive.OperationPlan
+	must(t, json.Unmarshal(data, &decoded))
+	must(t, decoded.ValidateAgainst(caps))
+	if got, ok := decoded.Parameters.Level.Level(); !ok || got != 49 {
+		t.Fatalf("decoded level = %d, %v; want 49, true", got, ok)
+	}
+	if got, ok := propertyValue(decoded, "x"); !ok || got != "49" {
+		t.Fatalf("decoded property x = %q, %v; want 49, true", got, ok)
+	}
+}
+
+func TestRequestJSONRawCredentialKeysDoNotLeakSecrets(t *testing.T) {
+	const secret = "TEST-SECRET-8f3a"
+	credentialKeys := []string{
+		"-p" + secret,
+		"-P" + secret,
+		"-p=" + secret,
+		"--password=" + secret,
+		"--password " + secret,
+		"--password" + secret,
+		"--passwd=" + secret,
+		"--pwd=" + secret,
+		"password=" + secret,
+		"p=" + secret,
+		"PASSWORD=" + secret,
+		"secret=" + secret,
+	}
+	for _, key := range credentialKeys {
+		t.Run("credential "+key, func(t *testing.T) {
+			_, err := json.Marshal(archive.Request{CustomParameters: []archive.Property{{Key: key, Value: "x"}}})
+			if !errors.Is(err, archive.ErrCredentialParameter) {
+				t.Fatalf("Marshal() error = %v, want ErrCredentialParameter", err)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("Marshal() error leaks raw key: %v", err)
+			}
+
+			raw, err := json.Marshal(map[string]any{
+				"customParameters": []map[string]string{{"key": key, "value": "x"}},
+			})
+			must(t, err)
+			before := archive.Request{Operation: archive.OperationExtract, TargetDir: "/keep"}
+			target := before
+			err = json.Unmarshal(raw, &target)
+			if !errors.Is(err, archive.ErrCredentialParameter) {
+				t.Fatalf("Unmarshal() error = %v, want ErrCredentialParameter", err)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("Unmarshal() error leaks raw key: %v", err)
+			}
+			if !reflect.DeepEqual(target, before) {
+				t.Fatalf("Unmarshal() changed receiver on failure: got %+v, want %+v", target, before)
+			}
+		})
+	}
+
+	invalidKeys := []string{
+		secret,
+		"d=" + secret,
+		"d " + secret,
+		"pass=" + secret,
+	}
+	for _, key := range invalidKeys {
+		t.Run("invalid "+key, func(t *testing.T) {
+			_, err := json.Marshal(archive.Request{CustomParameters: []archive.Property{{Key: key, Value: "2"}}})
+			if !errors.Is(err, archive.ErrInvalid) {
+				t.Fatalf("Marshal() error = %v, want ErrInvalid", err)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("Marshal() error leaks raw key: %v", err)
+			}
+		})
+	}
+
+	valid, err := json.Marshal(archive.Request{CustomParameters: []archive.Property{{Key: "pass", Value: "2"}}})
+	must(t, err)
+	if !strings.Contains(string(valid), `"key":"pass"`) {
+		t.Fatalf("valid pass parameter was not marshaled: %s", valid)
+	}
+}
+
+func TestParameterConstructorsDoNotEchoRawKeys(t *testing.T) {
+	const secret = "TEST-SECRET-8f3a"
+	for _, key := range []string{"-p" + secret, "--password=" + secret, "password=" + secret} {
+		if _, err := archive.NewCustomParameter(key, "x"); !errors.Is(err, archive.ErrCredentialParameter) || strings.Contains(err.Error(), secret) {
+			t.Fatalf("NewCustomParameter(%q) = %v; want ErrCredentialParameter without secret", key, err)
+		}
+		if _, err := archive.NewAutoOmitParameter(key); !errors.Is(err, archive.ErrCredentialParameter) || strings.Contains(err.Error(), secret) {
+			t.Fatalf("NewAutoOmitParameter(%q) = %v; want ErrCredentialParameter without secret", key, err)
+		}
+		pv := archive.ParameterValue{Key: key, State: archive.Custom, Value: "x"}
+		if err := pv.Validate(); !errors.Is(err, archive.ErrCredentialParameter) || strings.Contains(err.Error(), secret) {
+			t.Fatalf("ParameterValue.Validate(%q) = %v; want ErrCredentialParameter without secret", key, err)
+		}
+	}
+	for _, key := range []string{secret, "d=" + secret} {
+		if _, err := archive.NewCustomParameter(key, "x"); !errors.Is(err, archive.ErrInvalid) || strings.Contains(err.Error(), secret) {
+			t.Fatalf("NewCustomParameter(%q) = %v; want ErrInvalid without secret", key, err)
+		}
 	}
 }

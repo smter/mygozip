@@ -102,25 +102,57 @@ var reservedParameterKeys = map[string]struct{}{
 	"m": {},
 }
 
+// isCredentialParameterKey reports whether a raw key names a credential
+// channel. Besides exact parameter names it recognizes command-line forms
+// such as 7-Zip's "-p<password>" and generic "--password=<password>" or
+// "password=<password>" tokens. It matches channel names, never substrings:
+// "pass" and other legitimate pass-related names stay allowed.
+func isCredentialParameterKey(key string) bool {
+	lower := strings.ToLower(key)
+	if _, ok := credentialParameterKeys[lower]; ok {
+		return true
+	}
+	// 7-Zip passes the password as an attached -p<password> option. Long
+	// flag forms are matched by channel name so "--password<secret>" and
+	// "--password=<secret>" are both treated as credentials.
+	for _, flag := range []string{"-p", "--password", "--passwd", "--pwd", "--secret"} {
+		if strings.HasPrefix(lower, flag) {
+			return true
+		}
+	}
+	name := strings.TrimLeft(lower, "-/")
+	if _, ok := credentialParameterKeys[name]; ok {
+		return true
+	}
+	for _, separator := range []string{"=", ":", " ", "\t"} {
+		if before, _, found := strings.Cut(name, separator); found {
+			if _, ok := credentialParameterKeys[before]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// validateParameterKey checks one parameter key. Credential channels are
+// recognized before syntax so a raw token that may carry a password, such as
+// "-p<secret>", never appears in an error. Invalid raw keys are not echoed
+// either; only the safe reserved names can be named.
 func validateParameterKey(key string) error {
 	if key == "" {
 		return fmt.Errorf("%w: empty parameter key", ErrInvalid)
 	}
-	for i := 0; i < len(key); i++ {
-		c := key[i]
-		letter := c >= 'a' && c <= 'z'
-		if i == 0 {
-			if !letter {
-				return fmt.Errorf("%w: invalid parameter key %q", ErrInvalid, key)
-			}
-			continue
-		}
-		if !letter && !(c >= '0' && c <= '9') && c != '_' {
-			return fmt.Errorf("%w: invalid parameter key %q", ErrInvalid, key)
-		}
+	if isCredentialParameterKey(key) {
+		return fmt.Errorf("%w: parameter key is a credential channel, not a compression parameter", ErrCredentialParameter)
 	}
-	if _, ok := credentialParameterKeys[key]; ok {
-		return fmt.Errorf("%w: %q is a credential channel, not a compression parameter", ErrCredentialParameter, key)
+	if key[0] < 'a' || key[0] > 'z' {
+		return fmt.Errorf("%w: parameter key must start with a lowercase letter", ErrInvalid)
+	}
+	for i := 1; i < len(key); i++ {
+		c := key[i]
+		if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '_' {
+			return fmt.Errorf("%w: parameter key must contain only lowercase letters, digits and underscore", ErrInvalid)
+		}
 	}
 	if _, ok := reservedParameterKeys[key]; ok {
 		return fmt.Errorf("%w: %q is selected by level or method, not as a parameter", ErrInvalid, key)
@@ -198,10 +230,12 @@ const (
 // Valid reports whether c is a well-formed codec identifier.
 func (c Codec) Valid() bool { return validToken(string(c)) }
 
-// CompressionLevel is an explicit compression level from 0 through 9.
-// LevelMaximum (7) and LevelUltra (9) are distinct choices with distinct
-// engine properties; use the constants so 7 is never written for Ultra or 9
-// for Maximum.
+// CompressionLevel is an explicit compression level. Standard 7z and Zip
+// levels use 0..9, with LevelMaximum (7) and LevelUltra (9) as distinct
+// choices; native handlers may allow higher levels up to 49. Valid reports
+// whether a level is in the known 0..49 domain; capability sets decide which
+// levels a format accepts. Use the constants so 7 is never written for Ultra
+// or 9 for Maximum.
 type CompressionLevel uint8
 
 const (
@@ -212,8 +246,13 @@ const (
 	LevelUltra   CompressionLevel = 9
 )
 
-// Valid reports whether l is within the 0..9 level scale.
-func (l CompressionLevel) Valid() bool { return l <= LevelUltra }
+// maxExplicitLevel is the highest level known to a native handler (Lizard's
+// range ends at 49). Standard formats stay within 0..9 through their allowed
+// level sets.
+const maxExplicitLevel CompressionLevel = 49
+
+// Valid reports whether l is within the known 0..49 level domain.
+func (l CompressionLevel) Valid() bool { return l <= maxExplicitLevel }
 
 // IsMaximum reports whether l is Maximum (7), not Ultra.
 func (l CompressionLevel) IsMaximum() bool { return l == LevelMaximum }
@@ -222,29 +261,31 @@ func (l CompressionLevel) IsMaximum() bool { return l == LevelMaximum }
 func (l CompressionLevel) IsUltra() bool { return l == LevelUltra }
 
 // LevelSet is the set of explicit compression levels a format or method
-// accepts. Bits above 9 are invalid: a level must be representable and
+// accepts. It covers the known 0..49 domain: standard 7z and Zip levels stay
+// in 0..9 through their capability sets, while native handlers may allow up
+// to 49. Bits above 49 are invalid: a level must be representable and
 // allowed, never silently truncated.
-type LevelSet uint16
+type LevelSet uint64
 
-const allLevelsBits LevelSet = LevelSet(1)<<(LevelUltra+1) - 1
+const allLevelsBits LevelSet = LevelSet(1)<<(maxExplicitLevel+1) - 1
 
-// NewLevelSet builds a set from explicit levels; a level outside 0..9 is an
+// NewLevelSet builds a set from explicit levels; a level outside 0..49 is an
 // error rather than a silently ignored bit.
 func NewLevelSet(levels ...CompressionLevel) (LevelSet, error) {
 	var set LevelSet
 	for _, level := range levels {
 		if !level.Valid() {
-			return 0, fmt.Errorf("%w: compression level %d is outside 0..9", ErrInvalid, uint8(level))
+			return 0, fmt.Errorf("%w: compression level %d is outside 0..%d", ErrInvalid, uint8(level), uint8(maxExplicitLevel))
 		}
 		set |= LevelSet(1) << level
 	}
 	return set, nil
 }
 
-// Validate rejects bits outside the 0..9 level scale.
+// Validate rejects bits outside the known 0..49 level domain.
 func (s LevelSet) Validate() error {
 	if s&^allLevelsBits != 0 {
-		return fmt.Errorf("%w: level set contains levels outside 0..9", ErrInvalid)
+		return fmt.Errorf("%w: level set contains levels outside 0..%d", ErrInvalid, maxExplicitLevel)
 	}
 	return nil
 }
@@ -259,8 +300,8 @@ func (s LevelSet) Empty() bool { return s == 0 }
 
 // Levels returns the levels in the set in ascending order.
 func (s LevelSet) Levels() []CompressionLevel {
-	levels := make([]CompressionLevel, 0, int(LevelUltra)+1)
-	for level := LevelStore; level <= LevelUltra; level++ {
+	levels := make([]CompressionLevel, 0, int(maxExplicitLevel)+1)
+	for level := LevelStore; level <= maxExplicitLevel; level++ {
 		if s.Contains(level) {
 			levels = append(levels, level)
 		}
@@ -273,7 +314,7 @@ func (s LevelSet) Levels() []CompressionLevel {
 // x=level, so Maximum sends x=7 and Ultra sends x=9. The encoding keeps the
 // zero value automatic and makes an out-of-range level impossible to build.
 type LevelSelection struct {
-	raw uint8 // 0 = auto; 1..10 = explicit level raw-1
+	levelPlusOne uint8
 }
 
 // AutoLevel returns the automatic level choice, which omits x.
@@ -282,20 +323,20 @@ func AutoLevel() LevelSelection { return LevelSelection{} }
 // ExplicitLevel returns a selection for one valid level.
 func ExplicitLevel(level CompressionLevel) (LevelSelection, error) {
 	if !level.Valid() {
-		return LevelSelection{}, fmt.Errorf("%w: compression level %d is outside 0..9", ErrInvalid, uint8(level))
+		return LevelSelection{}, fmt.Errorf("%w: compression level %d is outside 0..%d", ErrInvalid, uint8(level), uint8(maxExplicitLevel))
 	}
-	return LevelSelection{raw: uint8(level) + 1}, nil
+	return LevelSelection{levelPlusOne: uint8(level) + 1}, nil
 }
 
 // IsAuto reports whether the level is left automatic.
-func (s LevelSelection) IsAuto() bool { return s.raw == 0 }
+func (s LevelSelection) IsAuto() bool { return s.levelPlusOne == 0 }
 
 // Level returns the explicit level and true, or false when automatic.
 func (s LevelSelection) Level() (CompressionLevel, bool) {
-	if s.raw == 0 || s.raw > uint8(LevelUltra)+1 {
+	if s.levelPlusOne == 0 || s.levelPlusOne > uint8(maxExplicitLevel)+1 {
 		return 0, false
 	}
-	return CompressionLevel(s.raw - 1), true
+	return CompressionLevel(s.levelPlusOne - 1), true
 }
 
 // Property returns the x property for an explicit level. Auto sends nothing,
@@ -337,8 +378,8 @@ func (s LevelSelection) MarshalJSON() ([]byte, error) {
 	return []byte(strconv.Itoa(int(level))), nil
 }
 
-// UnmarshalJSON accepts "auto" or an explicit level 0..9 and rejects anything
-// else instead of defaulting to Auto.
+// UnmarshalJSON accepts "auto" or an explicit level 0..49 and rejects
+// anything else instead of defaulting to Auto.
 func (s *LevelSelection) UnmarshalJSON(data []byte) error {
 	raw := strings.TrimSpace(string(data))
 	if raw == `"auto"` {
@@ -346,14 +387,14 @@ func (s *LevelSelection) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	if raw == "null" {
-		return fmt.Errorf("%w: compression level must be \"auto\" or 0..9, got null", ErrInvalid)
+		return fmt.Errorf("%w: compression level must be \"auto\" or 0..%d, got null", ErrInvalid, maxExplicitLevel)
 	}
 	var n int
 	if err := json.Unmarshal(data, &n); err != nil {
-		return fmt.Errorf("%w: compression level must be \"auto\" or 0..9, got %s", ErrInvalid, raw)
+		return fmt.Errorf("%w: compression level must be \"auto\" or 0..%d, got %s", ErrInvalid, maxExplicitLevel, raw)
 	}
-	if n < 0 || n > int(LevelUltra) {
-		return fmt.Errorf("%w: compression level %d is outside 0..9", ErrInvalid, n)
+	if n < 0 || n > int(maxExplicitLevel) {
+		return fmt.Errorf("%w: compression level %d is outside 0..%d", ErrInvalid, n, maxExplicitLevel)
 	}
 	sel, err := ExplicitLevel(CompressionLevel(n))
 	if err != nil {
@@ -955,6 +996,8 @@ type OperationPlan struct {
 	// Target is the resolved destination; required for Extract and Create.
 	Target Target `json:"target"`
 	// Parameters is required for Create and absent for Extract and Test.
+	// Modify may carry compression parameters or omit them, and Hash never
+	// carries them.
 	Parameters *ResolvedParameters `json:"parameters,omitempty"`
 	Overwrite  OverwritePolicy     `json:"overwrite"`
 	Warnings   []Warning           `json:"warnings,omitempty"`
@@ -994,7 +1037,7 @@ func (p OperationPlan) Validate() error {
 		}
 	}
 	switch p.Operation {
-	case OperationExtract, OperationTest:
+	case OperationExtract, OperationTest, OperationHash:
 		if p.Parameters != nil {
 			return fmt.Errorf("%w: %s plan must not carry compression parameters", ErrInvalid, p.Operation)
 		}
@@ -1077,6 +1120,9 @@ func findEncryptionSupport(supports []EncryptionSupport, mode EncryptionMode) (E
 // which source, toward which target, with the options selected so far. Plan
 // resolves naming, smart-extract placement, defaults and legal combinations;
 // callers never compute those themselves. A Request never carries a password.
+// Its JSON form validates CustomParameters with NewCustomParameter. A
+// rejection names the offending key or position, never the parameter value,
+// and UnmarshalJSON leaves the receiver unchanged on failure.
 type Request struct {
 	Operation  Operation      `json:"operation"`
 	Archive    *ArchiveRef    `json:"archive,omitempty"`
@@ -1095,6 +1141,44 @@ type Request struct {
 	// absent so Plan resolves their omit or sendDefault behaviour from the schema.
 	CustomParameters []Property      `json:"customParameters,omitempty"`
 	Overwrite        OverwritePolicy `json:"overwrite"`
+}
+
+// validateCustomParameters applies the same rules to request overrides that
+// Plan applies to resolved parameters, so a credential channel or an invalid
+// value fails before it can travel further.
+func validateCustomParameters(parameters []Property) error {
+	for i, property := range parameters {
+		if _, err := NewCustomParameter(property.Key, property.Value); err != nil {
+			return fmt.Errorf("custom parameter %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// MarshalJSON validates CustomParameters before encoding. A credential channel
+// or another invalid override is rejected. Other fields are encoded as-is,
+// including unresolved drafts that are not yet valid plans.
+func (r Request) MarshalJSON() ([]byte, error) {
+	if err := validateCustomParameters(r.CustomParameters); err != nil {
+		return nil, err
+	}
+	type requestJSON Request
+	return json.Marshal(requestJSON(r))
+}
+
+// UnmarshalJSON decodes the request and then validates CustomParameters with
+// NewCustomParameter. On error the receiver keeps its previous value.
+func (r *Request) UnmarshalJSON(data []byte) error {
+	type requestJSON Request
+	var decoded requestJSON
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if err := validateCustomParameters(decoded.CustomParameters); err != nil {
+		return err
+	}
+	*r = Request(decoded)
+	return nil
 }
 
 // Entry is one archive item as reported by Inspect. Path is archive-relative

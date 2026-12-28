@@ -135,14 +135,9 @@ var transitions = map[TaskState]map[Event]TaskState{
 		EventCancelRequested: Cancelling,
 	},
 	Cancelling: {
-		// A late progress observation does not change the displayed state, and
-		// asking to cancel again is idempotent.
-		EventProgress:        Cancelling,
-		EventCancelRequested: Cancelling,
-		EventCancelConfirmed: Cancelled,
-		// Cancellation is a request: if the engine reports a terminal outcome
-		// before it takes effect, that outcome is the honest state. A task that
-		// actually finished is Completed, not Cancelled.
+		EventProgress:              Cancelling,
+		EventCancelRequested:       Cancelling,
+		EventCancelConfirmed:       Cancelled,
 		EventCompleted:             Completed,
 		EventCompletedWithFailures: CompletedWithFailures,
 		EventFailed:                Failed,

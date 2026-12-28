@@ -625,8 +625,11 @@ func (r RuntimeSnapshot) HasHasher(name string) bool {
 
 // FormatForRuntimeName maps an engine-reported format name to the model's
 // stable lowercase format identifier. Runtime handler names are capitalized
-// (Rar, Rar5) or extension-oriented (zstd -> zst); the mapping is explicit so
-// unknown names fail closed instead of being guessed.
+// (Rar, Rar5) or extension-oriented (zstd -> zst), and some extra read-only
+// handlers report friendly names with spaces or parentheses (for example
+// ".NET Single File Application"); the mapping is explicit so unknown friendly
+// names fail closed instead of being guessed. A well-formed raw token that is
+// not aliased keeps its lowercase spelling.
 func FormatForRuntimeName(name string) (Format, bool) {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	if lower == "" {
@@ -647,6 +650,20 @@ func FormatForRuntimeName(name string) (Format, bool) {
 		return FormatRar, true
 	case "rar5":
 		return FormatRar5, true
+	case ".electron archive (asar)", "asar":
+		return Format("asar"), true
+	case ".net single file application", "dotnet":
+		return Format("dotnet"), true
+	case "linear executable (le)", "le":
+		return Format("le"), true
+	case "new executable (ne)", "ne":
+		return Format("ne"), true
+	case "package resource index (pri)", "pri":
+		return Format("pri"), true
+	case "webassembly (wasm)", "wasm":
+		return Format("wasm"), true
+	case "windows registry hive", "registry":
+		return Format("registry"), true
 	}
 	format := Format(lower)
 	if !format.Valid() {

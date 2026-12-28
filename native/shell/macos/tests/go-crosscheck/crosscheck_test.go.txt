@@ -1,0 +1,87 @@
+package shellbridge_test
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"mygozip/internal/integration"
+	"mygozip/internal/shellbridge"
+)
+
+// TestSwiftFixtureVectors cross-checks the vectors emitted by the Swift
+// Finder Sync core unit tests against the real Go token codec and policy
+// parser. It is compiled through -overlay from tmp/macos-finder-extension so
+// no repository source file is changed.
+func TestSwiftFixtureVectors(t *testing.T) {
+	dir := os.Getenv("SHELL_FIXTURE_VECTORS_DIR")
+	if dir == "" {
+		t.Skip("SHELL_FIXTURE_VECTORS_DIR not set")
+	}
+	codec, err := shellbridge.NewCodec(shellbridge.SurfaceMacFinder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens, err := filepath.Glob(filepath.Join(dir, "valid-token-*.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tokens) == 0 {
+		t.Fatal("no valid token vectors emitted")
+	}
+	for _, path := range tokens {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := codec.Decode(string(raw))
+		if err != nil {
+			t.Fatalf("%s: Swift token rejected by Go codec: %v", filepath.Base(path), err)
+		}
+		if req.Version != shellbridge.Version || req.Surface != shellbridge.SurfaceMacFinder {
+			t.Fatalf("%s: unexpected request %+v", filepath.Base(path), req)
+		}
+		if req.CWD != "" {
+			t.Fatalf("%s: Swift emitted unexpected cwd", filepath.Base(path))
+		}
+		if len(req.Paths) == 0 {
+			t.Fatalf("%s: no paths decoded", filepath.Base(path))
+		}
+	}
+
+	validPolicies, err := filepath.Glob(filepath.Join(dir, "valid-policy-*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(validPolicies) == 0 {
+		t.Fatal("no valid policy vectors emitted")
+	}
+	for _, path := range validPolicies {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := integration.ParsePolicy(raw); err != nil {
+			t.Fatalf("%s: Swift-accepted policy rejected by Go parser: %v", filepath.Base(path), err)
+		}
+	}
+
+	invalidPolicies, err := filepath.Glob(filepath.Join(dir, "invalid-policy-*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(invalidPolicies) == 0 {
+		t.Fatal("no invalid policy vectors emitted")
+	}
+	for _, path := range invalidPolicies {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := integration.ParsePolicy(raw); err == nil {
+			t.Fatalf("%s: Swift-rejected policy accepted by Go parser", filepath.Base(path))
+		}
+	}
+	t.Logf("cross-checked %d Swift tokens, %d valid policies, %d invalid policies with Go codec/parser",
+		len(tokens), len(validPolicies), len(invalidPolicies))
+}

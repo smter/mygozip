@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- App Sandbox is required for every macOS app extension. -->
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<!-- Shared UserDefaults suite for the non-sensitive policy string. The
+	     build script substitutes the real group identifier and refuses a
+	     production build while this explicit placeholder remains. -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>${MYGOZIP_APP_GROUP}</string>
+	</array>
+	<!-- Standard Xcode Finder Sync template entitlement; the extension never
+	     reads archive content. No network, download, full-disk or temporary
+	     exception entitlement is present. -->
+	<key>com.apple.security.files.user-selected.read-only</key>
+	<true/>
+</dict>
+</plist>

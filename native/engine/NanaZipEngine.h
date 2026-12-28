@@ -72,6 +72,60 @@ typedef struct {
     bool hasCRC;
 } NZItem;
 
+// Per-item metadata read through IInArchive::GetProperty without changing the
+// legacy NZItem layout. Text fields are length-delimited UTF-8 and may contain
+// NUL bytes; they are never treated as NUL-terminated strings. The pointers
+// stay valid for the same archive until the next metadata call.
+#define NZ_METADATA_MAX_TEXT_BYTES (1u << 20)
+
+// Values of commentState in NZItemMetadata / NZArchiveMetadata.
+//   ABSENT      the handler advertises the comment property but this item has
+//               no comment value.
+//   PRESENT     the handler returned a comment value (possibly empty or with
+//               embedded NULs); comment/commentLen carry its UTF-8 bytes.
+//   UNSUPPORTED the handler does not advertise the property, or the text
+//               value exceeds NZ_METADATA_MAX_TEXT_BYTES. An unsupported
+//               value is never reported as an empty comment.
+#define NZ_METADATA_TEXT_ABSENT 0u
+#define NZ_METADATA_TEXT_PRESENT 1u
+#define NZ_METADATA_TEXT_UNSUPPORTED 2u
+//   INVALID     the handler advertises the property but GetProperty failed,
+//               returned an unexpected PROPVARIANT type, or returned
+//               Unicode that cannot be represented as valid UTF-8.
+#define NZ_METADATA_TEXT_INVALID 3u
+
+typedef struct {
+    uint32_t index;
+    const char *path;
+    uint32_t pathLen;
+    // Raw kpidMTime FILETIME ticks (100 ns since 1601-01-01 UTC).
+    uint64_t mtimeFiletime;
+    bool hasMTime;
+    // Raw kpidMTime PROPVARIANT precision fields as validated by the SDK's
+    // CArcTime::Set_From_Prop: mtimePrec is wReserved1 (0 when unset/invalid)
+    // and mtimeNs100 is wReserved2 (0..99 when mtimePrec is valid).
+    uint32_t mtimePrec;
+    uint32_t mtimeNs100;
+    // Raw kpidTimeType (NFileTimeType enum) when the handler returns VT_UI4.
+    uint32_t timeType;
+    bool hasTimeType;
+    uint32_t posixMode;
+    bool hasPosixMode;
+    const char *comment;
+    uint32_t commentLen;
+    uint32_t commentState;
+} NZItemMetadata;
+
+typedef struct {
+    const char *comment;
+    uint32_t commentLen;
+    uint32_t commentState;
+    // IOutArchive::GetFileTimeType on the read-only handler (raw
+    // NFileTimeType enum), used by the SDK when an item has no precision.
+    uint32_t fileTimeType;
+    bool hasFileTimeType;
+} NZArchiveMetadata;
+
 typedef enum {
     NZItemKindFile = 0,
     NZItemKindDirectory = 1,
@@ -222,6 +276,21 @@ void nz_archive_info(NZArchive *archive, NZArchiveInfo *info);
 
 // The strings in *item stay valid until the next call on the same archive.
 bool nz_get_item(NZArchive *archive, uint32_t index, NZItem *item);
+
+// Reads one item's raw metadata through GetProperty. Returns false for a NULL
+// archive, an out-of-range index, or a path that cannot be read/converted as
+// valid UTF-8 within NZ_METADATA_MAX_TEXT_BYTES. On failure *item is
+// zero-initialized; callers must check the return value before reading it.
+// Comment values that cannot be represented are reported with a non-present
+// commentState instead of an empty comment.
+bool nz_get_item_metadata(NZArchive *archive, uint32_t index, NZItemMetadata *item);
+
+// Reads archive-level metadata (archive comment and IOutArchive file time
+// type). Returns false only for a NULL archive. On failure *meta is
+// zero-initialized; callers must check the return value before reading it.
+// The comment pointer stays valid until the next metadata call on the same
+// archive.
+bool nz_get_archive_metadata(NZArchive *archive, NZArchiveMetadata *meta);
 
 // indices NULL means every item. stripPrefix names leading path components to
 // remove from each extracted path, or NULL.

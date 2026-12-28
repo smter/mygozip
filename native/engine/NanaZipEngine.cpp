@@ -697,6 +697,102 @@ UInt64 UInt64Prop(const NCOM::CPropVariant &prop, bool &defined)
     }
 }
 
+enum class MetadataTextResult { Ok, Invalid, TooLarge };
+
+// Encodes a UString as strict UTF-8, preserving embedded NUL code points.
+// Lone surrogates and code points above U+10FFFF are invalid; text larger than
+// the public metadata text bound is too large. Neither is replaced or
+// truncated.
+MetadataTextResult MetadataToUTF8(const UString &src, std::vector<char> &out)
+{
+    out.clear();
+    const unsigned len = src.Len();
+    const wchar_t *p = src.Ptr();
+    for (unsigned i = 0; i < len; i++) {
+        UInt32 cp = (UInt32)p[i];
+        // UString stores non-BMP text as UTF-16 surrogate pairs on this
+        // fork even when wchar_t is 32-bit, so always combine them here.
+        if (cp >= 0xd800 && cp <= 0xdbff) {
+            if (i + 1 >= len)
+                return MetadataTextResult::Invalid;
+            const UInt32 low = (UInt32)p[++i];
+            if (low < 0xdc00 || low > 0xdfff)
+                return MetadataTextResult::Invalid;
+            cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+        } else if (cp >= 0xd800 && cp <= 0xdfff) {
+            return MetadataTextResult::Invalid;
+        }
+        if (cp > 0x10ffff)
+            return MetadataTextResult::Invalid;
+        if (cp < 0x80) {
+            out.push_back((char)cp);
+        } else if (cp < 0x800) {
+            out.push_back((char)(0xc0 | (cp >> 6)));
+            out.push_back((char)(0x80 | (cp & 0x3f)));
+        } else if (cp < 0x10000) {
+            out.push_back((char)(0xe0 | (cp >> 12)));
+            out.push_back((char)(0x80 | ((cp >> 6) & 0x3f)));
+            out.push_back((char)(0x80 | (cp & 0x3f)));
+        } else {
+            out.push_back((char)(0xf0 | (cp >> 18)));
+            out.push_back((char)(0x80 | ((cp >> 12) & 0x3f)));
+            out.push_back((char)(0x80 | ((cp >> 6) & 0x3f)));
+            out.push_back((char)(0x80 | (cp & 0x3f)));
+        }
+        if (out.size() > (size_t)NZ_METADATA_MAX_TEXT_BYTES)
+            return MetadataTextResult::TooLarge;
+    }
+    return MetadataTextResult::Ok;
+}
+
+bool ItemAdvertisesProp(IInArchive *in, PROPID propID)
+{
+    UInt32 count = 0;
+    if (in->GetNumberOfProperties(&count) != S_OK)
+        return false;
+    for (UInt32 i = 0; i < count; i++) {
+        BSTR name = nullptr;
+        PROPID id = 0;
+        VARTYPE vt = VT_EMPTY;
+        const HRESULT hr = in->GetPropertyInfo(i, &name, &id, &vt);
+        if (name)
+            ::SysFreeString(name);
+        if (hr == S_OK && id == propID)
+            return true;
+    }
+    return false;
+}
+
+bool ArchiveAdvertisesProp(IInArchive *in, PROPID propID)
+{
+    UInt32 count = 0;
+    if (in->GetNumberOfArchiveProperties(&count) != S_OK)
+        return false;
+    for (UInt32 i = 0; i < count; i++) {
+        BSTR name = nullptr;
+        PROPID id = 0;
+        VARTYPE vt = VT_EMPTY;
+        const HRESULT hr = in->GetArchivePropertyInfo(i, &name, &id, &vt);
+        if (name)
+            ::SysFreeString(name);
+        if (hr == S_OK && id == propID)
+            return true;
+    }
+    return false;
+}
+
+UInt32 CopyMetadataText(const std::vector<char> &utf8, AString &dest, const char **ptr)
+{
+    if (utf8.empty()) {
+        dest.Empty();
+        *ptr = nullptr;
+        return 0;
+    }
+    dest.SetFrom(utf8.data(), (unsigned)utf8.size());
+    *ptr = dest.Ptr();
+    return (UInt32)dest.Len();
+}
+
 }
 
 struct NZArchive
@@ -709,6 +805,10 @@ struct NZArchive
     AString ItemPath;
     AString ItemMethod;
     AString ItemSymlink;
+    AString ItemComment;
+    AString ArchiveComment;
+    int ItemCommentAdvertised = -1;
+    int ArchiveCommentAdvertised = -1;
 
     const CArc &Arc() const { return Link.Arcs.Back(); }
 };
@@ -881,6 +981,137 @@ bool nz_get_item(NZArchive *archive, uint32_t index, NZItem *item)
     return true;
 }
 
+bool nz_get_item_metadata(NZArchive *archive, uint32_t index, NZItemMetadata *item)
+{
+    if (!item)
+        return false;
+    *item = NZItemMetadata();
+    if (!archive)
+        return false;
+    const CArc &arc = archive->Arc();
+    IInArchive *in = arc.Archive;
+    UInt32 numItems = 0;
+    if (in->GetNumberOfItems(&numItems) != S_OK || index >= numItems)
+        return false;
+
+    UString path;
+    if (arc.GetItem_Path(index, path) != S_OK)
+        return false;
+    std::vector<char> pathUtf8;
+    if (MetadataToUTF8(path, pathUtf8) != MetadataTextResult::Ok)
+        return false;
+    item->index = index;
+    item->pathLen = CopyMetadataText(pathUtf8, archive->ItemPath, &item->path);
+
+    NCOM::CPropVariant prop;
+    if (in->GetProperty(index, kpidMTime, &prop) == S_OK && prop.vt == VT_FILETIME) {
+        item->mtimeFiletime = ((UInt64)prop.filetime.dwHighDateTime << 32) | prop.filetime.dwLowDateTime;
+        item->hasMTime = true;
+        const unsigned precTemp = prop.wReserved1;
+        if (precTemp != 0 && precTemp <= k_PropVar_TimePrec_1ns && prop.wReserved3 == 0) {
+            const unsigned nsTemp = prop.wReserved2;
+            if (nsTemp < 100) {
+                item->mtimePrec = precTemp;
+                item->mtimeNs100 = nsTemp;
+            }
+        }
+    }
+    prop.Clear();
+    if (in->GetProperty(index, kpidTimeType, &prop) == S_OK && prop.vt == VT_UI4) {
+        item->timeType = prop.ulVal;
+        item->hasTimeType = true;
+    }
+    prop.Clear();
+    if (in->GetProperty(index, kpidPosixAttrib, &prop) == S_OK && prop.vt == VT_UI4) {
+        item->posixMode = prop.ulVal;
+        item->hasPosixMode = true;
+    }
+    prop.Clear();
+
+    uint32_t commentState = NZ_METADATA_TEXT_UNSUPPORTED;
+    std::vector<char> commentUtf8;
+    const HRESULT commentHr = in->GetProperty(index, kpidComment, &prop);
+    if (commentHr == S_OK && prop.vt == VT_BSTR && prop.bstrVal) {
+        UString text;
+        text.SetFromBstr(prop.bstrVal);
+        switch (MetadataToUTF8(text, commentUtf8)) {
+        case MetadataTextResult::Ok: commentState = NZ_METADATA_TEXT_PRESENT; break;
+        case MetadataTextResult::TooLarge: commentState = NZ_METADATA_TEXT_UNSUPPORTED; break;
+        default: commentState = NZ_METADATA_TEXT_INVALID; break;
+        }
+    } else {
+        if (archive->ItemCommentAdvertised < 0)
+            archive->ItemCommentAdvertised = ItemAdvertisesProp(in, kpidComment) ? 1 : 0;
+        if (!archive->ItemCommentAdvertised)
+            commentState = NZ_METADATA_TEXT_UNSUPPORTED;
+        else if (commentHr != S_OK)
+            commentState = NZ_METADATA_TEXT_INVALID;
+        else if (prop.vt == VT_EMPTY)
+            commentState = NZ_METADATA_TEXT_ABSENT;
+        else
+            commentState = NZ_METADATA_TEXT_INVALID;
+    }
+    item->commentState = commentState;
+    if (commentState == NZ_METADATA_TEXT_PRESENT) {
+        item->commentLen = CopyMetadataText(commentUtf8, archive->ItemComment, &item->comment);
+    } else {
+        archive->ItemComment.Empty();
+        item->comment = nullptr;
+        item->commentLen = 0;
+    }
+    return true;
+}
+
+bool nz_get_archive_metadata(NZArchive *archive, NZArchiveMetadata *meta)
+{
+    if (!meta)
+        return false;
+    *meta = NZArchiveMetadata();
+    if (!archive)
+        return false;
+    const CArc &arc = archive->Arc();
+    IInArchive *in = arc.Archive;
+    NCOM::CPropVariant prop;
+    uint32_t state = NZ_METADATA_TEXT_UNSUPPORTED;
+    std::vector<char> utf8;
+    const HRESULT commentHr = in->GetArchiveProperty(kpidComment, &prop);
+    if (commentHr == S_OK && prop.vt == VT_BSTR && prop.bstrVal) {
+        UString text;
+        text.SetFromBstr(prop.bstrVal);
+        switch (MetadataToUTF8(text, utf8)) {
+        case MetadataTextResult::Ok: state = NZ_METADATA_TEXT_PRESENT; break;
+        case MetadataTextResult::TooLarge: state = NZ_METADATA_TEXT_UNSUPPORTED; break;
+        default: state = NZ_METADATA_TEXT_INVALID; break;
+        }
+    } else {
+        if (archive->ArchiveCommentAdvertised < 0)
+            archive->ArchiveCommentAdvertised = ArchiveAdvertisesProp(in, kpidComment) ? 1 : 0;
+        if (!archive->ArchiveCommentAdvertised)
+            state = NZ_METADATA_TEXT_UNSUPPORTED;
+        else if (commentHr != S_OK)
+            state = NZ_METADATA_TEXT_INVALID;
+        else if (prop.vt == VT_EMPTY)
+            state = NZ_METADATA_TEXT_ABSENT;
+        else
+            state = NZ_METADATA_TEXT_INVALID;
+    }
+    meta->commentState = state;
+    if (state == NZ_METADATA_TEXT_PRESENT) {
+        meta->commentLen = CopyMetadataText(utf8, archive->ArchiveComment, &meta->comment);
+    } else {
+        archive->ArchiveComment.Empty();
+        meta->comment = nullptr;
+        meta->commentLen = 0;
+    }
+    CMyComPtr<IOutArchive> outArchive;
+    UInt32 fileTimeType = 0;
+    if (in->QueryInterface(IID_IOutArchive, (void **)&outArchive) == S_OK
+        && outArchive && outArchive->GetFileTimeType(&fileTimeType) == S_OK) {
+        meta->fileTimeType = fileTimeType;
+        meta->hasFileTimeType = true;
+    }
+    return true;
+}
 NZResult nz_extract(NZArchive *archive, const uint32_t *indices, uint32_t count,
                     const char *destination, const char *stripPrefix, uint32_t flags,
                     const NZCallbacks *callbacks)

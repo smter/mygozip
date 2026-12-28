@@ -240,6 +240,7 @@ var allowedKeys = map[string]map[string]bool{
 	"answer":          {"type": true, "promptId": true, "value": true},
 	"cancel":          {"type": true, "id": true},
 	"inspectPaged":    {"type": true, "id": true, "path": true},
+	"itemMetadata":    {"type": true, "id": true, "path": true},
 }
 
 // decodeInbound rejects unknown message types, unknown fields, wrong JSON
@@ -303,6 +304,8 @@ func decodeInbound(payload []byte) (any, *protoError) {
 		target = &cancelMsg{}
 	case "inspectPaged":
 		target = &inspectPagedMsg{}
+	case "itemMetadata":
+		target = &itemMetadataMsg{}
 	}
 	strict := json.NewDecoder(bytes.NewReader(payload))
 	strict.DisallowUnknownFields()
@@ -351,6 +354,8 @@ func requestID(m any) uint64 {
 	case *capabilitiesMsg:
 		return v.ID
 	case *inspectPagedMsg:
+		return v.ID
+	case *itemMetadataMsg:
 		return v.ID
 	}
 	return 0
@@ -409,6 +414,9 @@ type doneMsg struct {
 	// status ok so partial honest results are not mistaken for a protocol error.
 	Hashes       []hashFileResult `json:"hashes,omitempty"`
 	HashFailures []hashFailure    `json:"hashFailures,omitempty"`
+	// Metadata is present only in responses to itemMetadata. Legacy
+	// inspect/inspectPaged/create/extract/hash done frames keep their exact shape.
+	Metadata *metadataSummaryMsg `json:"metadata,omitempty"`
 }
 
 // updateReceiptMsg is the typed success receipt of updateToStage. It names the

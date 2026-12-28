@@ -196,6 +196,8 @@ func (s *server) handle(req request) {
 		s.handleInspect(se, m)
 	case *inspectPagedMsg:
 		s.handleInspectPaged(se, m)
+	case *itemMetadataMsg:
+		s.handleItemMetadata(se, m)
 	case *testMsg:
 		s.handleTest(se, m)
 	case *extractMsg:

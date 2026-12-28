@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"mygozip/internal/archive"
 	"mygozip/internal/command"
@@ -20,13 +22,30 @@ import (
 )
 
 const (
-	generatedDir    = "native/shell/generated"
-	identityRelPath = "native/shell/windows/identity.json"
-	manifestSchema  = "mygozip.shell-manifest"
-	manifestSchemaV = 1
+	generatedDir                  = "native/shell/generated"
+	identityRelPath               = "native/shell/windows/identity.json"
+	runtimeInputDir               = "native/shell/runtime"
+	runtimeCapabilitiesRel        = "native/shell/runtime/capabilities.json"
+	runtimeProvenanceRel          = "native/shell/runtime/provenance.json"
+	runtimeSourceManifestRel      = "native/worker/manifest_source.json"
+	runtimePatchRootRel           = "native"
+	runtimeProvenanceSchema       = "mygozip.runtime-shell-source"
+	runtimeHandlerProfile         = "read-only"
+	manifestSchema                = "mygozip.shell-manifest"
+	manifestSchemaV               = 1
+	maxRuntimeCapabilitiesBytes   = 512 << 10
+	maxRuntimeProvenanceBytes     = 64 << 10
+	maxRuntimeSourceBytes         = 256 << 10
+	maxRuntimePatchBytes          = 8 << 20
+	maxRuntimeFormats             = 256
+	maxRuntimeCodecs              = 256
+	maxRuntimeHashers             = 256
+	maxRuntimeExtensionsPerFormat = 64
+	maxRuntimeExtensionTokens     = 4096
 )
 
 var uuidPattern = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+var sha256Pattern = regexp.MustCompile("^[0-9a-f]{64}$")
 
 type localizedLabel struct {
 	En     string `json:"en"`
@@ -95,14 +114,23 @@ type openTypeSpec struct {
 }
 
 type documentTypeSpec struct {
-	Format           string   `json:"format"`
-	DocumentTypeName string   `json:"documentTypeName"`
-	Extensions       []string `json:"extensions"`
-	UTI              string   `json:"uti"`
-	Role             string   `json:"role"`
-	HandlerRank      string   `json:"handlerRank"`
-	CatalogReadable  bool     `json:"catalogReadable"`
-	RuntimeGated     bool     `json:"runtimeGated"`
+	Format             string                          `json:"format"`
+	DocumentTypeName   string                          `json:"documentTypeName"`
+	Extensions         []string                        `json:"extensions"`
+	UTI                string                          `json:"uti"`
+	Role               string                          `json:"role"`
+	HandlerRank        string                          `json:"handlerRank"`
+	CatalogReadable    bool                            `json:"catalogReadable"`
+	RuntimeGated       bool                            `json:"runtimeGated"`
+	RegisteredReadable bool                            `json:"registeredReadable"`
+	ExecutionGated     bool                            `json:"executionGated"`
+	Candidates         []runtimeExtensionCandidateSpec `json:"candidates,omitempty"`
+}
+
+type runtimeExtensionCandidateSpec struct {
+	Extension        string   `json:"extension"`
+	CandidateFormats []string `json:"candidateFormats"`
+	StaticOwner      string   `json:"staticOwner"`
 }
 
 type associationSpec struct {
@@ -117,6 +145,103 @@ type associationSpec struct {
 	RuntimeGated                  bool               `json:"runtimeGated"`
 	ReadableExtensions            []string           `json:"readableExtensions"`
 	DocumentTypes                 []documentTypeSpec `json:"documentTypes"`
+	RuntimeDocumentTypes          []documentTypeSpec `json:"runtimeDocumentTypes"`
+	SharedDocumentTypes           []documentTypeSpec `json:"sharedDocumentTypes"`
+}
+
+type runtimeSnapshotSpec struct {
+	Path         string `json:"path"`
+	SHA256       string `json:"sha256"`
+	Formats      int    `json:"formats"`
+	Codecs       int    `json:"codecs"`
+	Hashers      int    `json:"hashers"`
+	Production   bool   `json:"production"`
+	Experimental bool   `json:"experimental"`
+}
+
+type runtimePatchPin struct {
+	File   string `json:"file"`
+	SHA256 string `json:"sha256"`
+}
+
+type runtimeSourceSpec struct {
+	ManifestPath         string            `json:"manifestPath"`
+	ManifestSHA256       string            `json:"manifestSha256"`
+	UpstreamRepository   string            `json:"upstreamRepository"`
+	UpstreamTag          string            `json:"upstreamTag"`
+	UpstreamTagObject    string            `json:"upstreamTagObject"`
+	UpstreamCommit       string            `json:"upstreamCommit"`
+	DependencyName       string            `json:"dependencyName"`
+	DependencyRepository string            `json:"dependencyRepository"`
+	DependencyCommit     string            `json:"dependencyCommit"`
+	Patches              []runtimePatchPin `json:"patches"`
+}
+
+type runtimeArtifactPin struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+	Bytes  int64  `json:"bytes"`
+}
+
+type runtimeWorkerSpec struct {
+	ProtocolVersion int                  `json:"protocolVersion"`
+	ABIVersion      int                  `json:"abiVersion"`
+	Artifacts       []runtimeArtifactPin `json:"artifacts"`
+}
+
+type runtimeProvenanceSpec struct {
+	Schema        string              `json:"schema"`
+	SchemaVersion int                 `json:"schemaVersion"`
+	Snapshot      runtimeSnapshotSpec `json:"snapshot"`
+	Source        runtimeSourceSpec   `json:"source"`
+	Worker        runtimeWorkerSpec   `json:"worker"`
+}
+
+type runtimeSummarySpec struct {
+	TotalFormats        int    `json:"totalFormats"`
+	MappedFormats       int    `json:"mappedFormats"`
+	ReadableFormats     int    `json:"readableFormats"`
+	ExcludedFormats     int    `json:"excludedFormats"`
+	AssociationFormats  int    `json:"associationFormats"`
+	DocumentTypeFormats int    `json:"documentTypeFormats"`
+	SharedDocumentTypes int    `json:"sharedDocumentTypes"`
+	IsolatedExtensions  int    `json:"isolatedExtensions"`
+	SharedExtensions    int    `json:"sharedExtensions"`
+	EligibleExtensions  int    `json:"eligibleExtensions"`
+	RejectedExtensions  int    `json:"rejectedExtensions"`
+	HandlerProfile      string `json:"handlerProfile"`
+}
+
+type runtimeRejectionSpec struct {
+	Extension string `json:"extension"`
+	Reason    string `json:"reason"`
+}
+
+type runtimeFormatSpec struct {
+	Name               string                 `json:"name"`
+	Format             string                 `json:"format"`
+	AssociationFormat  string                 `json:"associationFormat"`
+	Readable           bool                   `json:"readable"`
+	RegisteredReadable bool                   `json:"registeredReadable"`
+	ExecutionGated     bool                   `json:"executionGated"`
+	ExtensionEligible  bool                   `json:"extensionEligible"`
+	HandlerProfile     string                 `json:"handlerProfile"`
+	Extensions         []string               `json:"extensions"`
+	SharedExtensions   []string               `json:"sharedExtensions"`
+	Rejected           []runtimeRejectionSpec `json:"rejected"`
+}
+
+type runtimeSharedSpec struct {
+	Extension        string   `json:"extension"`
+	CandidateFormats []string `json:"candidateFormats"`
+	StaticOwner      string   `json:"staticOwner"`
+}
+
+type runtimeSpec struct {
+	Provenance runtimeProvenanceSpec `json:"provenance"`
+	Summary    runtimeSummarySpec    `json:"summary"`
+	Formats    []runtimeFormatSpec   `json:"formats"`
+	Shared     []runtimeSharedSpec   `json:"sharedExtensions"`
 }
 
 type windowsIdentity struct {
@@ -135,6 +260,7 @@ type payload struct {
 	Commands        []commandSpec   `json:"commands"`
 	OpenTypes       []openTypeSpec  `json:"openTypes"`
 	Associations    associationSpec `json:"associations"`
+	Runtime         runtimeSpec     `json:"runtime"`
 	WindowsIdentity windowsIdentity `json:"windowsIdentity"`
 }
 
@@ -152,9 +278,9 @@ type associationsWrapper struct {
 	Payload         associationSpec `json:"payload"`
 }
 
-// documentTypeNames is presentation metadata only. The catalog owns the
-// extension/format metadata through archive.ReadableFormatExtensions; this
-// map must name exactly the formats the catalog reports.
+// documentTypeNames is presentation metadata only for the statically
+// cataloged formats. Runtime-only formats derive a stable document type name
+// from their first runtime format name; every name must stay unique.
 var documentTypeNames = map[archive.Format]string{
 	archive.Format7z:     "MyGoZip 7z Archive",
 	archive.FormatZip:    "MyGoZip ZIP Archive",
@@ -171,8 +297,11 @@ var documentTypeNames = map[archive.Format]string{
 	archive.FormatLizard: "MyGoZip Lizard Archive",
 }
 
-// Stable system UTIs verified for the secure macOS "Open With" Alternate
-// material. Formats without a stable UTI fall back to simple extensions.
+// knownSystemUTIs are the six Apple system-declared document types that can
+// be used as Open With LSItemContentTypes without exporting or importing a
+// UTI. RAR's third-party com.rarlab.rar-archive declaration is not an Apple
+// base type and is deliberately not used; RAR uses portable extension
+// fallback (rar/r00) like every other format without an Apple system UTI.
 var knownSystemUTIs = map[archive.Format]string{
 	archive.Format7z:    "org.7-zip.7-zip-archive",
 	archive.FormatZip:   "public.zip-archive",
@@ -180,12 +309,18 @@ var knownSystemUTIs = map[archive.Format]string{
 	archive.FormatBZip2: "public.bzip2-archive",
 	archive.FormatXZ:    "org.tukaani.xz-archive",
 	archive.FormatTar:   "public.tar-archive",
-	archive.FormatRar:   "com.rarlab.rar-archive",
+}
+
+var runtimeRequiredArtifacts = []string{
+	"bin/engine-worker",
+	"bin/NanaZip.Core.so",
+	"bin/NanaZip.ZS.Codecs.so",
+	"bin/NanaZip.Codecs.so",
 }
 
 func loadIdentity(root string) (windowsIdentity, error) {
-	path := filepath.Join(root, identityRelPath)
-	data, err := os.ReadFile(path)
+	pathName := filepath.Join(root, identityRelPath)
+	data, err := os.ReadFile(pathName)
 	if err != nil {
 		return windowsIdentity{}, fmt.Errorf("read Windows identity: %w", err)
 	}
@@ -412,7 +547,21 @@ func simpleExtension(ext string) bool {
 	return true
 }
 
-func buildAssociations() (associationSpec, error) {
+func runtimeDocumentTypeName(group archive.RuntimeExtensionGroup) (string, error) {
+	if group.StaticCatalog {
+		name, ok := documentTypeNames[group.Format]
+		if !ok || name == "" {
+			return "", fmt.Errorf("format %q: missing document type presentation name", group.Format)
+		}
+		return name, nil
+	}
+	if len(group.RuntimeNames) == 0 {
+		return "", fmt.Errorf("runtime format %q: no runtime name for document type", group.Format)
+	}
+	return "MyGoZip " + group.RuntimeNames[0], nil
+}
+
+func buildAssociations(runtimeCatalog archive.RuntimeExtensionCatalog) (associationSpec, error) {
 	catalog := archive.DefaultCatalog()
 	profiles := catalog.FormatProfiles()
 	readableProfiles := make(map[archive.Format]bool, len(profiles))
@@ -421,31 +570,48 @@ func buildAssociations() (associationSpec, error) {
 			readableProfiles[profile.Format] = true
 		}
 	}
-	extensionGroups := archive.ReadableFormatExtensions()
-	if len(extensionGroups) == 0 {
-		return associationSpec{}, fmt.Errorf("archive catalog exposes no readable simple extensions")
+	if len(runtimeCatalog.Groups) == 0 {
+		return associationSpec{}, fmt.Errorf("runtime extension catalog exposes no association groups")
 	}
-	covered := make(map[archive.Format]bool, len(extensionGroups))
+	covered := make(map[archive.Format]bool, len(runtimeCatalog.Groups))
 	seenExt := make(map[string]bool)
-	docTypes := make([]documentTypeSpec, 0, len(extensionGroups))
-	readableExtensions := make([]string, 0, 24)
-	namedFormats := make(map[archive.Format]bool, len(extensionGroups))
-	for _, group := range extensionGroups {
-		profile, ok := catalog.FormatProfile(group.Format)
-		if !ok || !profile.Readable {
-			return associationSpec{}, fmt.Errorf("extension table format %q is not statically readable", group.Format)
-		}
+	seenNames := make(map[string]bool)
+	docTypes := make([]documentTypeSpec, 0)
+	runtimeDocTypes := make([]documentTypeSpec, 0)
+	namedStatic := make(map[archive.Format]bool)
+	readableExtensions := make([]string, 0, 160)
+	staticOrder := archive.ReadableFormatExtensions()
+	staticIndex := 0
+	for _, group := range runtimeCatalog.Groups {
 		if covered[group.Format] {
-			return associationSpec{}, fmt.Errorf("extension table repeats format %q", group.Format)
+			return associationSpec{}, fmt.Errorf("runtime extension catalog repeats format %q", group.Format)
 		}
 		covered[group.Format] = true
-		documentTypeName, ok := documentTypeNames[group.Format]
-		if !ok || documentTypeName == "" {
-			return associationSpec{}, fmt.Errorf("format %q: missing document type presentation name", group.Format)
+		if group.StaticCatalog {
+			if staticIndex >= len(staticOrder) || staticOrder[staticIndex].Format != group.Format {
+				return associationSpec{}, fmt.Errorf("static extension table order drift at %q", group.Format)
+			}
+			staticAliases := staticOrder[staticIndex].Extensions
+			staticIndex++
+			if len(group.Extensions) < len(staticAliases) {
+				return associationSpec{}, fmt.Errorf("format %q: static aliases were dropped", group.Format)
+			}
+			for i, alias := range staticAliases {
+				if group.Extensions[i] != alias {
+					return associationSpec{}, fmt.Errorf("format %q: static alias %q is not preserved", group.Format, alias)
+				}
+			}
+			profile, ok := catalog.FormatProfile(group.Format)
+			if !ok || !profile.Readable {
+				return associationSpec{}, fmt.Errorf("extension table format %q is not statically readable", group.Format)
+			}
+			namedStatic[group.Format] = true
 		}
-		namedFormats[group.Format] = true
 		if len(group.Extensions) == 0 {
-			return associationSpec{}, fmt.Errorf("format %q: no simple extensions", group.Format)
+			if group.StaticCatalog {
+				return associationSpec{}, fmt.Errorf("static format %q: no simple extensions", group.Format)
+			}
+			continue
 		}
 		for _, ext := range group.Extensions {
 			if !simpleExtension(ext) {
@@ -454,44 +620,121 @@ func buildAssociations() (associationSpec, error) {
 			if seenExt[ext] {
 				return associationSpec{}, fmt.Errorf("duplicate simple extension %q", ext)
 			}
-			archiveFormat, ok := archive.FormatForReadableExtension(ext)
-			if !ok || archiveFormat != group.Format {
-				return associationSpec{}, fmt.Errorf("format %q: extension %q disagrees with catalog lookup", group.Format, ext)
-			}
 			seenExt[ext] = true
 			readableExtensions = append(readableExtensions, ext)
 		}
-		uti, ok := knownSystemUTIs[group.Format]
-		if ok && uti == "" {
-			return associationSpec{}, fmt.Errorf("format %q: empty known UTI", group.Format)
+		name, err := runtimeDocumentTypeName(group)
+		if err != nil {
+			return associationSpec{}, err
 		}
-		docTypes = append(docTypes, documentTypeSpec{
-			Format: string(group.Format), DocumentTypeName: documentTypeName,
+		if seenNames[name] {
+			return associationSpec{}, fmt.Errorf("duplicate document type name %q", name)
+		}
+		seenNames[name] = true
+		uti := ""
+		if group.StaticCatalog {
+			if known, ok := knownSystemUTIs[group.Format]; ok {
+				if known == "" {
+					return associationSpec{}, fmt.Errorf("format %q: empty known UTI", group.Format)
+				}
+				uti = known
+			}
+		}
+		doc := documentTypeSpec{
+			Format: string(group.Format), DocumentTypeName: name,
 			Extensions: append([]string(nil), group.Extensions...), UTI: uti,
-			Role: "Viewer", HandlerRank: "Alternate", CatalogReadable: true, RuntimeGated: true,
+			Role: "Viewer", HandlerRank: "Alternate",
+			CatalogReadable: group.StaticCatalog, RegisteredReadable: true,
+			RuntimeGated: true, ExecutionGated: true,
+		}
+		if group.StaticCatalog {
+			docTypes = append(docTypes, doc)
+		} else {
+			runtimeDocTypes = append(runtimeDocTypes, doc)
+		}
+	}
+	sharedDocTypes := make([]documentTypeSpec, 0, 1)
+	sharedExts := make([]string, 0)
+	sharedCandidates := make([]runtimeExtensionCandidateSpec, 0)
+	for _, candidate := range runtimeCatalog.Shared {
+		if !simpleExtension(candidate.Extension) {
+			return associationSpec{}, fmt.Errorf("shared extension candidate %q is not a simple extension", candidate.Extension)
+		}
+		if len(candidate.CandidateFormats) < 2 {
+			return associationSpec{}, fmt.Errorf("shared extension candidate %q has fewer than two candidate formats", candidate.Extension)
+		}
+		entry := runtimeExtensionCandidateSpec{Extension: candidate.Extension, StaticOwner: string(candidate.StaticOwner)}
+		seenCandidateFormats := make(map[archive.Format]bool, len(candidate.CandidateFormats))
+		for _, format := range candidate.CandidateFormats {
+			if format == "" || seenCandidateFormats[format] {
+				return associationSpec{}, fmt.Errorf("shared extension candidate %q has an empty or duplicate candidate format", candidate.Extension)
+			}
+			seenCandidateFormats[format] = true
+			entry.CandidateFormats = append(entry.CandidateFormats, string(format))
+		}
+		if candidate.StaticOwner != "" {
+			// A static alias owner keeps the single registration; the candidate
+			// set is still published for every other handler in the report.
+			if !seenExt[candidate.Extension] {
+				return associationSpec{}, fmt.Errorf("shared extension %q with static owner %q is not registered by the static alias table", candidate.Extension, candidate.StaticOwner)
+			}
+			continue
+		}
+		if seenExt[candidate.Extension] {
+			return associationSpec{}, fmt.Errorf("duplicate simple extension %q", candidate.Extension)
+		}
+		seenExt[candidate.Extension] = true
+		sharedExts = append(sharedExts, candidate.Extension)
+		sharedCandidates = append(sharedCandidates, entry)
+	}
+	if len(sharedExts) > 0 {
+		name := "MyGoZip Shared Archive Extensions"
+		if seenNames[name] {
+			return associationSpec{}, fmt.Errorf("duplicate document type name %q", name)
+		}
+		seenNames[name] = true
+		sharedDocTypes = append(sharedDocTypes, documentTypeSpec{
+			Format: "", DocumentTypeName: name,
+			Extensions: append([]string(nil), sharedExts...), UTI: "",
+			Role: "Viewer", HandlerRank: "Alternate",
+			CatalogReadable: false, RegisteredReadable: true,
+			RuntimeGated: true, ExecutionGated: true,
+			Candidates: sharedCandidates,
 		})
+		readableExtensions = append(readableExtensions, sharedExts...)
 	}
-	if len(documentTypeNames) != len(namedFormats) {
-		return associationSpec{}, fmt.Errorf("document type names cover %d formats but catalog exposes %d", len(documentTypeNames), len(namedFormats))
+	if staticIndex != len(staticOrder) {
+		return associationSpec{}, fmt.Errorf("static extension table has %d uncovered groups", len(staticOrder)-staticIndex)
 	}
-	if flat := archive.ReadableSimpleExtensions(); strings.Join(flat, "\\x00") != strings.Join(readableExtensions, "\\x00") {
-		return associationSpec{}, fmt.Errorf("flattened catalog extensions disagree with grouped catalog metadata")
+	if len(docTypes)+len(runtimeDocTypes) != runtimeCatalog.Summary.DocumentTypeFormats {
+		return associationSpec{}, fmt.Errorf("runtime extension summary format documents=%d but built %d", runtimeCatalog.Summary.DocumentTypeFormats, len(docTypes)+len(runtimeDocTypes))
+	}
+	if len(sharedDocTypes) != runtimeCatalog.Summary.SharedDocumentTypes {
+		return associationSpec{}, fmt.Errorf("runtime extension summary shared documents=%d but built %d", runtimeCatalog.Summary.SharedDocumentTypes, len(sharedDocTypes))
+	}
+	if len(documentTypeNames) != len(namedStatic) {
+		return associationSpec{}, fmt.Errorf("document type names cover %d formats but catalog exposes %d", len(documentTypeNames), len(namedStatic))
+	}
+	if len(readableExtensions) != runtimeCatalog.Summary.EligibleExtensions {
+		return associationSpec{}, fmt.Errorf("runtime extension summary eligible=%d but groups expose %d", runtimeCatalog.Summary.EligibleExtensions, len(readableExtensions))
 	}
 	for format := range readableProfiles {
 		if format == archive.FormatRar5 {
-			// RAR5 shares the .rar simple extension and com.rarlab.rar-archive UTI with RAR.
-			if !covered[archive.FormatRar] {
-				return associationSpec{}, fmt.Errorf("readable format %q lacks an extension document type", format)
+			if !covered[archive.FormatRar] || !containsRuntimeDoc(docTypes, archive.FormatRar) {
+				return associationSpec{}, fmt.Errorf("readable format %q lacks the shared RAR document type", format)
 			}
 			continue
 		}
 		if !covered[format] {
+			return associationSpec{}, fmt.Errorf("readable catalog format %q lacks an extension group", format)
+		}
+		if !containsRuntimeDoc(docTypes, format) && !containsRuntimeDoc(runtimeDocTypes, format) {
 			return associationSpec{}, fmt.Errorf("readable catalog format %q lacks an extension document type", format)
 		}
 	}
 	for format := range knownSystemUTIs {
-		if !covered[format] {
-			return associationSpec{}, fmt.Errorf("known UTI format %q has no extension record", format)
+		if !containsRuntimeDoc(docTypes, format) {
+			return associationSpec{}, fmt.Errorf("known UTI format %q has no static extension document type", format)
 		}
 	}
 	for _, ext := range appui.ShellOpenFilterExtensions() {
@@ -506,8 +749,14 @@ func buildAssociations() (associationSpec, error) {
 			return associationSpec{}, fmt.Errorf("UI open filter extension %q has no UI format", ext)
 		}
 		archiveFormat, ok := archive.FormatForReadableExtension(ext)
-		if !ok || archiveFormat != format {
-			return associationSpec{}, fmt.Errorf("UI open filter extension %q format %q disagrees with catalog-readable metadata", ext, format)
+		if ok {
+			if archiveFormat != format {
+				return associationSpec{}, fmt.Errorf("UI open filter extension %q format %q disagrees with catalog-readable metadata", ext, format)
+			}
+			continue
+		}
+		if !runtimeDocTypesCoverExtension(runtimeDocTypes, ext, format) {
+			return associationSpec{}, fmt.Errorf("UI open filter extension %q disagrees with runtime extension metadata", ext)
 		}
 	}
 	return associationSpec{
@@ -522,7 +771,757 @@ func buildAssociations() (associationSpec, error) {
 		RuntimeGated:                  true,
 		ReadableExtensions:            readableExtensions,
 		DocumentTypes:                 docTypes,
+		RuntimeDocumentTypes:          runtimeDocTypes,
+		SharedDocumentTypes:           sharedDocTypes,
 	}, nil
+}
+
+func containsRuntimeDoc(docs []documentTypeSpec, format archive.Format) bool {
+	for _, doc := range docs {
+		if doc.Format == string(format) {
+			return true
+		}
+	}
+	return false
+}
+
+func runtimeDocTypesCoverExtension(docs []documentTypeSpec, ext string, format archive.Format) bool {
+	for _, doc := range docs {
+		if doc.Format != string(format) {
+			continue
+		}
+		for _, candidate := range doc.Extensions {
+			if candidate == ext {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ---- Pinned runtime capability input ----
+
+type runtimeSnapshotFile struct {
+	Formats *[]runtimeFormatFile `json:"formats"`
+	Codecs  *[]runtimeCodecFile  `json:"codecs"`
+	Hashers *[]runtimeHasherFile `json:"hashers"`
+}
+
+type runtimeFormatFile struct {
+	Name          *string   `json:"name"`
+	Extensions    *[]string `json:"extensions"`
+	CanExtract    *bool     `json:"canExtract"`
+	CanUpdate     *bool     `json:"canUpdate"`
+	IsHashHandler *bool     `json:"isHashHandler"`
+	External      *bool     `json:"external"`
+}
+
+type runtimeCodecFile struct {
+	Name       *string `json:"name"`
+	NumStreams *uint32 `json:"numStreams"`
+	CanEncode  *bool   `json:"canEncode"`
+	CanDecode  *bool   `json:"canDecode"`
+	IsFilter   *bool   `json:"isFilter"`
+}
+
+type runtimeHasherFile struct {
+	Name       *string `json:"name"`
+	DigestSize *uint32 `json:"digestSize"`
+}
+
+type runtimeProvenanceFile struct {
+	Schema        *string             `json:"schema"`
+	SchemaVersion *int                `json:"schemaVersion"`
+	Snapshot      *runtimeSnapshotPin `json:"snapshot"`
+	Source        *runtimeSourcePin   `json:"source"`
+	Worker        *runtimeWorkerPin   `json:"worker"`
+}
+
+type runtimeSnapshotPin struct {
+	Path         *string `json:"path"`
+	SHA256       *string `json:"sha256"`
+	Formats      *int    `json:"formats"`
+	Codecs       *int    `json:"codecs"`
+	Hashers      *int    `json:"hashers"`
+	Production   *bool   `json:"production"`
+	Experimental *bool   `json:"experimental"`
+}
+
+type runtimeSourcePin struct {
+	ManifestPath         *string                `json:"manifestPath"`
+	ManifestSHA256       *string                `json:"manifestSha256"`
+	UpstreamRepository   *string                `json:"upstreamRepository"`
+	UpstreamTag          *string                `json:"upstreamTag"`
+	UpstreamTagObject    *string                `json:"upstreamTagObject"`
+	UpstreamCommit       *string                `json:"upstreamCommit"`
+	DependencyName       *string                `json:"dependencyName"`
+	DependencyRepository *string                `json:"dependencyRepository"`
+	DependencyCommit     *string                `json:"dependencyCommit"`
+	Patches              *[]runtimePatchPinFile `json:"patches"`
+}
+
+type runtimePatchPinFile struct {
+	File   *string `json:"file"`
+	SHA256 *string `json:"sha256"`
+}
+
+type runtimeWorkerPin struct {
+	ProtocolVersion *int                      `json:"protocolVersion"`
+	ABIVersion      *int                      `json:"abiVersion"`
+	Artifacts       *[]runtimeArtifactPinFile `json:"artifacts"`
+}
+
+type runtimeArtifactPinFile struct {
+	Path   *string `json:"path"`
+	SHA256 *string `json:"sha256"`
+	Bytes  *int64  `json:"bytes"`
+}
+
+type runtimeManifestUpstream struct {
+	Repository *string `json:"repository"`
+	Tag        *string `json:"tag"`
+	TagObject  *string `json:"tagObject"`
+	Commit     *string `json:"commit"`
+}
+
+type runtimeManifestDependency struct {
+	Name       *string `json:"name"`
+	Repository *string `json:"repository"`
+	Commit     *string `json:"commit"`
+}
+
+type runtimeManifestPatch struct {
+	File   *string `json:"file"`
+	SHA256 *string `json:"sha256"`
+}
+
+type runtimeManifestNotYet struct {
+	Name   *string `json:"name"`
+	Reason *string `json:"reason"`
+}
+
+type runtimeManifestRegistration struct {
+	FormatsFinalTarget *int                     `json:"formatsFinalTarget"`
+	FormatsEnabled     *int                     `json:"formatsEnabled"`
+	Enabled            *[]string                `json:"enabled"`
+	NotYet             *[]runtimeManifestNotYet `json:"notYet"`
+}
+
+type runtimeManifestCodecs struct {
+	Registration *runtimeManifestRegistration `json:"registration"`
+}
+
+type runtimeSourceManifest struct {
+	ProtocolVersion *int                       `json:"protocolVersion"`
+	ABIVersion      *int                       `json:"abiVersion"`
+	Upstream        *runtimeManifestUpstream   `json:"upstream"`
+	Dependency      *runtimeManifestDependency `json:"dependency"`
+	Patches         *[]runtimeManifestPatch    `json:"patches"`
+	Codecs          *runtimeManifestCodecs     `json:"codecs"`
+}
+
+type runtimeInput struct {
+	provenance runtimeProvenanceSpec
+	catalog    archive.RuntimeExtensionCatalog
+}
+
+func validateStrictJSONBytes(data []byte) error {
+	if !utf8.Valid(data) {
+		return fmt.Errorf("JSON input is not valid UTF-8")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := scanStrictJSONValue(dec); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("trailing JSON data")
+	}
+	return nil
+}
+
+func scanStrictJSONValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for dec.More() {
+			keyToken, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyToken.(string)
+			if !ok {
+				return fmt.Errorf("JSON object key is not a string")
+			}
+			if seen[key] {
+				return fmt.Errorf("duplicate JSON object key")
+			}
+			seen[key] = true
+			if err := scanStrictJSONValue(dec); err != nil {
+				return err
+			}
+		}
+		end, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if end != json.Delim('}') {
+			return fmt.Errorf("malformed JSON object")
+		}
+	case '[':
+		for dec.More() {
+			if err := scanStrictJSONValue(dec); err != nil {
+				return err
+			}
+		}
+		end, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if end != json.Delim(']') {
+			return fmt.Errorf("malformed JSON array")
+		}
+	default:
+		return fmt.Errorf("unexpected JSON delimiter")
+	}
+	return nil
+}
+
+func decodeStrictRuntimeJSON(data []byte, maxBytes int, out any) error {
+	if len(data) == 0 {
+		return fmt.Errorf("empty JSON input")
+	}
+	if len(data) > maxBytes {
+		return fmt.Errorf("JSON input exceeds size limit")
+	}
+	if err := validateStrictJSONBytes(data); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(out); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return fmt.Errorf("trailing JSON data")
+	}
+	return nil
+}
+
+func printableRuntimeText(value string) bool {
+	if value == "" || len(value) > 128 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c < 0x20 || c > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func safeRelativeRepoPath(value string) bool {
+	if !printableRuntimeText(value) || len(value) > 256 {
+		return false
+	}
+	if strings.HasPrefix(value, "/") || strings.Contains(value, "\\") || strings.Contains(value, ":") {
+		return false
+	}
+	clean := path.Clean(value)
+	if clean != value || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return false
+	}
+	return true
+}
+
+func runtimeProtocolInt(p *int) (int, error) {
+	if p == nil || *p <= 0 || *p > 1<<16 {
+		return 0, fmt.Errorf("missing or invalid runtime protocol integer")
+	}
+	return *p, nil
+}
+
+func decodeRuntimeSnapshot(data []byte) (archive.RuntimeSnapshot, error) {
+	var file runtimeSnapshotFile
+	if err := decodeStrictRuntimeJSON(data, maxRuntimeCapabilitiesBytes, &file); err != nil {
+		return archive.RuntimeSnapshot{}, fmt.Errorf("parse runtime capabilities: %w", err)
+	}
+	if file.Formats == nil || file.Codecs == nil || file.Hashers == nil {
+		return archive.RuntimeSnapshot{}, fmt.Errorf("runtime capabilities: required top-level field missing")
+	}
+	if len(*file.Formats) > maxRuntimeFormats || len(*file.Codecs) > maxRuntimeCodecs || len(*file.Hashers) > maxRuntimeHashers {
+		return archive.RuntimeSnapshot{}, fmt.Errorf("runtime capabilities: array exceeds size limit")
+	}
+	snapshot := archive.RuntimeSnapshot{
+		Formats: make([]archive.RuntimeFormat, 0, len(*file.Formats)),
+		Codecs:  make([]archive.RuntimeCodec, 0, len(*file.Codecs)),
+		Hashers: make([]archive.RuntimeHasher, 0, len(*file.Hashers)),
+	}
+	tokenCount := 0
+	for _, f := range *file.Formats {
+		if f.Name == nil || f.Extensions == nil || f.CanExtract == nil || f.CanUpdate == nil || f.IsHashHandler == nil || f.External == nil {
+			return archive.RuntimeSnapshot{}, fmt.Errorf("runtime capabilities: format record field missing")
+		}
+		if !printableRuntimeText(*f.Name) || strings.TrimSpace(*f.Name) != *f.Name {
+			return archive.RuntimeSnapshot{}, fmt.Errorf("runtime capabilities: invalid format name")
+		}
+		if len(*f.Extensions) > maxRuntimeExtensionsPerFormat {
+			return archive.RuntimeSnapshot{}, fmt.Errorf("runtime capabilities: too many extensions on one format")
+		}
+		for _, ext := range *f.Extensions {
+			if len(ext) > 128 || !printableRuntimeText(ext) && ext != "" {
+				return archive.RuntimeSnapshot{}, fmt.Errorf("runtime capabilities: invalid extension token")
+			}
+			tokenCount++
+			if tokenCount > maxRuntimeExtensionTokens {
+				return archive.RuntimeSnapshot{}, fmt.Errorf("runtime capabilities: extension token count exceeds size limit")
+			}
+		}
+		snapshot.Formats = append(snapshot.Formats, archive.RuntimeFormat{
+			Name: *f.Name, Extensions: append([]string(nil), (*f.Extensions)...),
+			CanExtract: *f.CanExtract, CanUpdate: *f.CanUpdate,
+			IsHashHandler: *f.IsHashHandler, External: *f.External,
+		})
+	}
+	seenCodecs := map[string]bool{}
+	for _, c := range *file.Codecs {
+		if c.Name == nil || c.NumStreams == nil || c.CanEncode == nil || c.CanDecode == nil || c.IsFilter == nil {
+			return archive.RuntimeSnapshot{}, fmt.Errorf("runtime capabilities: codec record field missing")
+		}
+		if !printableRuntimeText(*c.Name) {
+			return archive.RuntimeSnapshot{}, fmt.Errorf("runtime capabilities: invalid codec name")
+		}
+		key := strings.ToLower(*c.Name)
+		if seenCodecs[key] {
+			return archive.RuntimeSnapshot{}, fmt.Errorf("runtime capabilities: duplicate codec name")
+		}
+		seenCodecs[key] = true
+		if *c.NumStreams == 0 || *c.NumStreams > 16 {
+			return archive.RuntimeSnapshot{}, fmt.Errorf("runtime capabilities: invalid codec stream count")
+		}
+		snapshot.Codecs = append(snapshot.Codecs, archive.RuntimeCodec{
+			Name: *c.Name, NumStreams: *c.NumStreams, CanEncode: *c.CanEncode, CanDecode: *c.CanDecode, IsFilter: *c.IsFilter,
+		})
+	}
+	seenHashers := map[string]bool{}
+	for _, h := range *file.Hashers {
+		if h.Name == nil || h.DigestSize == nil {
+			return archive.RuntimeSnapshot{}, fmt.Errorf("runtime capabilities: hasher record field missing")
+		}
+		if !printableRuntimeText(*h.Name) || *h.DigestSize == 0 || *h.DigestSize > 128 {
+			return archive.RuntimeSnapshot{}, fmt.Errorf("runtime capabilities: invalid hasher record")
+		}
+		key := strings.ToLower(*h.Name)
+		if seenHashers[key] {
+			return archive.RuntimeSnapshot{}, fmt.Errorf("runtime capabilities: duplicate hasher name")
+		}
+		seenHashers[key] = true
+		snapshot.Hashers = append(snapshot.Hashers, archive.RuntimeHasher{Name: *h.Name, DigestSize: *h.DigestSize})
+	}
+	return snapshot, nil
+}
+
+func requireRuntimeString(p *string, what string) (string, error) {
+	if p == nil || *p == "" {
+		return "", fmt.Errorf("runtime provenance: missing %s", what)
+	}
+	return *p, nil
+}
+
+func decodeRuntimeProvenance(data []byte) (runtimeProvenanceSpec, error) {
+	var file runtimeProvenanceFile
+	if err := decodeStrictRuntimeJSON(data, maxRuntimeProvenanceBytes, &file); err != nil {
+		return runtimeProvenanceSpec{}, fmt.Errorf("parse runtime provenance: %w", err)
+	}
+	if file.Schema == nil || file.SchemaVersion == nil || file.Snapshot == nil || file.Source == nil || file.Worker == nil {
+		return runtimeProvenanceSpec{}, fmt.Errorf("runtime provenance: required field missing")
+	}
+	if *file.Schema != runtimeProvenanceSchema || *file.SchemaVersion != 1 {
+		return runtimeProvenanceSpec{}, fmt.Errorf("runtime provenance: unsupported schema")
+	}
+	sp := file.Snapshot
+	if sp.Path == nil || sp.SHA256 == nil || sp.Formats == nil || sp.Codecs == nil || sp.Hashers == nil || sp.Production == nil || sp.Experimental == nil {
+		return runtimeProvenanceSpec{}, fmt.Errorf("runtime provenance: snapshot field missing")
+	}
+	if *sp.Path != runtimeCapabilitiesRel {
+		return runtimeProvenanceSpec{}, fmt.Errorf("runtime provenance: snapshot path is not the pinned input")
+	}
+	if !sha256Pattern.MatchString(*sp.SHA256) {
+		return runtimeProvenanceSpec{}, fmt.Errorf("runtime provenance: invalid snapshot sha256")
+	}
+	if *sp.Formats <= 0 || *sp.Formats > maxRuntimeFormats || *sp.Codecs < 0 || *sp.Codecs > maxRuntimeCodecs || *sp.Hashers < 0 || *sp.Hashers > maxRuntimeHashers {
+		return runtimeProvenanceSpec{}, fmt.Errorf("runtime provenance: snapshot counts out of range")
+	}
+	if !*sp.Production || *sp.Experimental {
+		return runtimeProvenanceSpec{}, fmt.Errorf("runtime provenance: snapshot must be production and non-experimental")
+	}
+	src := file.Source
+	manifestPath, err := requireRuntimeString(src.ManifestPath, "manifestPath")
+	if err != nil {
+		return runtimeProvenanceSpec{}, err
+	}
+	if manifestPath != runtimeSourceManifestRel {
+		return runtimeProvenanceSpec{}, fmt.Errorf("runtime provenance: source manifest path is not the pinned input")
+	}
+	manifestSHA, err := requireRuntimeString(src.ManifestSHA256, "manifestSha256")
+	if err != nil {
+		return runtimeProvenanceSpec{}, err
+	}
+	if !sha256Pattern.MatchString(manifestSHA) {
+		return runtimeProvenanceSpec{}, fmt.Errorf("runtime provenance: invalid manifest sha256")
+	}
+	upstreamRepo, err := requireRuntimeString(src.UpstreamRepository, "upstreamRepository")
+	if err != nil {
+		return runtimeProvenanceSpec{}, err
+	}
+	upstreamTag, err := requireRuntimeString(src.UpstreamTag, "upstreamTag")
+	if err != nil {
+		return runtimeProvenanceSpec{}, err
+	}
+	upstreamTagObject, err := requireRuntimeString(src.UpstreamTagObject, "upstreamTagObject")
+	if err != nil {
+		return runtimeProvenanceSpec{}, err
+	}
+	upstreamCommit, err := requireRuntimeString(src.UpstreamCommit, "upstreamCommit")
+	if err != nil {
+		return runtimeProvenanceSpec{}, err
+	}
+	depName, err := requireRuntimeString(src.DependencyName, "dependencyName")
+	if err != nil {
+		return runtimeProvenanceSpec{}, err
+	}
+	depRepo, err := requireRuntimeString(src.DependencyRepository, "dependencyRepository")
+	if err != nil {
+		return runtimeProvenanceSpec{}, err
+	}
+	depCommit, err := requireRuntimeString(src.DependencyCommit, "dependencyCommit")
+	if err != nil {
+		return runtimeProvenanceSpec{}, err
+	}
+	if !printableRuntimeText(upstreamRepo) || !printableRuntimeText(upstreamTag) || !printableRuntimeText(upstreamTagObject) || !printableRuntimeText(upstreamCommit) ||
+		!printableRuntimeText(depName) || !printableRuntimeText(depRepo) || !printableRuntimeText(depCommit) {
+		return runtimeProvenanceSpec{}, fmt.Errorf("runtime provenance: invalid source pin text")
+	}
+	if src.Patches == nil || len(*src.Patches) == 0 || len(*src.Patches) > 32 {
+		return runtimeProvenanceSpec{}, fmt.Errorf("runtime provenance: invalid patch pin list")
+	}
+	patches := make([]runtimePatchPin, 0, len(*src.Patches))
+	seenPatch := map[string]bool{}
+	for _, patch := range *src.Patches {
+		filePin, err := requireRuntimeString(patch.File, "patch file")
+		if err != nil {
+			return runtimeProvenanceSpec{}, err
+		}
+		sha, err := requireRuntimeString(patch.SHA256, "patch sha256")
+		if err != nil {
+			return runtimeProvenanceSpec{}, err
+		}
+		if !strings.HasPrefix(filePin, "patches/") || !strings.HasSuffix(filePin, ".patch") || !safeRelativeRepoPath(filePin) || !sha256Pattern.MatchString(sha) {
+			return runtimeProvenanceSpec{}, fmt.Errorf("runtime provenance: invalid patch pin")
+		}
+		if seenPatch[filePin] {
+			return runtimeProvenanceSpec{}, fmt.Errorf("runtime provenance: duplicate patch pin")
+		}
+		seenPatch[filePin] = true
+		patches = append(patches, runtimePatchPin{File: filePin, SHA256: sha})
+	}
+	if file.Worker.ProtocolVersion == nil || file.Worker.ABIVersion == nil || file.Worker.Artifacts == nil {
+		return runtimeProvenanceSpec{}, fmt.Errorf("runtime provenance: worker field missing")
+	}
+	protocol, err := runtimeProtocolInt(file.Worker.ProtocolVersion)
+	if err != nil {
+		return runtimeProvenanceSpec{}, err
+	}
+	abi, err := runtimeProtocolInt(file.Worker.ABIVersion)
+	if err != nil {
+		return runtimeProvenanceSpec{}, err
+	}
+	if len(*file.Worker.Artifacts) != len(runtimeRequiredArtifacts) {
+		return runtimeProvenanceSpec{}, fmt.Errorf("runtime provenance: unexpected worker artifact set")
+	}
+	artifacts := make([]runtimeArtifactPin, 0, len(*file.Worker.Artifacts))
+	for i, artifact := range *file.Worker.Artifacts {
+		if artifact.Path == nil || artifact.SHA256 == nil || artifact.Bytes == nil {
+			return runtimeProvenanceSpec{}, fmt.Errorf("runtime provenance: artifact field missing")
+		}
+		if *artifact.Path != runtimeRequiredArtifacts[i] || !sha256Pattern.MatchString(*artifact.SHA256) || *artifact.Bytes <= 0 || *artifact.Bytes > (1<<30) {
+			return runtimeProvenanceSpec{}, fmt.Errorf("runtime provenance: invalid worker artifact pin")
+		}
+		artifacts = append(artifacts, runtimeArtifactPin{Path: *artifact.Path, SHA256: *artifact.SHA256, Bytes: *artifact.Bytes})
+	}
+	return runtimeProvenanceSpec{
+		Schema: runtimeProvenanceSchema, SchemaVersion: 1,
+		Snapshot: runtimeSnapshotSpec{
+			Path: *sp.Path, SHA256: *sp.SHA256, Formats: *sp.Formats, Codecs: *sp.Codecs, Hashers: *sp.Hashers,
+			Production: *sp.Production, Experimental: *sp.Experimental,
+		},
+		Source: runtimeSourceSpec{
+			ManifestPath: manifestPath, ManifestSHA256: manifestSHA,
+			UpstreamRepository: upstreamRepo, UpstreamTag: upstreamTag, UpstreamTagObject: upstreamTagObject, UpstreamCommit: upstreamCommit,
+			DependencyName: depName, DependencyRepository: depRepo, DependencyCommit: depCommit,
+			Patches: patches,
+		},
+		Worker: runtimeWorkerSpec{ProtocolVersion: protocol, ABIVersion: abi, Artifacts: artifacts},
+	}, nil
+}
+
+func decodeRuntimeSourceManifest(data []byte) (runtimeSourceManifest, error) {
+	if len(data) == 0 || len(data) > maxRuntimeSourceBytes {
+		return runtimeSourceManifest{}, fmt.Errorf("runtime source manifest size is invalid")
+	}
+	if err := validateStrictJSONBytes(data); err != nil {
+		return runtimeSourceManifest{}, fmt.Errorf("parse runtime source manifest: %w", err)
+	}
+	var manifest runtimeSourceManifest
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return runtimeSourceManifest{}, fmt.Errorf("parse runtime source manifest: %w", err)
+	}
+	if manifest.ProtocolVersion == nil || manifest.ABIVersion == nil || manifest.Upstream == nil || manifest.Dependency == nil || manifest.Patches == nil || manifest.Codecs == nil {
+		return runtimeSourceManifest{}, fmt.Errorf("runtime source manifest: required field missing")
+	}
+	return manifest, nil
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func loadRuntimeInput(root string) (runtimeInput, error) {
+	capPath := filepath.Join(root, filepath.FromSlash(runtimeCapabilitiesRel))
+	capData, err := os.ReadFile(capPath)
+	if err != nil {
+		return runtimeInput{}, fmt.Errorf("read runtime capabilities: %w", err)
+	}
+	if len(capData) > maxRuntimeCapabilitiesBytes {
+		return runtimeInput{}, fmt.Errorf("runtime capabilities: input exceeds size limit")
+	}
+	snapshot, err := decodeRuntimeSnapshot(capData)
+	if err != nil {
+		return runtimeInput{}, err
+	}
+	provPath := filepath.Join(root, filepath.FromSlash(runtimeProvenanceRel))
+	provData, err := os.ReadFile(provPath)
+	if err != nil {
+		return runtimeInput{}, fmt.Errorf("read runtime provenance: %w", err)
+	}
+	provenance, err := decodeRuntimeProvenance(provData)
+	if err != nil {
+		return runtimeInput{}, err
+	}
+	if provenance.Snapshot.SHA256 != sha256Hex(capData) {
+		return runtimeInput{}, fmt.Errorf("runtime provenance: snapshot sha256 mismatch")
+	}
+	if provenance.Snapshot.Formats != len(snapshot.Formats) || provenance.Snapshot.Codecs != len(snapshot.Codecs) || provenance.Snapshot.Hashers != len(snapshot.Hashers) {
+		return runtimeInput{}, fmt.Errorf("runtime provenance: snapshot counts mismatch")
+	}
+	manifestPath := filepath.Join(root, filepath.FromSlash(runtimeSourceManifestRel))
+	manifestData, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return runtimeInput{}, fmt.Errorf("read runtime source manifest: %w", err)
+	}
+	manifest, err := decodeRuntimeSourceManifest(manifestData)
+	if err != nil {
+		return runtimeInput{}, err
+	}
+	if provenance.Source.ManifestSHA256 != sha256Hex(manifestData) {
+		return runtimeInput{}, fmt.Errorf("runtime provenance: source manifest sha256 mismatch")
+	}
+	manifestProtocol, err := runtimeProtocolInt(manifest.ProtocolVersion)
+	if err != nil || manifestProtocol != provenance.Worker.ProtocolVersion {
+		return runtimeInput{}, fmt.Errorf("runtime source manifest: protocol version disagrees with provenance")
+	}
+	manifestABI, err := runtimeProtocolInt(manifest.ABIVersion)
+	if err != nil || manifestABI != provenance.Worker.ABIVersion {
+		return runtimeInput{}, fmt.Errorf("runtime source manifest: ABI version disagrees with provenance")
+	}
+	upstreamRepo, err := requireRuntimeString(manifest.Upstream.Repository, "upstream repository")
+	if err != nil {
+		return runtimeInput{}, err
+	}
+	upstreamTag, err := requireRuntimeString(manifest.Upstream.Tag, "upstream tag")
+	if err != nil {
+		return runtimeInput{}, err
+	}
+	upstreamTagObject, err := requireRuntimeString(manifest.Upstream.TagObject, "upstream tag object")
+	if err != nil {
+		return runtimeInput{}, err
+	}
+	upstreamCommit, err := requireRuntimeString(manifest.Upstream.Commit, "upstream commit")
+	if err != nil {
+		return runtimeInput{}, err
+	}
+	depName, err := requireRuntimeString(manifest.Dependency.Name, "dependency name")
+	if err != nil {
+		return runtimeInput{}, err
+	}
+	depRepo, err := requireRuntimeString(manifest.Dependency.Repository, "dependency repository")
+	if err != nil {
+		return runtimeInput{}, err
+	}
+	depCommit, err := requireRuntimeString(manifest.Dependency.Commit, "dependency commit")
+	if err != nil {
+		return runtimeInput{}, err
+	}
+	if upstreamRepo != provenance.Source.UpstreamRepository || upstreamTag != provenance.Source.UpstreamTag ||
+		upstreamTagObject != provenance.Source.UpstreamTagObject || upstreamCommit != provenance.Source.UpstreamCommit ||
+		depName != provenance.Source.DependencyName || depRepo != provenance.Source.DependencyRepository || depCommit != provenance.Source.DependencyCommit {
+		return runtimeInput{}, fmt.Errorf("runtime provenance: source pins disagree with native/worker manifest")
+	}
+	if len(*manifest.Patches) != len(provenance.Source.Patches) || len(*manifest.Patches) == 0 {
+		return runtimeInput{}, fmt.Errorf("runtime provenance: patch pin count disagrees with manifest")
+	}
+	for i, patch := range *manifest.Patches {
+		filePin, err := requireRuntimeString(patch.File, "manifest patch file")
+		if err != nil {
+			return runtimeInput{}, err
+		}
+		sha, err := requireRuntimeString(patch.SHA256, "manifest patch sha256")
+		if err != nil {
+			return runtimeInput{}, err
+		}
+		if filePin != provenance.Source.Patches[i].File || sha != provenance.Source.Patches[i].SHA256 {
+			return runtimeInput{}, fmt.Errorf("runtime provenance: patch pins disagree with manifest")
+		}
+		if !safeRelativeRepoPath(filePin) || !strings.HasPrefix(filePin, "patches/") {
+			return runtimeInput{}, fmt.Errorf("runtime source manifest: invalid patch path")
+		}
+		patchPath := filepath.Join(root, filepath.FromSlash(runtimePatchRootRel), filepath.FromSlash(filePin))
+		patchData, err := os.ReadFile(patchPath)
+		if err != nil {
+			return runtimeInput{}, fmt.Errorf("read pinned source patch %q: %w", filePin, err)
+		}
+		if len(patchData) > maxRuntimePatchBytes {
+			return runtimeInput{}, fmt.Errorf("pinned source patch %q exceeds size limit", filePin)
+		}
+		if sha256Hex(patchData) != sha {
+			return runtimeInput{}, fmt.Errorf("pinned source patch %q sha256 mismatch", filePin)
+		}
+	}
+	registration := manifest.Codecs.Registration
+	if registration == nil || registration.Enabled == nil || registration.NotYet == nil {
+		return runtimeInput{}, fmt.Errorf("runtime source manifest: registration section missing")
+	}
+	if len(*registration.Enabled) == 0 || len(*registration.Enabled) > 128 {
+		return runtimeInput{}, fmt.Errorf("runtime source manifest: invalid registered format list")
+	}
+	registered := make(map[string]bool, len(*registration.Enabled))
+	for _, name := range *registration.Enabled {
+		if !printableRuntimeText(name) || strings.TrimSpace(name) != name || registered[name] {
+			return runtimeInput{}, fmt.Errorf("runtime source manifest: invalid registered format name")
+		}
+		registered[name] = true
+	}
+	if registration.FormatsEnabled != nil && *registration.FormatsEnabled != len(registered) {
+		return runtimeInput{}, fmt.Errorf("runtime source manifest: registered format count mismatch")
+	}
+	unregistered := make(map[string]bool, len(*registration.NotYet))
+	for _, entry := range *registration.NotYet {
+		name, err := requireRuntimeString(entry.Name, "not-yet format name")
+		if err != nil {
+			return runtimeInput{}, err
+		}
+		if !printableRuntimeText(name) || strings.TrimSpace(name) != name || unregistered[strings.ToLower(name)] {
+			return runtimeInput{}, fmt.Errorf("runtime source manifest: invalid not-yet format name")
+		}
+		unregistered[strings.ToLower(name)] = true
+		if registered[name] {
+			return runtimeInput{}, fmt.Errorf("runtime source manifest: format is both registered and not-yet")
+		}
+	}
+	catalog, err := archive.BuildRuntimeExtensionCatalog(snapshot)
+	if err != nil {
+		return runtimeInput{}, fmt.Errorf("normalize runtime extensions: %w", err)
+	}
+	byName := make(map[string]archive.RuntimeFormatReadExtension, len(catalog.Formats))
+	for _, entry := range catalog.Formats {
+		if entry.RegistrationExcluded {
+			return runtimeInput{}, fmt.Errorf("production runtime snapshot contains a registration-excluded handler")
+		}
+		byName[entry.RuntimeName] = entry
+	}
+	for name := range registered {
+		entry, ok := byName[name]
+		if !ok {
+			return runtimeInput{}, fmt.Errorf("registered runtime format %q is absent from the pinned snapshot", name)
+		}
+		if !entry.Readable {
+			return runtimeInput{}, fmt.Errorf("registered runtime format %q is not readable in the pinned snapshot", name)
+		}
+	}
+	for _, entry := range catalog.Formats {
+		if unregistered[strings.ToLower(entry.RuntimeName)] {
+			return runtimeInput{}, fmt.Errorf("production runtime snapshot contains an unregistered handler")
+		}
+	}
+	return runtimeInput{provenance: provenance, catalog: catalog}, nil
+}
+
+func buildRuntimePayload(root string) (runtimeSpec, runtimeInput, error) {
+	input, err := loadRuntimeInput(root)
+	if err != nil {
+		return runtimeSpec{}, runtimeInput{}, err
+	}
+	summary := input.catalog.Summary
+	formats := make([]runtimeFormatSpec, 0, len(input.catalog.Formats))
+	for _, entry := range input.catalog.Formats {
+		profile := "none"
+		if entry.Readable {
+			profile = runtimeHandlerProfile
+		}
+		extensions := append([]string{}, entry.Extensions...)
+		if extensions == nil {
+			extensions = []string{}
+		}
+		sharedExtensions := append([]string{}, entry.SharedExtensions...)
+		if sharedExtensions == nil {
+			sharedExtensions = []string{}
+		}
+		rejected := make([]runtimeRejectionSpec, 0, len(entry.Rejected))
+		for _, rejection := range entry.Rejected {
+			rejected = append(rejected, runtimeRejectionSpec{Extension: rejection.Extension, Reason: rejection.Reason})
+		}
+		formats = append(formats, runtimeFormatSpec{
+			Name: entry.RuntimeName, Format: string(entry.Format), AssociationFormat: string(entry.AssociationFormat),
+			Readable: entry.Readable, RegisteredReadable: entry.Readable, ExecutionGated: true,
+			ExtensionEligible: len(entry.Extensions)+len(entry.SharedExtensions) > 0, HandlerProfile: profile,
+			Extensions: extensions, SharedExtensions: sharedExtensions, Rejected: rejected,
+		})
+	}
+	shared := make([]runtimeSharedSpec, 0, len(input.catalog.Shared))
+	for _, candidate := range input.catalog.Shared {
+		formats := make([]string, 0, len(candidate.CandidateFormats))
+		for _, format := range candidate.CandidateFormats {
+			formats = append(formats, string(format))
+		}
+		shared = append(shared, runtimeSharedSpec{
+			Extension: candidate.Extension, CandidateFormats: formats, StaticOwner: string(candidate.StaticOwner),
+		})
+	}
+	return runtimeSpec{
+		Provenance: input.provenance,
+		Summary: runtimeSummarySpec{
+			TotalFormats: summary.TotalFormats, MappedFormats: summary.MappedFormats,
+			ReadableFormats: summary.ReadableFormats, ExcludedFormats: summary.ExcludedFormats,
+			AssociationFormats: summary.AssociationFormats, DocumentTypeFormats: summary.DocumentTypeFormats,
+			SharedDocumentTypes: summary.SharedDocumentTypes, IsolatedExtensions: summary.IsolatedExtensions,
+			SharedExtensions: summary.SharedExtensions, EligibleExtensions: summary.EligibleExtensions,
+			RejectedExtensions: summary.RejectedExtensions,
+			HandlerProfile:     runtimeHandlerProfile,
+		},
+		Formats: formats,
+		Shared:  shared,
+	}, input, nil
 }
 
 func buildPayload(root string) (payload, error) {
@@ -541,7 +1540,11 @@ func buildPayload(root string) (payload, error) {
 	if err != nil {
 		return payload{}, err
 	}
-	associations, err := buildAssociations()
+	runtimePayload, runtimeInput, err := buildRuntimePayload(root)
+	if err != nil {
+		return payload{}, err
+	}
+	associations, err := buildAssociations(runtimeInput.catalog)
 	if err != nil {
 		return payload{}, err
 	}
@@ -572,6 +1575,7 @@ func buildPayload(root string) (payload, error) {
 		Commands:        commands,
 		OpenTypes:       openTypes,
 		Associations:    associations,
+		Runtime:         runtimePayload,
 		WindowsIdentity: identity,
 	}, nil
 }

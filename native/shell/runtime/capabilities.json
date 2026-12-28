@@ -1,0 +1,1379 @@
+{
+  "formats": [
+    {
+      "name": ".Electron Archive (asar)",
+      "extensions": [
+        "asar"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": ".NET Single File Application",
+      "extensions": [
+        "coreclrapphost"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "7z",
+      "extensions": [
+        "7z"
+      ],
+      "canExtract": true,
+      "canUpdate": true,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "APFS",
+      "extensions": [
+        "apfs",
+        "img"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "APM",
+      "extensions": [
+        "apm"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "AVB",
+      "extensions": [
+        "avb",
+        "img"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Ar",
+      "extensions": [
+        "ar",
+        "a",
+        "deb",
+        "udeb",
+        "lib"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Arj",
+      "extensions": [
+        "arj"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Base64",
+      "extensions": [
+        "b64"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "COFF",
+      "extensions": [
+        "obj"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Cab",
+      "extensions": [
+        "cab"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Chm",
+      "extensions": [
+        "chm",
+        "chi",
+        "chq",
+        "chw"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Compound",
+      "extensions": [
+        "msi",
+        "msp",
+        "msm",
+        "doc",
+        "xls",
+        "ppt",
+        "aaf"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Cpio",
+      "extensions": [
+        "cpio"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "CramFS",
+      "extensions": [
+        "cramfs"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Dmg",
+      "extensions": [
+        "dmg"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "ELF",
+      "extensions": [
+        "elf"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Ext",
+      "extensions": [
+        "ext",
+        "ext2",
+        "ext3",
+        "ext4",
+        "img"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "FAT",
+      "extensions": [
+        "fat",
+        "img"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "FLV",
+      "extensions": [
+        "flv"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "GGUF",
+      "extensions": [
+        "gguf"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "GPT",
+      "extensions": [
+        "gpt",
+        "mbr"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "HFS",
+      "extensions": [
+        "hfs",
+        "hfsx"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Hxs",
+      "extensions": [
+        "hxs",
+        "hxi",
+        "hxr",
+        "hxq",
+        "hxw",
+        "lit"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "IHex",
+      "extensions": [
+        "ihex"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Iso",
+      "extensions": [
+        "iso",
+        "img"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "LP",
+      "extensions": [
+        "lpimg",
+        "img"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "LVM",
+      "extensions": [
+        "lvm"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Linear Executable (LE)",
+      "extensions": [
+        "le",
+        "vxd",
+        "386",
+        "exe",
+        "dll",
+        "w3",
+        "w4"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Lzh",
+      "extensions": [
+        "lzh",
+        "lha"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "MBR",
+      "extensions": [
+        "mbr"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "MachO",
+      "extensions": [
+        "macho"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "MsLZ",
+      "extensions": [
+        "mslz"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Mub",
+      "extensions": [
+        "mub"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "NTFS",
+      "extensions": [
+        "ntfs",
+        "img"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "New Executable (NE)",
+      "extensions": [
+        "ne",
+        "exe",
+        "dll",
+        "drv",
+        "fon",
+        "cpl",
+        "scr"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Nsis",
+      "extensions": [
+        "nsis"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "PE",
+      "extensions": [
+        "exe",
+        "dll",
+        "sys"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Package Resource Index (PRI)",
+      "extensions": [
+        "pri"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Ppmd",
+      "extensions": [
+        "pmd"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "QCOW",
+      "extensions": [
+        "qcow",
+        "qcow2",
+        "qcow2c"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "ROMFS",
+      "extensions": [
+        "romfs"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Rar",
+      "extensions": [
+        "rar",
+        "r00"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Rar5",
+      "extensions": [
+        "rar",
+        "r00"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Rpm",
+      "extensions": [
+        "rpm"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "SWF",
+      "extensions": [
+        "swf"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "SWFc",
+      "extensions": [
+        "swf",
+        "~.swf"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "SafeTensors",
+      "extensions": [
+        "safetensors"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Sparse",
+      "extensions": [
+        "simg",
+        "img"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Split",
+      "extensions": [
+        "001"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "SquashFS",
+      "extensions": [
+        "sfs",
+        "squashfs"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "TE",
+      "extensions": [
+        "te"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "UEFIc",
+      "extensions": [
+        "scap"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "UEFIf",
+      "extensions": [
+        "uefif"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "UFS",
+      "extensions": [
+        "ufs",
+        "ufs2",
+        "img"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Udf",
+      "extensions": [
+        "udf",
+        "iso",
+        "img"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "VDI",
+      "extensions": [
+        "vdi"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "VHD",
+      "extensions": [
+        "vhd"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "VHDX",
+      "extensions": [
+        "vhdx",
+        "avhdx"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "VMDK",
+      "extensions": [
+        "vmdk"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "WebAssembly (WASM)",
+      "extensions": [
+        "wasm"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Windows Registry Hive",
+      "extensions": [
+        "hiv",
+        "hve",
+        "hive",
+        "dat"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Xar",
+      "extensions": [
+        "xar",
+        "pkg",
+        "xip"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "Z",
+      "extensions": [
+        "z",
+        "taz",
+        ".tar"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "ZFS",
+      "extensions": [
+        "zfs",
+        "img"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "ZealFS",
+      "extensions": [
+        "zealfs"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "brotli",
+      "extensions": [
+        "br",
+        "brotli",
+        "tbr"
+      ],
+      "canExtract": true,
+      "canUpdate": true,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "bzip2",
+      "extensions": [
+        "bz2",
+        "bzip2",
+        "tbz2",
+        ".tar",
+        "tbz",
+        ".tar"
+      ],
+      "canExtract": true,
+      "canUpdate": true,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "exFAT",
+      "extensions": [
+        "exfat",
+        "img"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "gzip",
+      "extensions": [
+        "gz",
+        "gzip",
+        "tgz",
+        ".tar",
+        "tpz",
+        ".tar",
+        "apk",
+        ".tar"
+      ],
+      "canExtract": true,
+      "canUpdate": true,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "littlefs",
+      "extensions": [
+        "littlefs"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "lizard",
+      "extensions": [
+        "liz",
+        "tliz",
+        ".tar"
+      ],
+      "canExtract": true,
+      "canUpdate": true,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "lz4",
+      "extensions": [
+        "lz4",
+        "tlz4",
+        ".tar"
+      ],
+      "canExtract": true,
+      "canUpdate": true,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "lz5",
+      "extensions": [
+        "lz5",
+        "tlz5",
+        ".tar"
+      ],
+      "canExtract": true,
+      "canUpdate": true,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "lzip",
+      "extensions": [
+        "lz",
+        "tlz",
+        ".tar"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "lzma",
+      "extensions": [
+        "lzma"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "lzma86",
+      "extensions": [
+        "lzma86"
+      ],
+      "canExtract": true,
+      "canUpdate": false,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "tar",
+      "extensions": [
+        "tar",
+        "ova"
+      ],
+      "canExtract": true,
+      "canUpdate": true,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "wim",
+      "extensions": [
+        "wim",
+        "swm",
+        "esd",
+        "ppkg"
+      ],
+      "canExtract": true,
+      "canUpdate": true,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "xz",
+      "extensions": [
+        "xz",
+        "txz",
+        ".tar"
+      ],
+      "canExtract": true,
+      "canUpdate": true,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "zip",
+      "extensions": [
+        "zip",
+        "z01",
+        "zipx",
+        "jar",
+        "xpi",
+        "odt",
+        "ods",
+        "docx",
+        "xlsx",
+        "epub",
+        "ipa",
+        "apk",
+        "appx"
+      ],
+      "canExtract": true,
+      "canUpdate": true,
+      "isHashHandler": false,
+      "external": true
+    },
+    {
+      "name": "zstd",
+      "extensions": [
+        "zst",
+        "zstd",
+        "tzst",
+        ".tar",
+        "tzstd",
+        ".tar"
+      ],
+      "canExtract": true,
+      "canUpdate": true,
+      "isHashHandler": false,
+      "external": true
+    }
+  ],
+  "codecs": [
+    {
+      "name": "BROTLI",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": false
+    },
+    {
+      "name": "KANZI",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": false
+    },
+    {
+      "name": "LIZARD",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": false
+    },
+    {
+      "name": "LZ4",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": false
+    },
+    {
+      "name": "LZ5",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": false
+    },
+    {
+      "name": "AES+XChaCha20-Poly1305",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": true
+    },
+    {
+      "name": "AES+XChaCha20+Ascon",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": true
+    },
+    {
+      "name": "XChaCha20+AES+AEGIS",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": true
+    },
+    {
+      "name": "XChaCha20-Poly1305",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": true
+    },
+    {
+      "name": "XChaCha20",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": true
+    },
+    {
+      "name": "ZSTD",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": false
+    },
+    {
+      "name": "BCJ2",
+      "numStreams": 4,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": false
+    },
+    {
+      "name": "BCJ",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": true
+    },
+    {
+      "name": "PPC",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": true
+    },
+    {
+      "name": "IA64",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": true
+    },
+    {
+      "name": "ARM",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": true
+    },
+    {
+      "name": "ARMT",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": true
+    },
+    {
+      "name": "SPARC",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": true
+    },
+    {
+      "name": "ARM64",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": true
+    },
+    {
+      "name": "RISCV",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": true
+    },
+    {
+      "name": "Swap2",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": true
+    },
+    {
+      "name": "Swap4",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": true
+    },
+    {
+      "name": "BZip2",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": false
+    },
+    {
+      "name": "Copy",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": false
+    },
+    {
+      "name": "Deflate64",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": false
+    },
+    {
+      "name": "Deflate",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": false
+    },
+    {
+      "name": "Delta",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": true
+    },
+    {
+      "name": "LZMA2",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": false
+    },
+    {
+      "name": "LZMA",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": false
+    },
+    {
+      "name": "PPMD",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": false
+    },
+    {
+      "name": "Rar1",
+      "numStreams": 1,
+      "canEncode": false,
+      "canDecode": true,
+      "isFilter": false
+    },
+    {
+      "name": "Rar2",
+      "numStreams": 1,
+      "canEncode": false,
+      "canDecode": true,
+      "isFilter": false
+    },
+    {
+      "name": "Rar3",
+      "numStreams": 1,
+      "canEncode": false,
+      "canDecode": true,
+      "isFilter": false
+    },
+    {
+      "name": "Rar5",
+      "numStreams": 1,
+      "canEncode": false,
+      "canDecode": true,
+      "isFilter": false
+    },
+    {
+      "name": "7zAES",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": true
+    },
+    {
+      "name": "AES256CBC",
+      "numStreams": 1,
+      "canEncode": true,
+      "canDecode": true,
+      "isFilter": true
+    }
+  ],
+  "hashers": [
+    {
+      "name": "MD2",
+      "digestSize": 16
+    },
+    {
+      "name": "MD4",
+      "digestSize": 16
+    },
+    {
+      "name": "MD5",
+      "digestSize": 16
+    },
+    {
+      "name": "BLAKE3",
+      "digestSize": 32
+    },
+    {
+      "name": "SM3",
+      "digestSize": 32
+    },
+    {
+      "name": "AICH",
+      "digestSize": 20
+    },
+    {
+      "name": "BLAKE2b",
+      "digestSize": 64
+    },
+    {
+      "name": "ED2K",
+      "digestSize": 16
+    },
+    {
+      "name": "EDON-R-224",
+      "digestSize": 28
+    },
+    {
+      "name": "EDON-R-256",
+      "digestSize": 32
+    },
+    {
+      "name": "EDON-R-384",
+      "digestSize": 48
+    },
+    {
+      "name": "EDON-R-512",
+      "digestSize": 64
+    },
+    {
+      "name": "GOST94",
+      "digestSize": 32
+    },
+    {
+      "name": "GOST94CryptoPro",
+      "digestSize": 32
+    },
+    {
+      "name": "GOST12-256",
+      "digestSize": 32
+    },
+    {
+      "name": "GOST12-512",
+      "digestSize": 64
+    },
+    {
+      "name": "HAS-160",
+      "digestSize": 20
+    },
+    {
+      "name": "RIPEMD-160",
+      "digestSize": 20
+    },
+    {
+      "name": "SHA224",
+      "digestSize": 28
+    },
+    {
+      "name": "SNEFRU-128",
+      "digestSize": 16
+    },
+    {
+      "name": "SNEFRU-256",
+      "digestSize": 32
+    },
+    {
+      "name": "TIGER",
+      "digestSize": 24
+    },
+    {
+      "name": "TIGER2",
+      "digestSize": 24
+    },
+    {
+      "name": "BTIH",
+      "digestSize": 20
+    },
+    {
+      "name": "TTH",
+      "digestSize": 24
+    },
+    {
+      "name": "WHIRLPOOL",
+      "digestSize": 64
+    },
+    {
+      "name": "XXH32",
+      "digestSize": 4
+    },
+    {
+      "name": "XXH64",
+      "digestSize": 8
+    },
+    {
+      "name": "XXH3_64bits",
+      "digestSize": 8
+    },
+    {
+      "name": "XXH3_128bits",
+      "digestSize": 16
+    },
+    {
+      "name": "BLAKE2sp",
+      "digestSize": 32
+    },
+    {
+      "name": "CRC32",
+      "digestSize": 4
+    },
+    {
+      "name": "SHA1",
+      "digestSize": 20
+    },
+    {
+      "name": "SHA256",
+      "digestSize": 32
+    },
+    {
+      "name": "SHA3-224",
+      "digestSize": 28
+    },
+    {
+      "name": "SHA3-256",
+      "digestSize": 32
+    },
+    {
+      "name": "SHA3-384",
+      "digestSize": 48
+    },
+    {
+      "name": "SHA3-512",
+      "digestSize": 64
+    },
+    {
+      "name": "SHAKE128",
+      "digestSize": 16
+    },
+    {
+      "name": "SHAKE256",
+      "digestSize": 32
+    },
+    {
+      "name": "SHAKE128-256",
+      "digestSize": 32
+    },
+    {
+      "name": "SHAKE256-512",
+      "digestSize": 64
+    },
+    {
+      "name": "SHA512-224",
+      "digestSize": 28
+    },
+    {
+      "name": "SHA512-256",
+      "digestSize": 32
+    },
+    {
+      "name": "SHA384",
+      "digestSize": 48
+    },
+    {
+      "name": "SHA512",
+      "digestSize": 64
+    },
+    {
+      "name": "CRC64",
+      "digestSize": 8
+    }
+  ]
+}

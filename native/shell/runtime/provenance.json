@@ -1,0 +1,60 @@
+{
+  "schema": "mygozip.runtime-shell-source",
+  "schemaVersion": 1,
+  "snapshot": {
+    "path": "native/shell/runtime/capabilities.json",
+    "sha256": "5473a183aee63320d787be294853f2fd85b64e126dcf66548e0276ccd5819bc8",
+    "formats": 82,
+    "codecs": 36,
+    "hashers": 47,
+    "production": true,
+    "experimental": false
+  },
+  "source": {
+    "manifestPath": "native/worker/manifest_source.json",
+    "manifestSha256": "95eedd7c2ab58093bdc7ac5a3522c7e0155682f2a42de5d7de6c21a01b935b4e",
+    "upstreamRepository": "https://github.com/M2Team/NanaZip.git",
+    "upstreamTag": "7.0.1935.0",
+    "upstreamTagObject": "5a02ab42a74cd9feb9fd25f23f0bf4d8b449447b",
+    "upstreamCommit": "b41904d1c7d5ea8401af91b107f8f6c9411d3df5",
+    "dependencyName": "Mile.Mobility",
+    "dependencyRepository": "https://github.com/ProjectMile/Mile.Mobility.git",
+    "dependencyCommit": "e4f1c2eb60e902bfe5c8a4f0cbf492656018d3ce",
+    "patches": [
+      {
+        "file": "patches/0001-restore-upstream-7zip-posix-files.patch",
+        "sha256": "12c9de072f1760d83319fc4f2f890668942a2d33c2261b1477cca27fbd52f88b"
+      },
+      {
+        "file": "patches/0002-port-nanazip-modifications-to-posix.patch",
+        "sha256": "1e81f510078a26c559bad12485e465218343d9b7a62bf8ddc533dcf993cfe534"
+      }
+    ]
+  },
+  "worker": {
+    "protocolVersion": 1,
+    "abiVersion": 2,
+    "artifacts": [
+      {
+        "path": "bin/engine-worker",
+        "sha256": "e322d8a80f9e16545882c7587010a80d59da462a6db24fee751937b8cd2e2199",
+        "bytes": 5847986
+      },
+      {
+        "path": "bin/NanaZip.Core.so",
+        "sha256": "683db5a9307fe427e45d26ab922571841b25bd14afc04f22d247bd9f3d483337",
+        "bytes": 3413744
+      },
+      {
+        "path": "bin/NanaZip.ZS.Codecs.so",
+        "sha256": "93583d16333a9017cf6831a479d179d6d7e160f7dce0686654d7eecd09d0c51b",
+        "bytes": 2347176
+      },
+      {
+        "path": "bin/NanaZip.Codecs.so",
+        "sha256": "874b1df404e0121908d70ed0abc511fbabe4551bb8c78119edcf6f3a191b1ae2",
+        "bytes": 1758288
+      }
+    ]
+  }
+}

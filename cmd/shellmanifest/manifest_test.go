@@ -202,28 +202,57 @@ func TestManifestMatchesSourcesAndSafetyFacts(t *testing.T) {
 		}
 	}
 
-	// Association materials: catalog-readable extension coverage, no default, no UTI export.
+	// Association materials: catalog-readable extension coverage, runtime read
+	// format candidates, no default, no UTI export.
 	a := p.Associations
 	if a.Role != "Viewer" || a.HandlerRank != "Alternate" || len(a.ExportedUTIs) != 0 ||
 		a.SystemHandlerChanges != "none" || a.UsesMyGoFileAssociationConfig || a.RegistrationEnabled ||
 		!a.Experimental || !a.FailClosed || !a.RuntimeGated {
 		t.Fatalf("association invariants violated: %+v", a)
 	}
+	allDocs := make([]documentTypeSpec, 0, len(a.DocumentTypes)+len(a.RuntimeDocumentTypes)+len(a.SharedDocumentTypes))
+	allDocs = append(allDocs, a.DocumentTypes...)
+	allDocs = append(allDocs, a.RuntimeDocumentTypes...)
+	allDocs = append(allDocs, a.SharedDocumentTypes...)
 	docFormats := map[archive.Format]bool{}
+	seenNames := map[string]bool{}
 	var flattened []string
 	seenExt := map[string]bool{}
 	utiByFormat := map[archive.Format]string{}
-	for _, doc := range a.DocumentTypes {
+	for _, doc := range allDocs {
 		format := archive.Format(doc.Format)
-		profile, ok := archive.DefaultCatalog().FormatProfile(format)
-		if !ok || !profile.Readable {
-			t.Errorf("document type %q is not catalog-readable", doc.Format)
-		}
-		if doc.Role != "Viewer" || doc.HandlerRank != "Alternate" || !doc.CatalogReadable || !doc.RuntimeGated || doc.DocumentTypeName == "" {
+		if doc.Role != "Viewer" || doc.HandlerRank != "Alternate" || !doc.RegisteredReadable || !doc.RuntimeGated || !doc.ExecutionGated || doc.DocumentTypeName == "" {
 			t.Errorf("document type %q has invalid fields: %+v", doc.Format, doc)
 		}
-		docFormats[format] = true
+		if seenNames[doc.DocumentTypeName] {
+			t.Errorf("duplicate document type name %q", doc.DocumentTypeName)
+		}
+		seenNames[doc.DocumentTypeName] = true
+		if doc.CatalogReadable {
+			profile, ok := archive.DefaultCatalog().FormatProfile(format)
+			if !ok || !profile.Readable {
+				t.Errorf("document type %q is not catalog-readable", doc.Format)
+			}
+			if doc.Format == "" || doc.Candidates != nil {
+				t.Errorf("static document type %q carries runtime-only fields", doc.Format)
+			}
+			docFormats[format] = true
+		} else if doc.Format == "" {
+			if len(doc.Candidates) != len(doc.Extensions) || len(doc.Candidates) == 0 {
+				t.Errorf("shared document type has candidates=%d extensions=%d", len(doc.Candidates), len(doc.Extensions))
+			}
+			for i, candidate := range doc.Candidates {
+				if candidate.Extension != doc.Extensions[i] || len(candidate.CandidateFormats) < 2 || candidate.StaticOwner != "" {
+					t.Errorf("shared candidate[%d]=%+v", i, candidate)
+				}
+			}
+		} else if doc.Candidates != nil {
+			t.Errorf("runtime format document type %q carries shared candidates", doc.Format)
+		}
 		if doc.UTI != "" {
+			if !doc.CatalogReadable {
+				t.Errorf("non-catalog document type %q carries UTI %q", doc.Format, doc.UTI)
+			}
 			utiByFormat[format] = doc.UTI
 		}
 		if doc.UTI == "" && len(doc.Extensions) == 0 {
@@ -269,10 +298,18 @@ func TestManifestMatchesSourcesAndSafetyFacts(t *testing.T) {
 		archive.FormatBZip2: "public.bzip2-archive",
 		archive.FormatXZ:    "org.tukaani.xz-archive",
 		archive.FormatTar:   "public.tar-archive",
-		archive.FormatRar:   "com.rarlab.rar-archive",
 	}
 	if !reflect.DeepEqual(utiByFormat, wantUTIs) {
 		t.Errorf("known UTI map=%v want=%v", utiByFormat, wantUTIs)
+	}
+	rarDoc := documentTypeSpec{}
+	for _, doc := range allDocs {
+		if doc.Format == string(archive.FormatRar) {
+			rarDoc = doc
+		}
+	}
+	if rarDoc.UTI != "" || strings.Join(rarDoc.Extensions, ",") != "rar,r00" {
+		t.Errorf("RAR must use portable extension fallback: %+v", rarDoc)
 	}
 
 	// The pure macOS fragment must match associations exactly and carry no extra keys.
@@ -282,10 +319,10 @@ func TestManifestMatchesSourcesAndSafetyFacts(t *testing.T) {
 	if err := json.Unmarshal(data[generatedDir+"/macos-document-types.json"], &fragment); err != nil {
 		t.Fatalf("parse macos-document-types.json: %v", err)
 	}
-	if len(fragment.DocumentTypes) != len(a.DocumentTypes) {
-		t.Fatalf("mac document types=%d associations=%d", len(fragment.DocumentTypes), len(a.DocumentTypes))
+	if len(fragment.DocumentTypes) != len(allDocs) {
+		t.Fatalf("mac document types=%d associations=%d", len(fragment.DocumentTypes), len(allDocs))
 	}
-	for i, doc := range a.DocumentTypes {
+	for i, doc := range allDocs {
 		entry := fragment.DocumentTypes[i]
 		if entry["CFBundleTypeName"] != doc.DocumentTypeName || entry["CFBundleTypeRole"] != "Viewer" || entry["LSHandlerRank"] != "Alternate" {
 			t.Errorf("mac document[%d] base fields=%v", i, entry)
@@ -337,6 +374,105 @@ func TestManifestMatchesSourcesAndSafetyFacts(t *testing.T) {
 		t.Error("associations.json payload is not the canonical associations object")
 	}
 
+	// Runtime metadata: every pinned snapshot format is reported, shared
+	// extensions keep all candidate formats, and metadata read registration is
+	// separate from the execution gate. Counts come from the pinned catalog,
+	// not from a hand-maintained subset.
+	runtimeInput, err := loadRuntimeInput(root)
+	if err != nil {
+		t.Fatalf("load pinned runtime input: %v", err)
+	}
+	rt := p.Runtime
+	if !reflect.DeepEqual(rt.Provenance, runtimeInput.provenance) {
+		t.Errorf("payload runtime provenance drifted: %+v", rt.Provenance)
+	}
+	if rt.Provenance.Snapshot.Formats != 82 || rt.Provenance.Snapshot.Codecs != 36 || rt.Provenance.Snapshot.Hashers != 47 {
+		t.Errorf("pinned production snapshot counts=%d/%d/%d want 82/36/47", rt.Provenance.Snapshot.Formats, rt.Provenance.Snapshot.Codecs, rt.Provenance.Snapshot.Hashers)
+	}
+	catSummary := runtimeInput.catalog.Summary
+	if rt.Summary.TotalFormats != catSummary.TotalFormats || rt.Summary.MappedFormats != catSummary.MappedFormats ||
+		rt.Summary.ReadableFormats != catSummary.ReadableFormats || rt.Summary.ExcludedFormats != catSummary.ExcludedFormats ||
+		rt.Summary.AssociationFormats != catSummary.AssociationFormats || rt.Summary.DocumentTypeFormats != catSummary.DocumentTypeFormats ||
+		rt.Summary.SharedDocumentTypes != catSummary.SharedDocumentTypes || rt.Summary.IsolatedExtensions != catSummary.IsolatedExtensions ||
+		rt.Summary.SharedExtensions != catSummary.SharedExtensions || rt.Summary.EligibleExtensions != catSummary.EligibleExtensions ||
+		rt.Summary.RejectedExtensions != catSummary.RejectedExtensions || rt.Summary.HandlerProfile != runtimeHandlerProfile {
+		t.Errorf("runtime summary drifted: %+v vs %+v", rt.Summary, catSummary)
+	}
+	if len(rt.Formats) != len(runtimeInput.catalog.Formats) || rt.Summary.TotalFormats != len(rt.Formats) {
+		t.Fatalf("runtime report formats=%d catalog=%d total=%d", len(rt.Formats), len(runtimeInput.catalog.Formats), rt.Summary.TotalFormats)
+	}
+	if rt.Summary.MappedFormats != rt.Summary.TotalFormats || rt.Summary.ReadableFormats != rt.Summary.TotalFormats {
+		t.Errorf("pinned production snapshot is not fully mapped/readable: %+v", rt.Summary)
+	}
+	reportedNames := map[string]bool{}
+	rejectedTotal := 0
+	for i, entry := range runtimeInput.catalog.Formats {
+		report := rt.Formats[i]
+		if report.Name != entry.RuntimeName || report.Format != string(entry.Format) || report.AssociationFormat != string(entry.AssociationFormat) {
+			t.Errorf("runtime report[%d]=%+v catalog=%+v", i, report, entry)
+		}
+		if reportedNames[report.Name] {
+			t.Errorf("runtime report repeats format name %q", report.Name)
+		}
+		reportedNames[report.Name] = true
+		if report.Readable != entry.Readable || report.RegisteredReadable != entry.Readable || !report.ExecutionGated {
+			t.Errorf("runtime report %q flags=%+v", report.Name, report)
+		}
+		wantProfile := "none"
+		if entry.Readable {
+			wantProfile = runtimeHandlerProfile
+		}
+		if report.HandlerProfile != wantProfile {
+			t.Errorf("runtime report %q handlerProfile=%q want %q", report.Name, report.HandlerProfile, wantProfile)
+		}
+		if report.ExtensionEligible != (len(entry.Extensions)+len(entry.SharedExtensions) > 0) {
+			t.Errorf("runtime report %q extensionEligible=%v extensions=%d shared=%d", report.Name, report.ExtensionEligible, len(entry.Extensions), len(entry.SharedExtensions))
+		}
+		if !reflect.DeepEqual(report.Extensions, append([]string{}, entry.Extensions...)) ||
+			!reflect.DeepEqual(report.SharedExtensions, append([]string{}, entry.SharedExtensions...)) {
+			t.Errorf("runtime report %q extensions drifted: %+v vs %+v", report.Name, report, entry)
+		}
+		for _, rejection := range report.Rejected {
+			rejectedTotal++
+			if rejection.Reason != archive.RuntimeExtensionReasonInvalidSimpleToken || simpleExtension(rejection.Extension) {
+				t.Errorf("runtime report %q rejected invalid token %q reason %q", report.Name, rejection.Extension, rejection.Reason)
+			}
+		}
+	}
+	for _, format := range rt.Formats {
+		if !reportedNames[format.Name] {
+			t.Errorf("runtime format %q missing from report", format.Name)
+		}
+	}
+	if rejectedTotal != rt.Summary.RejectedExtensions {
+		t.Errorf("reported rejected tokens=%d summary=%d", rejectedTotal, rt.Summary.RejectedExtensions)
+	}
+	if len(rt.Shared) != catSummary.SharedExtensions {
+		t.Errorf("runtime shared candidates=%d summary=%d", len(rt.Shared), catSummary.SharedExtensions)
+	}
+	for _, shared := range rt.Shared {
+		if !simpleExtension(shared.Extension) || len(shared.CandidateFormats) < 2 {
+			t.Errorf("runtime shared candidate=%+v", shared)
+		}
+		for i, candidate := range shared.CandidateFormats {
+			if candidate == "" || indexOfString(shared.CandidateFormats, candidate) != i {
+				t.Errorf("runtime shared candidate %q has duplicate/empty format %q", shared.Extension, candidate)
+			}
+		}
+		if !seenExt[shared.Extension] {
+			t.Errorf("runtime shared candidate %q is not registered", shared.Extension)
+		}
+	}
+	if rt.Summary.IsolatedExtensions != catSummary.IsolatedExtensions || rt.Summary.EligibleExtensions != len(a.ReadableExtensions) {
+		t.Errorf("extension counts isolated=%d eligible=%d readable=%d", rt.Summary.IsolatedExtensions, rt.Summary.EligibleExtensions, len(a.ReadableExtensions))
+	}
+	if len(a.DocumentTypes)+len(a.RuntimeDocumentTypes) != rt.Summary.DocumentTypeFormats {
+		t.Errorf("format document types=%d summary=%d", len(a.DocumentTypes)+len(a.RuntimeDocumentTypes), rt.Summary.DocumentTypeFormats)
+	}
+	if len(a.SharedDocumentTypes) != rt.Summary.SharedDocumentTypes {
+		t.Errorf("shared document types=%d summary=%d", len(a.SharedDocumentTypes), rt.Summary.SharedDocumentTypes)
+	}
+
 	// Windows identity is copied from the single source file and linked through all tables.
 	identityData, err := os.ReadFile(filepath.Join(root, identityRelPath))
 	if err != nil {
@@ -364,7 +500,10 @@ func TestManifestMatchesSourcesAndSafetyFacts(t *testing.T) {
 	if !strings.HasPrefix(header, "// Code generated") || !strings.Contains(header, "namespace mygozip::shell") || !strings.Contains(header, "kCommands[]") {
 		t.Error("C++ header contract markers missing")
 	}
-	if !strings.Contains(swift, "enum ShellManifest") || !strings.Contains(swift, "static let commands: [Command]") {
+	if !strings.Contains(swift, "enum ShellManifest") || !strings.Contains(swift, "static let commands: [Command]") ||
+		!strings.Contains(swift, "static let runtimeDocumentTypes: [AssociationDocument]") ||
+		!strings.Contains(swift, "static let sharedDocumentTypes: [AssociationDocument]") ||
+		!strings.Contains(swift, "static let sharedExtensions: [SharedExtension]") {
 		t.Error("Swift table contract markers missing")
 	}
 	for i := 0; i < len(data[generatedDir+"/shell_menu_win.h"]); i++ {
@@ -458,10 +597,7 @@ func TestIdentityValidationAndCheckMode(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			temp := t.TempDir()
-			if err := os.MkdirAll(filepath.Join(temp, "native", "shell", "windows"), 0o755); err != nil {
-				t.Fatal(err)
-			}
+			temp := preparePinnedTempRoot(t, root)
 			if tc.body != "" {
 				if err := os.WriteFile(filepath.Join(temp, identityRelPath), []byte(tc.body), 0o644); err != nil {
 					t.Fatal(err)
@@ -473,10 +609,7 @@ func TestIdentityValidationAndCheckMode(t *testing.T) {
 		})
 	}
 
-	temp := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(temp, "native", "shell", "windows"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	temp := preparePinnedTempRoot(t, root)
 	if err := os.WriteFile(filepath.Join(temp, identityRelPath), valid, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -497,4 +630,53 @@ func TestIdentityValidationAndCheckMode(t *testing.T) {
 	if err := checkGenerated(temp, files); err == nil {
 		t.Fatal("checkGenerated accepted stale output")
 	}
+}
+
+func indexOfString(list []string, value string) int {
+	for i, item := range list {
+		if item == value {
+			return i
+		}
+	}
+	return -1
+}
+
+func copyTestFile(t *testing.T, src, dst string) {
+	t.Helper()
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// preparePinnedTempRoot creates a throwaway workspace containing only the
+// pinned public inputs: the two runtime JSON files, the source manifest and
+// the pinned source patches. The identity is intentionally left absent so
+// tests can exercise missing/invalid identity cases.
+func preparePinnedTempRoot(t *testing.T, root string) string {
+	t.Helper()
+	temp := t.TempDir()
+	for _, rel := range []string{runtimeCapabilitiesRel, runtimeProvenanceRel, runtimeSourceManifestRel} {
+		copyTestFile(t, filepath.Join(root, filepath.FromSlash(rel)), filepath.Join(temp, filepath.FromSlash(rel)))
+	}
+	patchFiles, err := filepath.Glob(filepath.Join(root, "native", "patches", "*.patch"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(patchFiles) == 0 {
+		t.Fatal("no pinned source patches found")
+	}
+	for _, patch := range patchFiles {
+		copyTestFile(t, patch, filepath.Join(temp, "native", "patches", filepath.Base(patch)))
+	}
+	if err := os.MkdirAll(filepath.Join(temp, "native", "shell", "windows"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return temp
 }

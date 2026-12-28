@@ -206,7 +206,8 @@ func renderSwift(p payload, manifestVersion string) ([]byte, error) {
 	b.WriteString("    struct Command { let id: String; let group: String; let order: Int; let legacyOnly: Bool; let params: ParamKind; let selection: SelectionPredicate; let labelArgument: LabelArgument; let labelFallback: Label; let runtimeGated: Bool; let label: Label }\n")
 	b.WriteString("    struct OpenType { let value: String; let format: String; let verified: Bool; let runtimeGated: Bool; let label: Label }\n")
 	b.WriteString("    struct Surface { let id: String; let legacyExtrasAllowed: Bool }\n")
-	b.WriteString("    struct AssociationDocument { let format: String; let documentTypeName: String; let extensions: [String]; let uti: String?; let role: String; let handlerRank: String; let catalogReadable: Bool; let runtimeGated: Bool }\n\n")
+	b.WriteString("    struct AssociationDocument { let format: String; let documentTypeName: String; let extensions: [String]; let uti: String?; let role: String; let handlerRank: String; let catalogReadable: Bool; let runtimeGated: Bool; let registeredReadable: Bool; let executionGated: Bool }\n")
+	b.WriteString("    struct SharedExtension { let extensionName: String; let candidateFormats: [String]; let staticOwner: String? }\n\n")
 	b.WriteString("    static let groups: [Group] = [\n")
 	for _, group := range p.Groups {
 		fmt.Fprintf(&b, "        Group(id: %s, order: %d, separatorBefore: %t, label: %s),\n", swiftString(group.ID), group.Order, group.SeparatorBefore, swiftLabel(group.Label))
@@ -242,8 +243,7 @@ func renderSwift(p payload, manifestVersion string) ([]byte, error) {
 		fmt.Fprintf(&b, "        %s,\n", swiftString(ext))
 	}
 	b.WriteString("    ]\n\n")
-	b.WriteString("    static let documentTypes: [AssociationDocument] = [\n")
-	for _, doc := range p.Associations.DocumentTypes {
+	renderDoc := func(doc documentTypeSpec) string {
 		uti := "nil"
 		if doc.UTI != "" {
 			uti = swiftString(doc.UTI)
@@ -252,8 +252,30 @@ func renderSwift(p payload, manifestVersion string) ([]byte, error) {
 		for _, ext := range doc.Extensions {
 			exts = append(exts, swiftString(ext))
 		}
-		fmt.Fprintf(&b, "        AssociationDocument(format: %s, documentTypeName: %s, extensions: [%s], uti: %s, role: %s, handlerRank: %s, catalogReadable: %t, runtimeGated: %t),\n",
-			swiftString(doc.Format), swiftString(doc.DocumentTypeName), strings.Join(exts, ", "), uti, swiftString(doc.Role), swiftString(doc.HandlerRank), doc.CatalogReadable, doc.RuntimeGated)
+		return fmt.Sprintf("AssociationDocument(format: %s, documentTypeName: %s, extensions: [%s], uti: %s, role: %s, handlerRank: %s, catalogReadable: %t, runtimeGated: %t, registeredReadable: %t, executionGated: %t)",
+			swiftString(doc.Format), swiftString(doc.DocumentTypeName), strings.Join(exts, ", "), uti, swiftString(doc.Role), swiftString(doc.HandlerRank), doc.CatalogReadable, doc.RuntimeGated, doc.RegisteredReadable, doc.ExecutionGated)
+	}
+	writeDocs := func(name string, docs []documentTypeSpec) {
+		fmt.Fprintf(&b, "    static let %s: [AssociationDocument] = [\n", name)
+		for _, doc := range docs {
+			fmt.Fprintf(&b, "        %s,\n", renderDoc(doc))
+		}
+		b.WriteString("    ]\n\n")
+	}
+	writeDocs("documentTypes", p.Associations.DocumentTypes)
+	writeDocs("runtimeDocumentTypes", p.Associations.RuntimeDocumentTypes)
+	writeDocs("sharedDocumentTypes", p.Associations.SharedDocumentTypes)
+	b.WriteString("    static let sharedExtensions: [SharedExtension] = [\n")
+	for _, shared := range p.Runtime.Shared {
+		owner := "nil"
+		if shared.StaticOwner != "" {
+			owner = swiftString(shared.StaticOwner)
+		}
+		formats := make([]string, 0, len(shared.CandidateFormats))
+		for _, format := range shared.CandidateFormats {
+			formats = append(formats, swiftString(format))
+		}
+		fmt.Fprintf(&b, "        SharedExtension(extensionName: %s, candidateFormats: [%s], staticOwner: %s),\n", swiftString(shared.Extension), strings.Join(formats, ", "), owner)
 	}
 	b.WriteString("    ]\n")
 	b.WriteString("}\n")
@@ -299,7 +321,11 @@ func generate(root string) ([]generatedFile, error) {
 		return nil, err
 	}
 	fragment := macDocumentTypesFragment{}
-	for _, doc := range p.Associations.DocumentTypes {
+	allDocs := make([]documentTypeSpec, 0, len(p.Associations.DocumentTypes)+len(p.Associations.RuntimeDocumentTypes)+len(p.Associations.SharedDocumentTypes))
+	allDocs = append(allDocs, p.Associations.DocumentTypes...)
+	allDocs = append(allDocs, p.Associations.RuntimeDocumentTypes...)
+	allDocs = append(allDocs, p.Associations.SharedDocumentTypes...)
+	for _, doc := range allDocs {
 		item := macDocumentType{CFBundleTypeName: doc.DocumentTypeName, CFBundleTypeRole: doc.Role, LSHandlerRank: doc.HandlerRank}
 		if doc.UTI != "" {
 			item.LSItemContentTypes = []string{doc.UTI}

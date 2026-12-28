@@ -169,7 +169,23 @@ func (e *Engine) runCreate(ctx context.Context, plan archive.OperationPlan, opts
 	if snapErr != nil {
 		return writeInterrupted(ctx, plan, snapErr)
 	}
-	defer cleanupSnapshot()
+	defer func() {
+		cerr := cleanupSnapshot()
+		if cerr == nil {
+			return
+		}
+		if err == nil {
+			err = &Error{Code: CodeIO, Stage: "verify", Path: finalPath, Message: "the private verification snapshot could not be removed", ExitCode: -1}
+			result = archive.RunResult{}
+			return
+		}
+		var ee *Error
+		if errors.As(err, &ee) && ee != nil && !strings.Contains(ee.Message, "verification snapshot") {
+			cp := *ee
+			cp.Message += "; verification snapshot cleanup failed"
+			err = &cp
+		}
+	}()
 	if digest.Size != entry.Size {
 		return archive.RunResult{}, verificationError("verify", finalPath, "the copied archive snapshot size differs from the staged archive")
 	}
@@ -201,7 +217,7 @@ func (e *Engine) runCreate(ctx context.Context, plan archive.OperationPlan, opts
 		test, readErr = reader.Test(batchCtx, src, progressEmitter(opts))
 	}()
 	if readErr != nil {
-		return writeInterrupted(ctx, plan, asEngineError(readErr, "verify"))
+		return writeInterrupted(ctx, plan, redactPrivatePath(asEngineError(readErr, "verify"), snapshotPath, finalPath))
 	}
 	spec := createdArchiveSpec{
 		Format: plan.Format, Expected: expected, Receipt: receipt.Counts,
@@ -210,6 +226,9 @@ func (e *Engine) runCreate(ctx context.Context, plan archive.OperationPlan, opts
 	}
 	if _, verr := verifyCreatedArchive(raw, test, spec); verr != nil {
 		return archive.RunResult{}, verr
+	}
+	if cverr := e.verifyCreatedContent(batchCtx, snapshotPath, raw, expected, finalPath); cverr != nil {
+		return writeInterrupted(ctx, plan, cverr)
 	}
 	// Bind what was verified back to the staged bytes that will be published.
 	afterSnap, hderr := digestPath(ctx, snapshotPath)
@@ -232,6 +251,9 @@ func (e *Engine) runCreate(ctx context.Context, plan archive.OperationPlan, opts
 	}
 	if afterEntry.Kind != safefs.OutputFile || afterEntry.Identity != entry.Identity || afterEntry.Size != entry.Size {
 		return archive.RunResult{}, verificationError("verify", finalPath, "the produced archive identity changed during verification")
+	}
+	if cerr := cleanupSnapshot(); cerr != nil {
+		return archive.RunResult{}, &Error{Code: CodeIO, Stage: "verify", Path: finalPath, Message: "the private verification snapshot could not be removed", ExitCode: -1}
 	}
 	if err := ctx.Err(); err != nil {
 		return writeInterrupted(ctx, plan, err)

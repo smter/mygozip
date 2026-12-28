@@ -768,3 +768,115 @@ func TestRunExtractUnverifiedFormatIsExplicitUnsupported(t *testing.T) {
 	}
 	publishAssertNoStaging(t, target)
 }
+
+func TestRunExtractTarContentBindingRejectsSameSizeTamper(t *testing.T) {
+	if !stagedWriteSupported() {
+		t.Skip("staged extraction is only implemented on macOS")
+	}
+	ctx := shortCtx(t)
+	tarPath := filepath.Join(t.TempDir(), "leading-markers.tar")
+	writePlannerTar(t, tarPath, []plannerTarEntry{
+		{name: "./hello.txt", data: "leading hello VR-TAR-MARKER-LEAD"},
+		{name: "./in/", dir: true},
+		{name: "./in/sub/", dir: true},
+		{name: "./in/sub/nested.txt", data: "nested VR-TAR-MARKER-NEST"},
+	})
+	cases := []struct{ name, needle, mode string }{
+		{"publish-hello", "VR-TAR-MARKER-LEAD", "publish"},
+		{"publish-nested", "VR-TAR-MARKER-NEST", "publish"},
+		{"private-verify-hello", "VR-TAR-MARKER-LEAD", "verify"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			target := t.TempDir()
+			verifyTmp := t.TempDir()
+			worker, moduleDir := publishContentTamperWorker(t, target, verifyTmp, "extract", tc.mode, tc.needle)
+			t.Setenv("TMPDIR", verifyTmp)
+			e := openPublishEngineAt(t, worker, moduleDir, publishWriteGates())
+			ref := publishRef(t, tarPath)
+			plan, err := e.Plan(ctx, archive.Request{Operation: archive.OperationExtract, Archive: &ref, TargetDir: target, Layout: archive.ExtractSmart})
+			if err != nil {
+				t.Fatalf("Plan: %v", err)
+			}
+			res, err := e.Run(ctx, plan, archive.RunOptions{})
+			if err == nil {
+				t.Fatalf("same-size tampered TAR was published: %+v", res)
+			}
+			if code, _ := ErrorCodeOf(err); code != CodeVerification {
+				t.Fatalf("code = %s, want VerificationFailed (%v)", code, err)
+			}
+			if strings.Contains(err.Error(), verifyTmp) || strings.Contains(err.Error(), "mygozip-verify-") {
+				t.Fatalf("error leaked the private verification path: %v", err)
+			}
+			if entries, _ := os.ReadDir(target); len(entries) != 0 {
+				t.Fatalf("tampered extract published entries: %v", entries)
+			}
+			publishAssertNoStaging(t, target)
+			publishAssertTempCleaned(t, verifyTmp)
+		})
+	}
+}
+
+func TestRunExtractTarBindsDirectoriesEmptyFilesAndLinks(t *testing.T) {
+	if !stagedWriteSupported() {
+		t.Skip("staged extraction is only implemented on macOS")
+	}
+	ctx := shortCtx(t)
+	tarPath := filepath.Join(t.TempDir(), "layout.tar")
+	writePlannerTar(t, tarPath, []plannerTarEntry{
+		{name: "./pkg", dir: true},
+		{name: "./pkg/empty.txt"},
+		{name: "./pkg/real.txt", data: "linked content VR-LINK"},
+		{name: "./pkg/link.txt", link: "real.txt"},
+	})
+	target := t.TempDir()
+	verifyTmp := t.TempDir()
+	t.Setenv("TMPDIR", verifyTmp)
+	e := openPublishEngine(t, publishWriteGates())
+	ref := publishRef(t, tarPath)
+	plan, err := e.Plan(ctx, archive.Request{Operation: archive.OperationExtract, Archive: &ref, TargetDir: target, Layout: archive.ExtractSmart})
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	res, err := e.Run(ctx, plan, archive.RunOptions{})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Status != archive.RunCompleted || res.Files != 3 || res.Directories != 1 || res.Bytes != int64(len("linked content VR-LINK")) {
+		t.Fatalf("result = %+v", res)
+	}
+	if strings.Contains(strings.Join(res.Artifacts, ","), verifyTmp) || strings.Contains(strings.Join(res.Artifacts, ","), "mygozip-verify-") {
+		t.Fatalf("artifacts leaked verification data: %v", res.Artifacts)
+	}
+	publishExpectExactEntries(t, target, "pkg")
+	if info, serr := os.Lstat(filepath.Join(target, "pkg", "empty.txt")); serr != nil || !info.Mode().IsRegular() || info.Size() != 0 {
+		t.Fatalf("empty.txt lstat = %v err=%v", info, serr)
+	}
+	if data, rerr := os.ReadFile(filepath.Join(target, "pkg", "real.txt")); rerr != nil || string(data) != "linked content VR-LINK" {
+		t.Fatalf("real.txt = %q err=%v", data, rerr)
+	}
+	if link, lerr := os.Readlink(filepath.Join(target, "pkg", "link.txt")); lerr != nil || link != "real.txt" {
+		t.Fatalf("link.txt = %q err=%v", link, lerr)
+	}
+	publishAssertNoStaging(t, target)
+	publishAssertTempCleaned(t, verifyTmp)
+}
+
+// publishExpectExactEntries fails when dir contains entries other than want.
+func publishExpectExactEntries(t *testing.T, dir string, want ...string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read %s: %v", dir, err)
+	}
+	got := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		got = append(got, entry.Name())
+	}
+	sort.Strings(got)
+	sortedWant := append([]string(nil), want...)
+	sort.Strings(sortedWant)
+	if strings.Join(got, "|") != strings.Join(sortedWant, "|") {
+		t.Fatalf("%s entries = %v, want %v", dir, got, sortedWant)
+	}
+}

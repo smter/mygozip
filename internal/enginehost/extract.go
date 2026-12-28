@@ -146,38 +146,24 @@ func (e *Engine) runExtract(ctx context.Context, plan archive.OperationPlan, opt
 		if err := ctx.Err(); err != nil {
 			return writeInterrupted(ctx, plan, err)
 		}
-		tree, err = listStagedTree(ctx, stage)
-		if err != nil {
-			return writeInterrupted(ctx, plan, err)
+		publishTree, _, lerr := listAndDigestStagedTree(ctx, stage)
+		if lerr != nil {
+			return writeInterrupted(ctx, plan, lerr)
 		}
-		for _, entry := range approved {
-			if entry.Kind != safefs.OutputFile {
-				continue
-			}
-			listed, ok := tree.Entries[entry.Path.String()]
-			if !ok {
-				continue
-			}
-			digest, derr := digestStagedFile(ctx, stage, entry.Path)
-			if derr != nil {
-				return writeInterrupted(ctx, plan, derr)
-			}
-			if listed.Size != digest.Size {
-				return archive.RunResult{}, verificationError("verify", entry.Path.String(), "the staged file size changed between listing and reading")
-			}
-			se := listed
-			se.Size = digest.Size
-			se.CRC32 = digest.CRC32
-			tree.Entries[entry.Path.String()] = se
-		}
-		bytes, needArchiveTest, verr := verifyExtractTree(approved, rawByIndex, tree)
+		tree = publishTree
+		bytes, verr := verifyExtractTree(approved, rawByIndex, tree)
 		if verr != nil {
 			return archive.RunResult{}, verr
 		}
-		if needArchiveTest {
-			if terr := e.verifySourceArchive(batchCtx, ref); terr != nil {
-				return writeInterrupted(ctx, plan, terr)
-			}
+		if cverr := e.verifyExtractContent(batchCtx, ref, approvedEntries, tree); cverr != nil {
+			return writeInterrupted(ctx, plan, cverr)
+		}
+		afterTree, _, aerr := listAndDigestStagedTree(ctx, stage)
+		if aerr != nil {
+			return writeInterrupted(ctx, plan, aerr)
+		}
+		if !sameStagedTrees(tree, afterTree) {
+			return archive.RunResult{}, verificationError("verify", "", "the staged output changed during content verification")
 		}
 		if err := ctx.Err(); err != nil {
 			return writeInterrupted(ctx, plan, err)
@@ -334,31 +320,6 @@ func openWriteTarget(plan archive.OperationPlan) (*safefs.Root, *Error) {
 		return nil, &Error{Code: CodeUnsafeTarget, Stage: "target", Path: plan.Target.Root, Message: "the target root can't be created as a real directory", ExitCode: -1}
 	}
 	return root, nil
-}
-
-// verifySourceArchive runs the real Core test over the source archive. It is
-// the trusted fallback for entries whose format carries no per-entry CRC (TAR):
-// sizes are compared per entry and the whole archive must test clean.
-func (e *Engine) verifySourceArchive(ctx context.Context, ref *archive.ArchiveRef) error {
-	path := ref.Path
-	if len(ref.Volumes) > 0 {
-		path = ref.Volumes[0]
-	}
-	src, err := NewFileSource(path)
-	if err != nil {
-		return &Error{Code: CodePlanStale, Stage: "run", Path: path, Message: "plan is stale: the archive source is no longer readable (SourceChanged); re-plan", ExitCode: -1}
-	}
-	res, terr := e.client.Test(ctx, src, nil)
-	if terr != nil {
-		if ee := asEngineError(terr, "verify"); ee.Code == CodeCancelled {
-			return ee
-		}
-		return asEngineError(terr, "verify")
-	}
-	if res.Failures != 0 || len(res.ItemFailures) != 0 {
-		return &Error{Code: CodeCorrupt, Stage: "verify", Path: path, Message: "the source archive failed the Core integrity verification before publication", ExitCode: -1}
-	}
-	return nil
 }
 
 func extractArtifacts(root string, leaves []mappingLeaf) []string {

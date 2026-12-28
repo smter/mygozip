@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 
 	"mygozip/internal/safefs"
 )
@@ -91,6 +92,103 @@ func listStagedTree(ctx context.Context, stage *safefs.Stage) (*stagedTree, erro
 	return tree, nil
 }
 
+// listAndDigestStagedTree enumerates a private stage and hashes every regular
+// file through the safe stage reader. The returned tree is the captured
+// content identity (size, CRC-32, SHA-256) of the bytes read at this moment;
+// callers compare that capture instead of re-reading a mutable stage later.
+func listAndDigestStagedTree(ctx context.Context, stage *safefs.Stage) (*stagedTree, int64, error) {
+	tree, lerr := listStagedTree(ctx, stage)
+	if lerr != nil {
+		return nil, 0, lerr
+	}
+	paths := make([]string, 0, tree.Files)
+	for path, entry := range tree.Entries {
+		if entry.Kind == safefs.OutputFile {
+			paths = append(paths, path)
+		}
+	}
+	sort.Strings(paths)
+	var total int64
+	for _, path := range paths {
+		rel, perr := safefs.ParseRelativePath(path)
+		if perr != nil {
+			return nil, 0, verificationError("verify", path, "the staged entry name is not a safe relative path")
+		}
+		digest, derr := digestStagedFile(ctx, stage, rel)
+		if derr != nil {
+			return nil, 0, derr
+		}
+		entry := tree.Entries[path]
+		if entry.Size != digest.Size {
+			return nil, 0, verificationError("verify", path, "the staged file size changed between listing and reading")
+		}
+		entry.CRC32 = digest.CRC32
+		entry.SHA256 = digest.SHA256
+		tree.Entries[path] = entry
+		total += digest.Size
+	}
+	return tree, total, nil
+}
+
+// privateVerifyRoot is a host-owned private directory used only to decode the
+// actual source or produced archive for content binding. It lives outside the
+// target root, has no publish mapping and is removed before any Commit.
+type privateVerifyRoot struct {
+	dir   string
+	root  *safefs.Root
+	stage *safefs.Stage
+}
+
+// openPrivateVerifyRoot creates a private 0700 temporary root and a staging
+// directory below it. The root is never derived from a user-supplied target.
+func openPrivateVerifyRoot() (*privateVerifyRoot, *Error) {
+	dir, derr := os.MkdirTemp("", "mygozip-verify-")
+	if derr != nil {
+		return nil, &Error{Code: CodeIO, Stage: "verify", Message: "can't create a private verification directory", ExitCode: -1}
+	}
+	root, oerr := safefs.OpenRoot(dir, safefs.RootOptions{})
+	if oerr != nil {
+		_ = os.RemoveAll(dir)
+		return nil, &Error{Code: CodeIO, Stage: "verify", Message: "can't open the private verification directory", ExitCode: -1}
+	}
+	stage, serr := root.Stage()
+	if serr != nil {
+		_ = root.Close()
+		_ = os.RemoveAll(dir)
+		return nil, &Error{Code: CodeIO, Stage: "verify", Message: "can't create a private verification staging directory", ExitCode: -1}
+	}
+	return &privateVerifyRoot{dir: dir, root: root, stage: stage}, nil
+}
+
+// cleanup removes the private verification stage and root. It is idempotent
+// and reports the first failure instead of claiming the private data is gone.
+func (p *privateVerifyRoot) cleanup() *Error {
+	if p == nil {
+		return nil
+	}
+	var first *Error
+	if p.root != nil && p.stage != nil {
+		if _, cerr := p.root.Cleanup(p.stage); cerr != nil {
+			first = &Error{Code: CodeIO, Stage: "verify", Message: "the private verification stage could not be removed", ExitCode: -1}
+			_ = p.stage.Close()
+		}
+		p.stage = nil
+	}
+	if p.root != nil {
+		if cerr := p.root.Close(); cerr != nil && first == nil {
+			first = &Error{Code: CodeIO, Stage: "verify", Message: "the private verification root handle could not be closed", ExitCode: -1}
+		}
+		p.root = nil
+	}
+	if p.dir != "" {
+		if rerr := os.RemoveAll(p.dir); rerr != nil && first == nil {
+			first = &Error{Code: CodeIO, Stage: "verify", Message: "the private verification directory could not be removed", ExitCode: -1}
+		}
+		p.dir = ""
+	}
+	return first
+}
+
 // digestStagedFile stream-reads one staged regular file through Stage.OpenRead
 // and returns its real size, CRC-32 and SHA-256.
 func digestStagedFile(ctx context.Context, stage *safefs.Stage, rel safefs.RelativePath) (stagedDigest, error) {
@@ -116,41 +214,42 @@ func digestStagedFile(ctx context.Context, stage *safefs.Stage, rel safefs.Relat
 // private 0700 temp snapshot file for the fresh reader client. It never exposes
 // the staging path or handle; the returned cleanup removes the snapshot. The
 // staged copy costs extra temporary disk space (no byte quota is claimed).
-func snapshotStagedArchive(ctx context.Context, stage *safefs.Stage, rel safefs.RelativePath) (string, func(), stagedDigest, error) {
+func snapshotStagedArchive(ctx context.Context, stage *safefs.Stage, rel safefs.RelativePath) (string, func() error, stagedDigest, error) {
+	noop := func() error { return nil }
 	if stage == nil {
-		return "", func() {}, stagedDigest{}, &Error{Code: CodeStageUnavailable, Stage: "verify", Message: "the staging handle is missing", ExitCode: -1}
+		return "", noop, stagedDigest{}, &Error{Code: CodeStageUnavailable, Stage: "verify", Message: "the staging handle is missing", ExitCode: -1}
 	}
 	f, err := stage.OpenRead(rel)
 	if err != nil {
-		return "", func() {}, stagedDigest{}, mapStageReadError(err, rel.String(), "open the staged archive")
+		return "", noop, stagedDigest{}, mapStageReadError(err, rel.String(), "open the staged archive")
 	}
 	defer f.Close()
 	wantSize := f.Size()
 	dir, derr := os.MkdirTemp("", "mygozip-verify-")
 	if derr != nil {
-		return "", func() {}, stagedDigest{}, &Error{Code: CodeIO, Stage: "verify", Message: "can't create a private verification snapshot directory", ExitCode: -1}
+		return "", noop, stagedDigest{}, &Error{Code: CodeIO, Stage: "verify", Message: "can't create a private verification snapshot directory", ExitCode: -1}
 	}
-	cleanup := func() { _ = os.RemoveAll(dir) }
+	cleanup := func() error { return os.RemoveAll(dir) }
 	dstPath := filepath.Join(dir, "archive")
 	dst, cerr := os.OpenFile(dstPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if cerr != nil {
-		cleanup()
-		return "", func() {}, stagedDigest{}, &Error{Code: CodeIO, Stage: "verify", Message: "can't create a private verification snapshot", ExitCode: -1}
+		_ = cleanup()
+		return "", noop, stagedDigest{}, &Error{Code: CodeIO, Stage: "verify", Message: "can't create a private verification snapshot", ExitCode: -1}
 	}
 	hCRC := crc32.NewIEEE()
 	hSHA := sha256.New()
 	buf := make([]byte, 64*1024)
 	var size int64
-	fail := func(msg string) (string, func(), stagedDigest, error) {
+	fail := func(msg string) (string, func() error, stagedDigest, error) {
 		_ = dst.Close()
-		cleanup()
-		return "", func() {}, stagedDigest{}, &Error{Code: CodeIO, Stage: "verify", Message: msg, ExitCode: -1}
+		_ = cleanup()
+		return "", noop, stagedDigest{}, &Error{Code: CodeIO, Stage: "verify", Message: msg, ExitCode: -1}
 	}
 	for {
 		if err := ctx.Err(); err != nil {
 			_ = dst.Close()
-			cleanup()
-			return "", func() {}, stagedDigest{}, err
+			_ = cleanup()
+			return "", noop, stagedDigest{}, err
 		}
 		n, rerr := f.Read(buf)
 		if n > 0 {
@@ -169,12 +268,12 @@ func snapshotStagedArchive(ctx context.Context, stage *safefs.Stage, rel safefs.
 		}
 	}
 	if err := dst.Close(); err != nil {
-		cleanup()
-		return "", func() {}, stagedDigest{}, &Error{Code: CodeIO, Stage: "verify", Message: "can't close the private verification snapshot", ExitCode: -1}
+		_ = cleanup()
+		return "", noop, stagedDigest{}, &Error{Code: CodeIO, Stage: "verify", Message: "can't close the private verification snapshot", ExitCode: -1}
 	}
 	if size != wantSize {
-		cleanup()
-		return "", func() {}, stagedDigest{}, verificationError("verify", rel.String(), "the staged archive size changed while it was copied")
+		_ = cleanup()
+		return "", noop, stagedDigest{}, verificationError("verify", rel.String(), "the staged archive size changed while it was copied")
 	}
 	return dstPath, cleanup, stagedDigest{Size: size, CRC32: hCRC.Sum32(), SHA256: hex.EncodeToString(hSHA.Sum(nil))}, nil
 }

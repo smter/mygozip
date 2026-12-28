@@ -4,11 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/crc32"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 
@@ -223,6 +222,7 @@ type stagedEntry struct {
 	Kind       safefs.OutputKind
 	Size       int64
 	CRC32      uint32
+	SHA256     string
 	LinkTarget string
 }
 
@@ -354,11 +354,12 @@ func applyExtractOverwrite(root *safefs.Root, rootPath string, policy archive.Ov
 }
 
 // verifyExtractTree checks the staged tree against the approved mapping and the
-// fresh source index. It verifies kinds, link targets, sizes and CRCs and
-// refuses unapproved or missing entries. needArchiveTest reports that at least
-// one file has no source CRC (TAR), so the caller must also run the real Core
-// archive test before publishing. It returns the summed regular-file bytes.
-func verifyExtractTree(approved []guardedEntry, raw map[uint32]rawItem, tree *stagedTree) (int64, bool, *Error) {
+// fresh source index. It verifies kinds, link targets, sizes and any source CRC
+// and refuses unapproved or missing entries. Source index metadata is an index
+// consistency check only: no content is trusted from it when the format carries
+// no CRC, and decoded-content binding is done separately against the actual
+// source. It returns the summed regular-file bytes.
+func verifyExtractTree(approved []guardedEntry, raw map[uint32]rawItem, tree *stagedTree) (int64, *Error) {
 	allowed := make(map[string]safefs.OutputKind, len(approved)*2)
 	for _, e := range approved {
 		allowed[e.Path.String()] = e.Kind
@@ -368,79 +369,77 @@ func verifyExtractTree(approved []guardedEntry, raw map[uint32]rawItem, tree *st
 		for i := 1; i < len(comps); i++ {
 			prefix := strings.Join(comps[:i], "/")
 			if kind, ok := allowed[prefix]; ok && kind != safefs.OutputDir {
-				return 0, false, verificationError("verify", e.Path.String(), "approved mapping uses a non-directory as a parent path")
+				return 0, verificationError("verify", e.Path.String(), "approved mapping uses a non-directory as a parent path")
 			}
 			allowed[prefix] = safefs.OutputDir
 		}
 	}
 	var bytes int64
-	needArchiveTest := false
 	expFiles, expLinks := 0, 0
 	for _, e := range approved {
 		path := e.Path.String()
 		item, ok := raw[e.Index]
 		if !ok {
-			return 0, false, verificationError("verify", path, "the source index has no approved item index")
+			return 0, verificationError("verify", path, "the source index has no approved item index")
 		}
 		staged, ok := tree.Entries[path]
 		if !ok {
-			return 0, false, verificationError("verify", path, "the approved output is missing from the staging tree")
+			return 0, verificationError("verify", path, "the approved output is missing from the staging tree")
 		}
 		switch e.Kind {
 		case safefs.OutputDir:
 			if !item.IsDirectory || item.LinkTarget != "" {
-				return 0, false, verificationError("verify", path, "the source index item is not a plain directory")
+				return 0, verificationError("verify", path, "the source index item is not a plain directory")
 			}
 			if staged.Kind != safefs.OutputDir {
-				return 0, false, verificationError("verify", path, "the staged entry is not a directory")
+				return 0, verificationError("verify", path, "the staged entry is not a directory")
 			}
 		case safefs.OutputSymlink:
 			if item.IsDirectory || item.LinkTarget == "" || item.LinkTarget != e.LinkTarget {
-				return 0, false, verificationError("verify", path, "the source index link target differs from the approved link")
+				return 0, verificationError("verify", path, "the source index link target differs from the approved link")
 			}
 			if staged.Kind != safefs.OutputSymlink || staged.LinkTarget != e.LinkTarget {
-				return 0, false, verificationError("verify", path, "the staged symbolic link target does not match the approved link")
+				return 0, verificationError("verify", path, "the staged symbolic link target does not match the approved link")
 			}
 			expLinks++
 		case safefs.OutputFile:
 			if item.IsDirectory || item.LinkTarget != "" {
-				return 0, false, verificationError("verify", path, "the source index item is not a regular file")
+				return 0, verificationError("verify", path, "the source index item is not a regular file")
 			}
 			if staged.Kind != safefs.OutputFile {
-				return 0, false, verificationError("verify", path, "the staged entry is not a regular file")
+				return 0, verificationError("verify", path, "the staged entry is not a regular file")
 			}
 			if item.HasSize && staged.Size != int64(item.Size) {
-				return 0, false, verificationError("verify", path, fmt.Sprintf("staged size %d differs from the source index size %d", staged.Size, item.Size))
+				return 0, verificationError("verify", path, fmt.Sprintf("staged size %d differs from the source index size %d", staged.Size, item.Size))
 			}
 			if item.HasCRC {
 				if staged.CRC32 != item.CRC {
-					return 0, false, verificationError("verify", path, fmt.Sprintf("staged CRC-32 %08x differs from the source index CRC %08x", staged.CRC32, item.CRC))
+					return 0, verificationError("verify", path, fmt.Sprintf("staged CRC-32 %08x differs from the source index CRC %08x", staged.CRC32, item.CRC))
 				}
 			} else {
-				needArchiveTest = true
 				if !item.HasSize {
-					return 0, false, verificationError("verify", path, "the source index exposes neither size nor CRC for this file; the staged content can't be verified")
+					return 0, verificationError("verify", path, "the source index exposes neither size nor CRC for this file; the staged content can't be verified")
 				}
 			}
 			bytes += staged.Size
 			expFiles++
 		default:
-			return 0, false, verificationError("verify", path, "the approved mapping has an unsupported output kind")
+			return 0, verificationError("verify", path, "the approved mapping has an unsupported output kind")
 		}
 	}
 	for path, staged := range tree.Entries {
 		kind, ok := allowed[path]
 		if !ok {
-			return 0, false, verificationError("verify", path, "the staging tree contains an unapproved entry")
+			return 0, verificationError("verify", path, "the staging tree contains an unapproved entry")
 		}
 		if kind != staged.Kind {
-			return 0, false, verificationError("verify", path, "the staged entry kind differs from the approved mapping")
+			return 0, verificationError("verify", path, "the staged entry kind differs from the approved mapping")
 		}
 	}
 	if tree.Files != expFiles || tree.Links != expLinks {
-		return 0, false, verificationError("verify", "", fmt.Sprintf("the staging tree has %d files and %d links, want %d and %d", tree.Files, tree.Links, expFiles, expLinks))
+		return 0, verificationError("verify", "", fmt.Sprintf("the staging tree has %d files and %d links, want %d and %d", tree.Files, tree.Links, expFiles, expLinks))
 	}
-	return bytes, needArchiveTest, nil
+	return bytes, nil
 }
 
 // expectedCreateEntry is one entry of the tree the host derives from the real
@@ -450,6 +449,7 @@ type expectedCreateEntry struct {
 	Directory  bool
 	Size       int64
 	CRC32      uint32
+	SHA256     string
 	LinkTarget string
 }
 
@@ -466,26 +466,26 @@ func buildExpectedCreateTree(ctx context.Context, inputs []string) (map[string]e
 		if linfo.Mode()&os.ModeSymlink != 0 {
 			return nil, &Error{Code: CodeUnsupported, Stage: "verify", Path: input, Message: "creating an archive from a symbolic-link input is not verified in this build", ExitCode: -1}
 		}
-		info, err := os.Stat(input)
-		if err != nil {
-			return nil, &Error{Code: CodePlanStale, Stage: "run", Path: input, Message: "plan is stale: a create input changed or disappeared (SourceChanged); re-plan", ExitCode: -1}
-		}
 		base := filepath.Base(input)
 		switch {
-		case info.Mode().IsRegular():
-			size, sum, herr := hashInputFile(ctx, input)
+		case linfo.Mode().IsRegular():
+			digest, herr := hashInputFile(ctx, input, linfo)
 			if herr != nil {
 				return nil, herr
 			}
-			if aerr := addExpectedCreateEntry(out, base, false, size, sum, ""); aerr != nil {
+			if aerr := addExpectedCreateEntry(out, base, false, digest, ""); aerr != nil {
 				return nil, aerr
 			}
-		case info.IsDir():
-			if aerr := addExpectedCreateEntry(out, base, true, 0, 0, ""); aerr != nil {
+		case linfo.IsDir():
+			if aerr := addExpectedCreateEntry(out, base, true, stagedDigest{}, ""); aerr != nil {
 				return nil, aerr
 			}
 			if werr := walkCreateInput(ctx, out, input, base); werr != nil {
 				return nil, werr
+			}
+			after, aerr := os.Lstat(input)
+			if aerr != nil || after.Mode()&os.ModeSymlink != 0 || !after.IsDir() || !os.SameFile(linfo, after) || !after.ModTime().Equal(linfo.ModTime()) {
+				return nil, &Error{Code: CodePlanStale, Stage: "run", Path: input, Message: "plan is stale: a create input directory changed while it was read (SourceChanged); re-plan", ExitCode: -1}
 			}
 		default:
 			return nil, &Error{Code: CodeUnsupported, Stage: "verify", Path: input, Message: "creating an archive from this input kind is not verified in this build", ExitCode: -1}
@@ -494,14 +494,14 @@ func buildExpectedCreateTree(ctx context.Context, inputs []string) (map[string]e
 	return out, nil
 }
 
-func addExpectedCreateEntry(out map[string]expectedCreateEntry, path string, directory bool, size int64, sum uint32, linkTarget string) *Error {
+func addExpectedCreateEntry(out map[string]expectedCreateEntry, path string, directory bool, digest stagedDigest, linkTarget string) *Error {
 	if _, dup := out[path]; dup {
 		return &Error{Code: CodePathConflict, Stage: "verify", Path: path, Message: "two create inputs map to the same archive path", ExitCode: -1}
 	}
 	if _, err := safefs.ParseRelativePath(path); err != nil {
 		return &Error{Code: CodeUnsupported, Stage: "verify", Path: path, Message: "an input name is not an archivable safe relative path in this build", ExitCode: -1}
 	}
-	out[path] = expectedCreateEntry{Path: path, Directory: directory, Size: size, CRC32: sum, LinkTarget: linkTarget}
+	out[path] = expectedCreateEntry{Path: path, Directory: directory, Size: digest.Size, CRC32: digest.CRC32, SHA256: digest.SHA256, LinkTarget: linkTarget}
 	return nil
 }
 
@@ -525,7 +525,7 @@ func walkCreateInput(ctx context.Context, out map[string]expectedCreateEntry, ro
 			return &Error{Code: CodeUnsupported, Stage: "verify", Path: p, Message: "creating an archive from symbolic-link inputs is not verified in this build", ExitCode: -1}
 		}
 		if d.IsDir() {
-			if aerr := addExpectedCreateEntry(out, arcPath, true, 0, 0, ""); aerr != nil {
+			if aerr := addExpectedCreateEntry(out, arcPath, true, stagedDigest{}, ""); aerr != nil {
 				return aerr
 			}
 			return nil
@@ -537,14 +537,11 @@ func walkCreateInput(ctx context.Context, out map[string]expectedCreateEntry, ro
 		if ierr != nil {
 			return ierr
 		}
-		size, sum, herr := hashInputFile(ctx, p)
+		digest, herr := hashInputFile(ctx, p, finfo)
 		if herr != nil {
 			return herr
 		}
-		if finfo.Size() != size {
-			return &Error{Code: CodePlanStale, Stage: "run", Path: p, Message: "plan is stale: a create input changed while it was read (SourceChanged); re-plan", ExitCode: -1}
-		}
-		if aerr := addExpectedCreateEntry(out, arcPath, false, size, sum, ""); aerr != nil {
+		if aerr := addExpectedCreateEntry(out, arcPath, false, digest, ""); aerr != nil {
 			return aerr
 		}
 		return nil
@@ -564,35 +561,49 @@ func walkCreateInput(ctx context.Context, out map[string]expectedCreateEntry, ro
 	return &Error{Code: CodeIO, Stage: "run", Path: root, Message: "can't read a create input", ExitCode: -1}
 }
 
-func hashInputFile(ctx context.Context, path string) (int64, uint32, *Error) {
+// hashInputFile reads one real regular create input without following a final
+// symlink and returns its content digest. The input is checked by identity,
+// size and modification time before opening, on the opened handle, after the
+// read and again through Lstat, so a substitution or in-place change while it
+// is hashed is rejected as a stale plan instead of binding the wrong bytes.
+func hashInputFile(ctx context.Context, path string, expected os.FileInfo) (stagedDigest, *Error) {
+	changed := func() *Error {
+		return &Error{Code: CodePlanStale, Stage: "run", Path: path, Message: "plan is stale: a create input changed while it was read (SourceChanged); re-plan", ExitCode: -1}
+	}
+	if expected == nil || expected.Mode()&os.ModeSymlink != 0 || !expected.Mode().IsRegular() {
+		return stagedDigest{}, changed()
+	}
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, 0, &Error{Code: CodeIO, Stage: "run", Path: path, Message: "can't open a create input for verification", ExitCode: -1}
+		return stagedDigest{}, changed()
 	}
 	defer f.Close()
-	h := crc32.NewIEEE()
-	buf := make([]byte, 64*1024)
-	var total int64
-	for {
-		if err := ctx.Err(); err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				return 0, 0, &Error{Code: CodeTimeout, Stage: "run", Path: path, Message: "input verification timed out", ExitCode: -1}
-			}
-			return 0, 0, contextError("run", path, err)
-		}
-		n, rerr := f.Read(buf)
-		if n > 0 {
-			h.Write(buf[:n])
-			total += int64(n)
-		}
-		if rerr == io.EOF {
-			break
-		}
-		if rerr != nil {
-			return 0, 0, &Error{Code: CodeIO, Stage: "run", Path: path, Message: "can't read a create input for verification", ExitCode: -1}
-		}
+	opened, serr := f.Stat()
+	if serr != nil || !opened.Mode().IsRegular() || !os.SameFile(expected, opened) || opened.Size() != expected.Size() || !opened.ModTime().Equal(expected.ModTime()) {
+		return stagedDigest{}, changed()
 	}
-	return total, h.Sum32(), nil
+	digest, derr := digestReader(ctx, f, "a create input")
+	if derr != nil {
+		if errors.Is(derr, context.DeadlineExceeded) {
+			return stagedDigest{}, &Error{Code: CodeTimeout, Stage: "run", Path: path, Message: "input verification timed out", ExitCode: -1}
+		}
+		if errors.Is(derr, context.Canceled) {
+			return stagedDigest{}, contextError("run", path, derr)
+		}
+		return stagedDigest{}, &Error{Code: CodeIO, Stage: "run", Path: path, Message: "can't read a create input for verification", ExitCode: -1}
+	}
+	after, aerr := f.Stat()
+	if aerr != nil || !os.SameFile(opened, after) || after.Size() != opened.Size() || !after.ModTime().Equal(opened.ModTime()) {
+		return stagedDigest{}, changed()
+	}
+	post, perr := os.Lstat(path)
+	if perr != nil || post.Mode()&os.ModeSymlink != 0 || !os.SameFile(expected, post) || post.Size() != expected.Size() || !post.ModTime().Equal(expected.ModTime()) {
+		return stagedDigest{}, changed()
+	}
+	if digest.Size != expected.Size() {
+		return stagedDigest{}, changed()
+	}
+	return digest, nil
 }
 
 // verificationMethodCodec parses a worker item method including encryption
@@ -726,7 +737,309 @@ func verifyCreatedArchive(raw rawListing, test TestResult, spec createdArchiveSp
 // walkResultChecks binds the real staged tree read before verification to the
 // tree read after it, so the published bytes are the verified bytes.
 func sameStagedFile(a, b stagedEntry) bool {
-	return a.Path == b.Path && a.Kind == b.Kind && a.Size == b.Size && a.CRC32 == b.CRC32 && a.LinkTarget == b.LinkTarget
+	return a.Path == b.Path && a.Kind == b.Kind && a.Size == b.Size && a.CRC32 == b.CRC32 && a.SHA256 == b.SHA256 && a.LinkTarget == b.LinkTarget
+}
+
+// sameStagedTrees reports whether two captured trees have the same entries and
+// the same content identity for every entry.
+func sameStagedTrees(a, b *stagedTree) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.Files != b.Files || a.Links != b.Links || a.Dirs != b.Dirs || len(a.Entries) != len(b.Entries) {
+		return false
+	}
+	for path, ea := range a.Entries {
+		eb, ok := b.Entries[path]
+		if !ok || !sameStagedFile(ea, eb) {
+			return false
+		}
+	}
+	return true
+}
+
+// approvedEntriesFromRaw converts a fresh produced-archive index into the
+// approved map used to decode it into a private verification stage. Paths must
+// already be safe relative paths; unsafe entries fail closed.
+func approvedEntriesFromRaw(raw rawListing) ([]ApprovedEntry, *Error) {
+	entries := make([]ApprovedEntry, 0, len(raw.Items))
+	for _, item := range raw.Items {
+		rel, err := safefs.ParseRelativePath(item.Path)
+		if err != nil {
+			return nil, verificationError("verify", item.Path, "the produced archive entry path is not a safe relative path")
+		}
+		kind := safefs.OutputFile
+		switch {
+		case item.IsDirectory:
+			kind = safefs.OutputDir
+		case item.LinkTarget != "":
+			kind = safefs.OutputSymlink
+		}
+		entries = append(entries, ApprovedEntry{Index: item.Index, Path: rel, Kind: kind, LinkTarget: item.LinkTarget})
+	}
+	return entries, nil
+}
+
+// checkVerificationExtractReceipt requires the private decode to report clean
+// closed counts matching the approved map.
+func checkVerificationExtractReceipt(receipt *StageReceipt, stageID safefs.FileIdentity, entries []ApprovedEntry) *Error {
+	exp := expectedStageCounts(entries)
+	if !exp.valid || receipt.Operation != "extractApproved" || receipt.StageIdentity != stageID ||
+		receipt.Counts.Failures != 0 || receipt.Counts.Files != exp.files+exp.symlinks ||
+		receipt.Counts.Folders != exp.folders || receipt.ApprovedItems != exp.total ||
+		receipt.ApprovedFiles != exp.files || receipt.ApprovedFolders != exp.folders ||
+		receipt.ApprovedSymlinks != exp.symlinks {
+		return verificationError("verify", "", "the private verification decode receipt does not match the approved map")
+	}
+	return nil
+}
+
+// decodeToPrivateStage decodes the given entries from the real source into a
+// private staging root outside the target and returns the content tree read
+// from that decode. It is the anchor for content binding: hashes come from
+// decoding the actual source or produced archive, never from the stage that
+// may be published. The private root is removed before this returns, and a
+// cleanup failure is reported rather than hidden.
+func (e *Engine) decodeToPrivateStage(ctx context.Context, src FileSource, entries []ApprovedEntry) (tree *stagedTree, err error) {
+	pv, oerr := openPrivateVerifyRoot()
+	if oerr != nil {
+		return nil, oerr
+	}
+	defer func() {
+		if cerr := pv.cleanup(); cerr != nil {
+			if err == nil {
+				err = cerr
+			} else if ee, ok := err.(*Error); ok {
+				cp := *ee
+				cp.Message += "; private verification cleanup failed"
+				err = &cp
+			}
+		}
+	}()
+	writer, werr := e.startStageWriter(ctx, pv.stage)
+	if werr != nil {
+		return nil, werr
+	}
+	var sres StageResult
+	var opErr error
+	func() {
+		defer writer.Close()
+		sres, opErr = writer.ExtractApproved(ctx, ExtractApprovedInput{
+			Source: src, StageIdentifier: pv.stage.Identity(), Map: entries,
+		}, nil)
+	}()
+	if opErr != nil {
+		if errors.Is(opErr, context.Canceled) || errors.Is(opErr, context.DeadlineExceeded) {
+			return nil, contextError("verify", "", opErr)
+		}
+		return nil, asEngineError(opErr, "verify")
+	}
+	if sres.Outcome != StageOutcomeSuccess || sres.Receipt == nil {
+		return nil, verificationError("verify", "", "the private verification decode did not produce a success receipt")
+	}
+	if rerr := checkVerificationExtractReceipt(sres.Receipt, pv.stage.Identity(), entries); rerr != nil {
+		return nil, rerr
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, cerr
+	}
+	decoded, _, lerr := listAndDigestStagedTree(ctx, pv.stage)
+	if lerr != nil {
+		return nil, lerr
+	}
+	if cerr := pv.cleanup(); cerr != nil {
+		return nil, cerr
+	}
+	return decoded, nil
+}
+
+// compareDecodedEntry compares one decoded entry against another captured
+// entry. Only captured metadata and hashes are read; links are never followed.
+func compareDecodedEntry(path string, origin string, want, got stagedEntry) *Error {
+	if want.Kind != got.Kind {
+		return verificationError("verify", path, fmt.Sprintf("the staged entry kind differs from the decoded %s entry", origin))
+	}
+	switch want.Kind {
+	case safefs.OutputDir:
+		return nil
+	case safefs.OutputSymlink:
+		if want.LinkTarget != got.LinkTarget {
+			return verificationError("verify", path, "the staged symbolic link target differs from the decoded source link")
+		}
+		return nil
+	case safefs.OutputFile:
+		if want.Size != got.Size {
+			return verificationError("verify", path, fmt.Sprintf("the staged size %d differs from the decoded content size %d", got.Size, want.Size))
+		}
+		if want.SHA256 == "" || got.SHA256 == "" || want.SHA256 != got.SHA256 {
+			return verificationError("verify", path, "the staged content does not match the decoded content")
+		}
+		return nil
+	default:
+		return verificationError("verify", path, "the decoded entry has an unsupported kind")
+	}
+}
+
+// compareDecodedExtract requires the captured staged output to equal the fresh
+// decode of the actual source archive.
+func compareDecodedExtract(decoded, publish *stagedTree) *Error {
+	if decoded == nil || publish == nil {
+		return verificationError("verify", "", "the source decode or the staged output is missing")
+	}
+	if decoded.Files != publish.Files || decoded.Links != publish.Links || decoded.Dirs != publish.Dirs || len(decoded.Entries) != len(publish.Entries) {
+		return verificationError("verify", "", fmt.Sprintf("the staged output tree (%d files, %d links, %d directories) does not match the decoded source tree (%d files, %d links, %d directories)", publish.Files, publish.Links, publish.Dirs, decoded.Files, decoded.Links, decoded.Dirs))
+	}
+	paths := make([]string, 0, len(decoded.Entries))
+	for path := range decoded.Entries {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		want := decoded.Entries[path]
+		got, ok := publish.Entries[path]
+		if !ok {
+			return verificationError("verify", path, "the staged output is missing an entry decoded from the source")
+		}
+		if err := compareDecodedEntry(path, "source", want, got); err != nil {
+			return err
+		}
+	}
+	for path := range publish.Entries {
+		if _, ok := decoded.Entries[path]; !ok {
+			return verificationError("verify", path, "the staged output contains an entry absent from the decoded source")
+		}
+	}
+	return nil
+}
+
+// verifyExtractContent decodes the approved entries from the actual source
+// archive into a private verification stage and requires the captured publish
+// stage to match that decode by kind, link target, size and SHA-256. Entries
+// without a per-entry CRC get the same content binding as any other entry.
+func (e *Engine) verifyExtractContent(ctx context.Context, ref *archive.ArchiveRef, entries []ApprovedEntry, publish *stagedTree) error {
+	sourcePath := ref.Path
+	if len(ref.Volumes) > 0 {
+		sourcePath = ref.Volumes[0]
+	}
+	src, ferr := NewFileSource(sourcePath)
+	if ferr != nil {
+		return &Error{Code: CodePlanStale, Stage: "run", Path: sourcePath, Message: "plan is stale: the archive source is no longer readable (SourceChanged); re-plan", ExitCode: -1}
+	}
+	decoded, derr := e.decodeToPrivateStage(ctx, src, entries)
+	if derr != nil {
+		return derr
+	}
+	if verr := compareDecodedExtract(decoded, publish); verr != nil {
+		return verr
+	}
+	return nil
+}
+
+// compareCreatedContent requires the decoded produced archive to equal the
+// input tree hashed from the real input files. Directory kinds, file sizes and
+// SHA-256 values all have to match; the expected hashes never come from the
+// archive snapshot.
+func compareCreatedContent(expected map[string]expectedCreateEntry, decoded *stagedTree) *Error {
+	if decoded == nil {
+		return verificationError("verify", "", "the produced archive could not be decoded for content verification")
+	}
+	if decoded.Links != 0 {
+		return verificationError("verify", "", "the produced archive decoded symbolic links although create does not accept link inputs")
+	}
+	paths := make([]string, 0, len(expected))
+	for path := range expected {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	wantFiles, wantDirs := 0, 0
+	for _, path := range paths {
+		exp := expected[path]
+		got, ok := decoded.Entries[path]
+		if !ok {
+			return verificationError("verify", path, "the produced archive is missing an entry from the input tree")
+		}
+		if exp.Directory {
+			wantDirs++
+			if got.Kind != safefs.OutputDir {
+				return verificationError("verify", path, "the decoded archive entry kind differs from the input directory")
+			}
+			continue
+		}
+		wantFiles++
+		if got.Kind != safefs.OutputFile {
+			return verificationError("verify", path, "the decoded archive entry kind differs from the input file")
+		}
+		if got.Size != exp.Size {
+			return verificationError("verify", path, fmt.Sprintf("the decoded archive size %d differs from the input size %d", got.Size, exp.Size))
+		}
+		if exp.SHA256 == "" || got.SHA256 == "" || got.SHA256 != exp.SHA256 {
+			return verificationError("verify", path, "the decoded archive content does not match the input content")
+		}
+	}
+	for path := range decoded.Entries {
+		if _, ok := expected[path]; !ok {
+			return verificationError("verify", path, "the produced archive decoded an entry that is not in the input tree")
+		}
+	}
+	if decoded.Files != wantFiles || decoded.Dirs != wantDirs || decoded.Links != 0 {
+		return verificationError("verify", "", fmt.Sprintf("the decoded archive tree (%d files, %d directories) does not match the input tree (%d files, %d directories)", decoded.Files, decoded.Dirs, wantFiles, wantDirs))
+	}
+	return nil
+}
+
+// verifyCreatedContent decodes the produced archive from the private snapshot
+// into a private verification stage and requires the decoded entries to equal
+// the actual input tree. The expected hashes come from the real input files,
+// not from the archive snapshot.
+func (e *Engine) verifyCreatedContent(ctx context.Context, snapshotPath string, raw rawListing, expected map[string]expectedCreateEntry, finalPath string) error {
+	entries, eerr := approvedEntriesFromRaw(raw)
+	if eerr != nil {
+		return eerr
+	}
+	if len(entries) == 0 {
+		return verificationError("verify", finalPath, "the produced archive has no entries to verify")
+	}
+	src, ferr := NewFileSource(snapshotPath)
+	if ferr != nil {
+		return redactPrivatePath(&Error{Code: CodeIO, Stage: "verify", Path: finalPath, Message: "the private verification snapshot is unavailable", ExitCode: -1}, snapshotPath, finalPath)
+	}
+	decoded, derr := e.decodeToPrivateStage(ctx, src, entries)
+	if derr != nil {
+		return redactPrivatePath(derr, snapshotPath, finalPath)
+	}
+	if verr := compareCreatedContent(expected, decoded); verr != nil {
+		return verr
+	}
+	return nil
+}
+
+// redactPrivatePath rewrites an error that may name the private verification
+// snapshot so callers and logs only see the public target path. The snapshot
+// path and its directory must never be exposed outside the host.
+func redactPrivatePath(err error, privatePath, publicPath string) error {
+	if err == nil || privatePath == "" {
+		return err
+	}
+	privateDir := filepath.Dir(privatePath)
+	var ee *Error
+	if !errors.As(err, &ee) || ee == nil {
+		text := err.Error()
+		if privateDir != "" && (strings.Contains(text, privatePath) || strings.Contains(text, privateDir)) {
+			return &Error{Code: CodeIO, Stage: "verify", Path: publicPath, Message: "the private verification failed", ExitCode: -1}
+		}
+		return err
+	}
+	cp := *ee
+	if cp.Path == privatePath || (privateDir != "" && strings.HasPrefix(cp.Path, privateDir+string(filepath.Separator))) {
+		cp.Path = publicPath
+	}
+	if cp.Message != "" {
+		cp.Message = strings.ReplaceAll(cp.Message, privatePath, publicPath)
+		if privateDir != "" {
+			cp.Message = strings.ReplaceAll(cp.Message, privateDir, filepath.Dir(publicPath))
+		}
+	}
+	return &cp
 }
 
 // cleanupStage removes the private staging directory through the owning root.

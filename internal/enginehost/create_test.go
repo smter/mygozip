@@ -1,9 +1,12 @@
 package enginehost
 
 import (
+	"bytes"
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -661,4 +664,314 @@ func TestRunCreateUnverifiedFormatIsExplicitUnsupported(t *testing.T) {
 		t.Fatalf("unverified format wrote entries: %v", entries)
 	}
 	publishAssertNoStaging(t, target)
+}
+
+// publishAssertTempCleaned fails when private verification data was left in the
+// isolated TMPDIR after a Run.
+func publishAssertTempCleaned(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read verification temp dir: %v", err)
+	}
+	if len(entries) != 0 {
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		t.Fatalf("verification temp dir not cleaned: %v", names)
+	}
+}
+
+// publishContentTamperWorker wraps the real worker with a Python proxy that
+// flips one same-size data byte after a successful staged write. mode
+// "publish" mutates the target staging tree; mode "verify" mutates only the
+// private verification stage created under verifyTmp. op selects the staged
+// operation and needle selects the byte to flip (empty flips the middle byte).
+func publishContentTamperWorker(t *testing.T, target, verifyTmp, op, mode, needle string) (workerPath, moduleDir string) {
+	t.Helper()
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 is required for the tamper proxy fixture")
+	}
+	code := strings.Join([]string{
+		"import sys, os, json, struct, subprocess, glob, threading",
+		"REAL = __REAL__",
+		"TARGET = __TARGET__",
+		"VERIFY_TMP = __VERIFY_TMP__",
+		"OP = __OP__",
+		"MODE = __MODE__",
+		"NEEDLE = __NEEDLE__",
+		"child = subprocess.Popen([REAL] + sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, pass_fds=(3,))",
+		"last = {'type': ''}",
+		"def read_frame(stream):",
+		"    hdr = stream.read(4)",
+		"    if len(hdr) < 4:",
+		"        return None",
+		"    n = struct.unpack('>I', hdr)[0]",
+		"    data = stream.read(n)",
+		"    if len(data) < n:",
+		"        return None",
+		"    return data",
+		"def write_frame(stream, data):",
+		"    stream.write(struct.pack('>I', len(data)) + data)",
+		"    stream.flush()",
+		"def pump_in():",
+		"    while True:",
+		"        data = read_frame(sys.stdin.buffer)",
+		"        if data is None:",
+		"            break",
+		"        try:",
+		"            last['type'] = json.loads(data.decode('utf-8')).get('type', '')",
+		"        except Exception:",
+		"            pass",
+		"        write_frame(child.stdin, data)",
+		"    try:",
+		"        child.stdin.close()",
+		"    except Exception:",
+		"        pass",
+		"threading.Thread(target=pump_in, daemon=True).start()",
+		"def files_under(stages):",
+		"    out = []",
+		"    for stage in sorted(stages):",
+		"        for root, _dirs, names in os.walk(stage):",
+		"            for name in names:",
+		"                p = os.path.join(root, name)",
+		"                if os.path.isfile(p) and not os.path.islink(p):",
+		"                    out.append(p)",
+		"    return sorted(out)",
+		"def flip(path):",
+		"    with open(path, 'r+b') as f:",
+		"        data = f.read()",
+		"        if NEEDLE:",
+		"            i = data.find(NEEDLE.encode('utf-8'))",
+		"            if i < 0:",
+		"                return False",
+		"            pos = i",
+		"        else:",
+		"            if not data:",
+		"                return False",
+		"            pos = len(data) // 2",
+		"        data = bytearray(data)",
+		"        data[pos] ^= 0x20",
+		"        f.seek(0)",
+		"        f.write(data)",
+		"        f.truncate()",
+		"        return True",
+		"def mutate_target():",
+		"    for p in files_under(glob.glob(os.path.join(TARGET, '.mygozip-staging-*'))):",
+		"        if flip(p):",
+		"            return",
+		"def mutate_verify():",
+		"    for p in files_under(glob.glob(os.path.join(VERIFY_TMP, 'mygozip-verify-*', '.mygozip-staging-*'))):",
+		"        if flip(p):",
+		"            return",
+		"want = 'extractApproved' if OP == 'extract' else 'createToStage'",
+		"while True:",
+		"    data = read_frame(child.stdout)",
+		"    if data is None:",
+		"        break",
+		"    try:",
+		"        msg = json.loads(data.decode('utf-8'))",
+		"    except Exception:",
+		"        msg = {}",
+		"    if msg.get('type') == 'done' and msg.get('status') == 'ok':",
+		"        if MODE == 'publish' and last['type'] == want:",
+		"            mutate_target()",
+		"        elif MODE == 'verify' and last['type'] == 'extractApproved' and glob.glob(os.path.join(VERIFY_TMP, 'mygozip-verify-*')):",
+		"            mutate_verify()",
+		"    write_frame(sys.stdout.buffer, data)",
+		"rc = child.wait()",
+		"sys.exit(rc)",
+		"",
+	}, "\n")
+	code = strings.Replace(code, "__REAL__", strconv.Quote("REALPLACEHOLDER"), 1)
+	code = strings.Replace(code, "__TARGET__", strconv.Quote(target), 1)
+	code = strings.Replace(code, "__VERIFY_TMP__", strconv.Quote(verifyTmp), 1)
+	code = strings.Replace(code, "__OP__", strconv.Quote(op), 1)
+	code = strings.Replace(code, "__MODE__", strconv.Quote(mode), 1)
+	code = strings.Replace(code, "__NEEDLE__", strconv.Quote(needle), 1)
+	return publishCustomRuntime(t, func(realWorker string) string {
+		return "#!" + python + "\n" + strings.Replace(code, strconv.Quote("REALPLACEHOLDER"), strconv.Quote(realWorker), 1)
+	})
+}
+
+func TestRunCreateTarContentBindingRejectsSameSizeTamper(t *testing.T) {
+	if !stagedWriteSupported() {
+		t.Skip("staged creation is only implemented on macOS")
+	}
+	inDir := publishMarkerInputTree(t)
+	ctx := shortCtx(t)
+	cases := []struct{ name, needle string }{
+		{"readme", "VR-TAR-MARKER-ALPHA"},
+		{"large", "vr large compressible text line"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			target := t.TempDir()
+			verifyTmp := t.TempDir()
+			worker, moduleDir := publishContentTamperWorker(t, target, verifyTmp, "create", "publish", tc.needle)
+			t.Setenv("TMPDIR", verifyTmp)
+			e := openPublishEngineAt(t, worker, moduleDir, publishWriteGates())
+			plan, err := e.Plan(ctx, archive.Request{
+				Operation: archive.OperationCreate, Inputs: []string{inDir}, TargetDir: target, Format: archive.FormatTar,
+			})
+			if err != nil {
+				t.Fatalf("Plan: %v", err)
+			}
+			res, err := e.Run(ctx, plan, archive.RunOptions{})
+			if err == nil {
+				t.Fatalf("same-size tampered TAR was published: %+v", res)
+			}
+			if code, _ := ErrorCodeOf(err); code != CodeVerification {
+				t.Fatalf("code = %s, want VerificationFailed (%v)", code, err)
+			}
+			if strings.Contains(err.Error(), verifyTmp) || strings.Contains(err.Error(), "mygozip-verify-") {
+				t.Fatalf("error leaked the private verification path: %v", err)
+			}
+			if entries, _ := os.ReadDir(target); len(entries) != 0 {
+				t.Fatalf("tampered create published entries: %v", entries)
+			}
+			publishAssertNoStaging(t, target)
+			publishAssertTempCleaned(t, verifyTmp)
+		})
+	}
+}
+
+func TestRunCreatePrivateVerificationStageTamperIsRejected(t *testing.T) {
+	if !stagedWriteSupported() {
+		t.Skip("staged creation is only implemented on macOS")
+	}
+	inDir := publishMarkerInputTree(t)
+	ctx := shortCtx(t)
+	target := t.TempDir()
+	verifyTmp := t.TempDir()
+	worker, moduleDir := publishContentTamperWorker(t, target, verifyTmp, "create", "verify", "VR-TAR-MARKER-ALPHA")
+	t.Setenv("TMPDIR", verifyTmp)
+	e := openPublishEngineAt(t, worker, moduleDir, publishWriteGates())
+	plan, err := e.Plan(ctx, archive.Request{
+		Operation: archive.OperationCreate, Inputs: []string{inDir}, TargetDir: target, Format: archive.FormatTar,
+	})
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	res, err := e.Run(ctx, plan, archive.RunOptions{})
+	if err == nil {
+		t.Fatalf("tampered private verification stage was published: %+v", res)
+	}
+	if code, _ := ErrorCodeOf(err); code != CodeVerification {
+		t.Fatalf("code = %s, want VerificationFailed (%v)", code, err)
+	}
+	if strings.Contains(err.Error(), verifyTmp) || strings.Contains(err.Error(), "mygozip-verify-") {
+		t.Fatalf("error leaked the private verification path: %v", err)
+	}
+	if entries, _ := os.ReadDir(target); len(entries) != 0 {
+		t.Fatalf("tampered private verification published entries: %v", entries)
+	}
+	publishAssertNoStaging(t, target)
+	publishAssertTempCleaned(t, verifyTmp)
+}
+
+func TestRunCreateVerificationTempsAreCleanedAndEncryptedPromptOnce(t *testing.T) {
+	if !stagedWriteSupported() {
+		t.Skip("staged creation is only implemented on macOS")
+	}
+	fx := newPublishFixtures(t)
+	ctx := shortCtx(t)
+	target := t.TempDir()
+	verifyTmp := t.TempDir()
+	t.Setenv("TMPDIR", verifyTmp)
+	e := openPublishEngine(t, publishWriteGates())
+	plan, err := e.Plan(ctx, archive.Request{
+		Operation: archive.OperationCreate, Inputs: []string{fx.inDir}, TargetDir: target, Format: archive.Format7z,
+		Level: plannerMax(t), Encryption: archive.Encryption{Mode: archive.EncryptionAES256, EncryptHeaders: true},
+	})
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	var prompts atomic.Int32
+	pctx := WithPrompter(ctx, promptFunc(func(_ context.Context, _ Prompt) (Secret, error) {
+		prompts.Add(1)
+		return NewSecret([]byte(publishPassword)), nil
+	}))
+	res, err := e.Run(pctx, plan, archive.RunOptions{})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Status != archive.RunCompleted || prompts.Load() != 1 {
+		t.Fatalf("result = %+v prompts = %d, want completed with one prompt", res, prompts.Load())
+	}
+	if strings.Contains(strings.Join(res.Artifacts, ","), verifyTmp) || strings.Contains(strings.Join(res.Artifacts, ","), "mygozip-verify-") {
+		t.Fatalf("artifacts leaked verification data: %v", res.Artifacts)
+	}
+	entries, rerr := os.ReadDir(target)
+	if rerr != nil || len(entries) != 1 || entries[0].Name() != "in.7z" {
+		t.Fatalf("target entries = %v err=%v", entries, rerr)
+	}
+	publishAssertNoStaging(t, target)
+	publishAssertTempCleaned(t, verifyTmp)
+}
+
+func TestRunCreateSingleFileSymlinkInputIsRejected(t *testing.T) {
+	if !stagedWriteSupported() {
+		t.Skip("staged creation is only implemented on macOS")
+	}
+	fx := newPublishFixtures(t)
+	ctx := shortCtx(t)
+	dir := t.TempDir()
+	backup := filepath.Join(dir, "backup.txt")
+	publishCopy(t, filepath.Join(fx.src, "hello.txt"), backup)
+	input := filepath.Join(dir, "hello.txt")
+	if err := os.Link(backup, input); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+	target := t.TempDir()
+	e := openPublishEngine(t, publishWriteGates())
+	plan, err := e.Plan(ctx, archive.Request{
+		Operation: archive.OperationCreate, Inputs: []string{input}, TargetDir: target, Format: archive.Format7z, Level: plannerMax(t),
+	})
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if err := os.Remove(input); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("backup.txt", input); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := e.Run(ctx, plan, archive.RunOptions{}); err == nil {
+		t.Fatalf("single-file symlink input was accepted")
+	} else if code, _ := ErrorCodeOf(err); code != CodeUnsupported && code != CodePlanStale {
+		t.Fatalf("code = %s, want Unsupported or PlanStale (%v)", code, err)
+	}
+	if entries, _ := os.ReadDir(target); len(entries) != 0 {
+		t.Fatalf("symlink input wrote entries: %v", entries)
+	}
+	publishAssertNoStaging(t, target)
+}
+
+// publishMarkerInputTree builds a real input tree containing the same-size
+// markers the content-binding tamper tests flip in the produced TAR.
+func publishMarkerInputTree(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	inDir := filepath.Join(root, "in")
+	files := map[string][]byte{
+		"docs/readme.md": []byte("vr readme VR-TAR-MARKER-ALPHA content\n"),
+		"docs/large.txt": bytes.Repeat([]byte("vr large compressible text line 0123456789\n"), 600),
+		"solo.txt":       []byte("vr solo content 7731\n"),
+	}
+	for rel, data := range files {
+		p := filepath.Join(inDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(inDir, "empty-dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return inDir
 }

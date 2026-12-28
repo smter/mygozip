@@ -1,0 +1,1033 @@
+package archive_test
+
+import (
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"mygozip/internal/archive"
+)
+
+const (
+	testSnapshot = "cap-1"
+	testCommit   = "b41904d1c7d5ea8401af91b107f8f6c9411d3df5"
+)
+
+func testBuild() archive.BuildInfo {
+	return archive.BuildInfo{
+		UpstreamTag:    "7.0.1935.0",
+		UpstreamCommit: testCommit,
+		Patch:          "mygozip-p0",
+		Protocol:       1,
+	}
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func mustLevelSet(t *testing.T, levels ...archive.CompressionLevel) archive.LevelSet {
+	t.Helper()
+	set, err := archive.NewLevelSet(levels...)
+	must(t, err)
+	return set
+}
+
+// testCapabilities mirrors the verified format facts without claiming a build:
+// 7z and Zip are writable with different level sets, Tar is Store-only, RAR is
+// read-only.
+func testCapabilities(t *testing.T) archive.Capabilities {
+	t.Helper()
+	return archive.Capabilities{
+		SnapshotID: testSnapshot,
+		Build:      testBuild(),
+		Formats: []archive.FormatCapability{
+			{
+				Format: archive.Format7z, Read: true, Write: true,
+				WriteLevels:     mustLevelSet(t, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9),
+				WriteCodecs:     []archive.Codec{archive.CodecStore, archive.CodecLZMA, archive.CodecLZMA2, archive.CodecPPMd, archive.CodecBZip2},
+				WriteEncryption: []archive.EncryptionSupport{{Mode: archive.EncryptionAES256, HeaderEncryption: true}},
+			},
+			{
+				Format: archive.FormatZip, Read: true, Write: true,
+				WriteLevels:     mustLevelSet(t, 0, 1, 3, 5, 7, 9),
+				WriteCodecs:     []archive.Codec{archive.CodecStore, archive.CodecDeflate},
+				WriteEncryption: []archive.EncryptionSupport{{Mode: archive.EncryptionAES256}, {Mode: archive.EncryptionZipCrypto}},
+			},
+			{Format: archive.FormatTar, Read: true, Write: true, WriteLevels: mustLevelSet(t, 0)},
+			{Format: archive.FormatRar, Read: true},
+		},
+	}
+}
+
+func resolved7zParameters(t *testing.T, level archive.LevelSelection) *archive.ResolvedParameters {
+	t.Helper()
+	omit, err := archive.NewAutoOmitParameter("fb")
+	must(t, err)
+	sendDefault, err := archive.NewAutoSendDefaultParameter("memuse", "80%")
+	must(t, err)
+	custom, err := archive.NewCustomParameter("d", "64MiB")
+	must(t, err)
+	return &archive.ResolvedParameters{
+		Codec:      archive.CodecLZMA2,
+		Level:      level,
+		Encryption: archive.Encryption{Mode: archive.EncryptionAES256, EncryptHeaders: true},
+		Parameters: []archive.ParameterValue{omit, sendDefault, custom},
+	}
+}
+
+func selection(t *testing.T, level archive.CompressionLevel) archive.LevelSelection {
+	t.Helper()
+	sel, err := archive.ExplicitLevel(level)
+	must(t, err)
+	return sel
+}
+
+func createPlan(t *testing.T, format archive.Format, params *archive.ResolvedParameters) archive.OperationPlan {
+	t.Helper()
+	dir := t.TempDir()
+	return archive.OperationPlan{
+		PlanID: "plan-create-1", SnapshotID: testSnapshot, Build: testBuild(),
+		Operation: archive.OperationCreate, Format: format,
+		Source: archive.Source{
+			Inputs:      []string{filepath.Join(dir, "input.txt")},
+			Fingerprint: "sha256:input-fingerprint",
+		},
+		Target:     archive.Target{Root: dir, Name: "out." + string(format)},
+		Parameters: params,
+		Overwrite:  archive.OverwriteAsk,
+	}
+}
+
+func extractPlan(t *testing.T, format archive.Format) archive.OperationPlan {
+	t.Helper()
+	dir := t.TempDir()
+	ref := archive.ArchiveRef{Path: filepath.Join(dir, "input."+string(format))}
+	return archive.OperationPlan{
+		PlanID: "plan-extract-1", SnapshotID: testSnapshot, Build: testBuild(),
+		Operation: archive.OperationExtract, Format: format,
+		Source:    archive.Source{Archive: &ref, Fingerprint: "sha256:archive-fingerprint"},
+		Target:    archive.Target{Root: dir},
+		Overwrite: archive.OverwriteAsk,
+	}
+}
+
+func contains(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+func propertyValue(plan archive.OperationPlan, key string) (string, bool) {
+	if plan.Parameters == nil {
+		return "", false
+	}
+	for _, prop := range plan.Parameters.Properties() {
+		if prop.Key == key {
+			return prop.Value, true
+		}
+	}
+	return "", false
+}
+
+func TestCompressionLevelDistinguishesMaximumFromUltra(t *testing.T) {
+	if archive.LevelMaximum != 7 || archive.LevelUltra != 9 || archive.LevelNormal != 5 {
+		t.Fatalf("level constants changed: maximum=%d ultra=%d normal=%d",
+			archive.LevelMaximum, archive.LevelUltra, archive.LevelNormal)
+	}
+	if archive.LevelMaximum == archive.LevelUltra {
+		t.Fatal("Maximum and Ultra must be different levels")
+	}
+	if !archive.LevelMaximum.IsMaximum() || archive.LevelMaximum.IsUltra() {
+		t.Errorf("Maximum must report exactly Maximum: isMaximum=%v isUltra=%v",
+			archive.LevelMaximum.IsMaximum(), archive.LevelMaximum.IsUltra())
+	}
+	if !archive.LevelUltra.IsUltra() || archive.LevelUltra.IsMaximum() {
+		t.Errorf("Ultra must report exactly Ultra: isUltra=%v isMaximum=%v",
+			archive.LevelUltra.IsUltra(), archive.LevelUltra.IsMaximum())
+	}
+	for level := 0; level <= 9; level++ {
+		if !archive.CompressionLevel(level).Valid() {
+			t.Errorf("level %d should be valid", level)
+		}
+	}
+	for _, level := range []archive.CompressionLevel{10, 11, 100, 255} {
+		if level.Valid() {
+			t.Errorf("level %d should be invalid", level)
+		}
+		if _, err := archive.ExplicitLevel(level); !errors.Is(err, archive.ErrInvalid) {
+			t.Errorf("ExplicitLevel(%d) error = %v, want ErrInvalid", level, err)
+		}
+	}
+}
+
+func TestLevelSetRejectsLevelsOutsideScale(t *testing.T) {
+	set := mustLevelSet(t, archive.LevelStore, 5, archive.LevelMaximum, archive.LevelUltra)
+	for _, level := range []archive.CompressionLevel{0, 5, 7, 9} {
+		if !set.Contains(level) {
+			t.Errorf("set should contain %d", level)
+		}
+	}
+	for _, level := range []archive.CompressionLevel{1, 2, 3, 4, 6, 8, 10} {
+		if set.Contains(level) {
+			t.Errorf("set should not contain %d", level)
+		}
+	}
+	if got, want := set.Levels(), []archive.CompressionLevel{0, 5, 7, 9}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Levels() = %v, want %v", got, want)
+	}
+	empty, err := archive.NewLevelSet()
+	must(t, err)
+	if !empty.Empty() || empty.Contains(0) {
+		t.Errorf("empty set should be empty and contain nothing")
+	}
+	if _, err := archive.NewLevelSet(7, 10); !errors.Is(err, archive.ErrInvalid) {
+		t.Errorf("NewLevelSet(7, 10) error = %v, want ErrInvalid", err)
+	}
+	if err := archive.LevelSet(1 << 12).Validate(); !errors.Is(err, archive.ErrInvalid) {
+		t.Errorf("LevelSet with bit above 9: error = %v, want ErrInvalid", err)
+	}
+	if err := archive.LevelSet(1 << 9).Validate(); err != nil {
+		t.Errorf("LevelSet with Ultra bit should be valid: %v", err)
+	}
+}
+
+func TestLevelSelectionSendsXOnlyWhenExplicit(t *testing.T) {
+	auto := archive.AutoLevel()
+	if !auto.IsAuto() {
+		t.Error("AutoLevel must be automatic")
+	}
+	if _, ok := auto.Level(); ok {
+		t.Error("AutoLevel must not expose a level")
+	}
+	if _, ok := auto.Property(); ok {
+		t.Error("Auto level must not send an x property")
+	}
+	cases := []struct {
+		name  string
+		level archive.CompressionLevel
+		want  archive.Property
+	}{
+		{"store", archive.LevelStore, archive.Property{Key: "x", Value: "0"}},
+		{"normal", archive.LevelNormal, archive.Property{Key: "x", Value: "5"}},
+		{"maximum", archive.LevelMaximum, archive.Property{Key: "x", Value: "7"}},
+		{"ultra", archive.LevelUltra, archive.Property{Key: "x", Value: "9"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sel := selection(t, tc.level)
+			if sel.IsAuto() {
+				t.Fatal("explicit level must not be automatic")
+			}
+			got, ok := sel.Level()
+			if !ok || got != tc.level {
+				t.Fatalf("Level() = %d, %v; want %d, true", got, ok, tc.level)
+			}
+			prop, ok := sel.Property()
+			if !ok || prop != tc.want {
+				t.Fatalf("Property() = %+v, %v; want %+v, true", prop, ok, tc.want)
+			}
+		})
+	}
+}
+
+func TestLevelSelectionHonorsAllowedLevelSet(t *testing.T) {
+	all := mustLevelSet(t, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
+	zip := mustLevelSet(t, 0, 1, 3, 5, 7, 9)
+	tar := mustLevelSet(t, 0)
+	max := selection(t, archive.LevelMaximum)
+	ultra := selection(t, archive.LevelUltra)
+	normal := selection(t, archive.LevelNormal)
+	two := selection(t, 2)
+	store := selection(t, archive.LevelStore)
+	cases := []struct {
+		name      string
+		selection archive.LevelSelection
+		allowed   archive.LevelSet
+		wantErr   error
+	}{
+		{"auto on empty set", archive.AutoLevel(), 0, nil},
+		{"auto on tar", archive.AutoLevel(), tar, nil},
+		{"maximum on full set", max, all, nil},
+		{"maximum on zip", max, zip, nil},
+		{"ultra on zip", ultra, zip, nil},
+		{"maximum on tar", max, tar, archive.ErrUnsupported},
+		{"normal on tar", normal, tar, archive.ErrUnsupported},
+		{"level two on zip", two, zip, archive.ErrUnsupported},
+		{"store on tar", store, tar, nil},
+		{"store on empty set", store, 0, archive.ErrUnsupported},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.selection.Validate(tc.allowed)
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("Validate() = %v, want nil", err)
+				}
+				return
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Validate() = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestLevelSelectionJSONRoundTrip(t *testing.T) {
+	cases := []struct {
+		name string
+		sel  archive.LevelSelection
+		want string
+	}{
+		{"auto", archive.AutoLevel(), `"auto"`},
+		{"store", selection(t, archive.LevelStore), `0`},
+		{"maximum", selection(t, archive.LevelMaximum), `7`},
+		{"ultra", selection(t, archive.LevelUltra), `9`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := json.Marshal(tc.sel)
+			must(t, err)
+			if string(data) != tc.want {
+				t.Fatalf("Marshal() = %s, want %s", data, tc.want)
+			}
+			var decoded archive.LevelSelection
+			must(t, json.Unmarshal(data, &decoded))
+			if decoded != tc.sel {
+				t.Fatalf("round trip = %+v, want %+v", decoded, tc.sel)
+			}
+		})
+	}
+	for _, raw := range []string{`10`, `-1`, `256`, `"7"`, `null`, `"AUTO"`, `1.5`, `true`} {
+		var sel archive.LevelSelection
+		if err := json.Unmarshal([]byte(raw), &sel); err == nil {
+			t.Errorf("Unmarshal(%s) should fail, got %+v", raw, sel)
+		}
+	}
+}
+
+func TestParameterStatesStayDistinct(t *testing.T) {
+	omit, err := archive.NewAutoOmitParameter("fb")
+	must(t, err)
+	if omit.State != archive.AutoOmit || omit.Value != "" {
+		t.Fatalf("omit parameter = %+v, want state omit with no value", omit)
+	}
+	if _, ok := omit.Property(); ok {
+		t.Error("omitted parameter must not produce a property")
+	}
+	must(t, omit.Validate())
+
+	defaulted, err := archive.NewAutoSendDefaultParameter("memuse", "80%")
+	must(t, err)
+	if defaulted.State != archive.AutoSendDefault || defaulted.Value != "80%" {
+		t.Fatalf("sendDefault parameter = %+v", defaulted)
+	}
+	defaultProp, ok := defaulted.Property()
+	if !ok || defaultProp != (archive.Property{Key: "memuse", Value: "80%"}) {
+		t.Fatalf("sendDefault property = %+v, %v", defaultProp, ok)
+	}
+	must(t, defaulted.Validate())
+
+	custom, err := archive.NewCustomParameter("memuse", "80%")
+	must(t, err)
+	if custom.State != archive.Custom {
+		t.Fatalf("custom state = %q, want custom", custom.State)
+	}
+	customProp, ok := custom.Property()
+	if !ok || customProp != defaultProp {
+		t.Fatalf("custom property = %+v, %v; want same sent value as default", customProp, ok)
+	}
+	if defaulted.State == custom.State {
+		t.Fatal("sendDefault and custom must not collapse into one state")
+	}
+	defaultJSON, err := json.Marshal(defaulted)
+	must(t, err)
+	customJSON, err := json.Marshal(custom)
+	must(t, err)
+	if !strings.Contains(string(defaultJSON), `"state":"sendDefault"`) {
+		t.Errorf("sendDefault JSON = %s", defaultJSON)
+	}
+	if !strings.Contains(string(customJSON), `"state":"custom"`) {
+		t.Errorf("custom JSON = %s", customJSON)
+	}
+}
+
+func TestParameterValidationRejectsInvalidStates(t *testing.T) {
+	cases := []struct {
+		name string
+		pv   archive.ParameterValue
+		want error
+	}{
+		{"zero value", archive.ParameterValue{}, archive.ErrInvalid},
+		{"unknown state", archive.ParameterValue{Key: "d", State: "auto", Value: "1"}, archive.ErrInvalid},
+		{"omit with value", archive.ParameterValue{Key: "d", State: archive.AutoOmit, Value: "1"}, archive.ErrInvalid},
+		{"sendDefault without value", archive.ParameterValue{Key: "memuse", State: archive.AutoSendDefault}, archive.ErrInvalid},
+		{"custom without value", archive.ParameterValue{Key: "d", State: archive.Custom}, archive.ErrInvalid},
+		{"custom blank value", archive.ParameterValue{Key: "d", State: archive.Custom, Value: " "}, archive.ErrInvalid},
+		{"value with equals", archive.ParameterValue{Key: "d", State: archive.Custom, Value: "a=b"}, archive.ErrInvalid},
+		{"reserved level key", archive.ParameterValue{Key: "x", State: archive.Custom, Value: "7"}, archive.ErrInvalid},
+		{"reserved method key", archive.ParameterValue{Key: "m", State: archive.Custom, Value: "LZMA2"}, archive.ErrInvalid},
+		{"uppercase key", archive.ParameterValue{Key: "D", State: archive.Custom, Value: "64MiB"}, archive.ErrInvalid},
+		{"key with space", archive.ParameterValue{Key: "d size", State: archive.Custom, Value: "1"}, archive.ErrInvalid},
+		{"empty key", archive.ParameterValue{Key: "", State: archive.Custom, Value: "1"}, archive.ErrInvalid},
+		{"password key", archive.ParameterValue{Key: "password", State: archive.Custom, Value: "hunter2"}, archive.ErrCredentialParameter},
+		{"passwd key", archive.ParameterValue{Key: "passwd", State: archive.Custom, Value: "hunter2"}, archive.ErrCredentialParameter},
+		{"pwd key", archive.ParameterValue{Key: "pwd", State: archive.Custom, Value: "hunter2"}, archive.ErrCredentialParameter},
+		{"secret key", archive.ParameterValue{Key: "secret", State: archive.Custom, Value: "hunter2"}, archive.ErrCredentialParameter},
+		{"cli p key", archive.ParameterValue{Key: "p", State: archive.Custom, Value: "hunter2"}, archive.ErrCredentialParameter},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.pv.Validate()
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Validate() = %v, want %v", err, tc.want)
+			}
+		})
+	}
+
+	for _, key := range []string{"password", "passwd", "pwd", "secret", "p"} {
+		if _, err := archive.NewCustomParameter(key, "hunter2"); !errors.Is(err, archive.ErrCredentialParameter) {
+			t.Errorf("NewCustomParameter(%q) error = %v, want ErrCredentialParameter", key, err)
+		}
+		if _, err := archive.NewAutoOmitParameter(key); !errors.Is(err, archive.ErrCredentialParameter) {
+			t.Errorf("NewAutoOmitParameter(%q) error = %v, want ErrCredentialParameter", key, err)
+		}
+	}
+	// Legitimate method parameters must not be mistaken for password channels.
+	for _, key := range []string{"pass", "mem", "memuse", "lc", "o", "b"} {
+		if _, err := archive.NewCustomParameter(key, "2"); err != nil {
+			t.Errorf("NewCustomParameter(%q, 2) = %v, want nil", key, err)
+		}
+	}
+	if _, err := archive.NewAutoSendDefaultParameter("pass", "2"); err != nil {
+		t.Errorf("pass as a sendDefault parameter should be allowed: %v", err)
+	}
+}
+
+func TestResolvedParametersPropertiesAndOmitted(t *testing.T) {
+	params := resolved7zParameters(t, selection(t, archive.LevelMaximum))
+	wantProperties := []archive.Property{
+		{Key: "x", Value: "7"},
+		{Key: "m", Value: "LZMA2"},
+		{Key: "memuse", Value: "80%"},
+		{Key: "d", Value: "64MiB"},
+	}
+	if got := params.Properties(); !reflect.DeepEqual(got, wantProperties) {
+		t.Errorf("Properties() = %+v, want %+v", got, wantProperties)
+	}
+	if got, want := params.Omitted(), []string{"fb"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Omitted() = %v, want %v", got, want)
+	}
+	if err := params.Validate(); err != nil {
+		t.Errorf("Validate() = %v, want nil", err)
+	}
+
+	omit, err := archive.NewAutoOmitParameter("fb")
+	must(t, err)
+	sendDefault, err := archive.NewAutoSendDefaultParameter("memuse", "80%")
+	must(t, err)
+	allAuto := archive.ResolvedParameters{
+		Level:      archive.AutoLevel(),
+		Encryption: archive.Encryption{Mode: archive.EncryptionNone},
+		Parameters: []archive.ParameterValue{omit, sendDefault},
+	}
+	if got, want := allAuto.Properties(), []archive.Property{{Key: "memuse", Value: "80%"}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("all-Auto Properties() = %+v, want %+v (only sendDefault is sent)", got, want)
+	}
+	if got, want := allAuto.Omitted(), []string{"x", "m", "fb"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("all-Auto Omitted() = %v, want %v", got, want)
+	}
+	if contains(allAuto.Omitted(), "memuse") {
+		t.Error("sendDefault parameter must not be reported as omitted")
+	}
+
+	autoLevelExplicitMethod := archive.ResolvedParameters{
+		Codec:      archive.CodecDeflate,
+		Level:      archive.AutoLevel(),
+		Encryption: archive.Encryption{Mode: archive.EncryptionNone},
+	}
+	if got, want := autoLevelExplicitMethod.Properties(), []archive.Property{{Key: "m", Value: "Deflate"}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Properties() = %+v, want %+v", got, want)
+	}
+	if got, want := autoLevelExplicitMethod.Omitted(), []string{"x"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Omitted() = %v, want %v", got, want)
+	}
+}
+
+func TestResolvedParametersRejectDuplicateKeys(t *testing.T) {
+	first, err := archive.NewCustomParameter("d", "1KiB")
+	must(t, err)
+	second, err := archive.NewCustomParameter("d", "2KiB")
+	must(t, err)
+	params := archive.ResolvedParameters{
+		Level:      archive.AutoLevel(),
+		Encryption: archive.Encryption{Mode: archive.EncryptionNone},
+		Parameters: []archive.ParameterValue{first, second},
+	}
+	if err := params.Validate(); !errors.Is(err, archive.ErrInvalid) {
+		t.Fatalf("duplicate key: error = %v, want ErrInvalid", err)
+	}
+}
+
+func TestEncryptionValidation(t *testing.T) {
+	for _, mode := range []archive.EncryptionMode{archive.EncryptionNone, archive.EncryptionAES256, archive.EncryptionZipCrypto} {
+		if !mode.Valid() {
+			t.Errorf("mode %q should be valid", mode)
+		}
+	}
+	for _, mode := range []archive.EncryptionMode{"", "aes128", "zipcrypto", "ZIPCRYPTO"} {
+		if mode.Valid() {
+			t.Errorf("mode %q should be invalid", mode)
+		}
+		if err := (archive.Encryption{Mode: mode}).Validate(); !errors.Is(err, archive.ErrInvalid) {
+			t.Errorf("Encryption{%q}.Validate() = %v, want ErrInvalid", mode, err)
+		}
+	}
+	valid := []archive.Encryption{
+		{Mode: archive.EncryptionNone},
+		{Mode: archive.EncryptionAES256},
+		{Mode: archive.EncryptionAES256, EncryptHeaders: true},
+		{Mode: archive.EncryptionZipCrypto},
+	}
+	for _, enc := range valid {
+		if err := enc.Validate(); err != nil {
+			t.Errorf("Encryption%+v.Validate() = %v, want nil", enc, err)
+		}
+	}
+	invalid := []archive.Encryption{
+		{Mode: archive.EncryptionNone, EncryptHeaders: true},
+		{Mode: archive.EncryptionZipCrypto, EncryptHeaders: true},
+	}
+	for _, enc := range invalid {
+		if err := enc.Validate(); !errors.Is(err, archive.ErrInvalid) {
+			t.Errorf("Encryption%+v.Validate() = %v, want ErrInvalid", enc, err)
+		}
+	}
+}
+
+func TestPlanMaximumUltraAndAutoProperties(t *testing.T) {
+	caps := testCapabilities(t)
+	maxPlan := createPlan(t, archive.Format7z, resolved7zParameters(t, selection(t, archive.LevelMaximum)))
+	ultraPlan := createPlan(t, archive.Format7z, resolved7zParameters(t, selection(t, archive.LevelUltra)))
+	must(t, maxPlan.ValidateAgainst(caps))
+	must(t, ultraPlan.ValidateAgainst(caps))
+
+	if got, ok := propertyValue(maxPlan, "x"); !ok || got != "7" {
+		t.Errorf("Maximum must send x=7, got %q (present=%v)", got, ok)
+	}
+	if got, ok := propertyValue(ultraPlan, "x"); !ok || got != "9" {
+		t.Errorf("Ultra must send x=9, got %q (present=%v)", got, ok)
+	}
+	for name, plan := range map[string]archive.OperationPlan{"maximum": maxPlan, "ultra": ultraPlan} {
+		if contains(plan.Parameters.Omitted(), "x") {
+			t.Errorf("%s: explicit level must not be listed as omitted", name)
+		}
+	}
+
+	omit, err := archive.NewAutoOmitParameter("fb")
+	must(t, err)
+	sendDefault, err := archive.NewAutoSendDefaultParameter("memuse", "80%")
+	must(t, err)
+	autoPlan := createPlan(t, archive.Format7z, &archive.ResolvedParameters{
+		Codec:      archive.CodecLZMA2,
+		Level:      archive.AutoLevel(),
+		Encryption: archive.Encryption{Mode: archive.EncryptionNone},
+		Parameters: []archive.ParameterValue{omit, sendDefault},
+	})
+	must(t, autoPlan.ValidateAgainst(caps))
+	if _, ok := propertyValue(autoPlan, "x"); ok {
+		t.Error("Auto level must not send x")
+	}
+	if !contains(autoPlan.Parameters.Omitted(), "x") {
+		t.Error("Auto level must report x as omitted")
+	}
+	if got, ok := propertyValue(autoPlan, "memuse"); !ok || got != "80%" {
+		t.Errorf("Auto sendDefault memuse must send 80%%, got %q (present=%v)", got, ok)
+	}
+	if contains(autoPlan.Parameters.Omitted(), "memuse") {
+		t.Error("Auto sendDefault memuse must not be reported as omitted")
+	}
+	if _, ok := propertyValue(autoPlan, "fb"); ok {
+		t.Error("AutoOmit fb must not be sent")
+	}
+	if !contains(autoPlan.Parameters.Omitted(), "fb") {
+		t.Error("AutoOmit fb must be reported as omitted")
+	}
+
+	autoMethod := createPlan(t, archive.Format7z, &archive.ResolvedParameters{
+		Level:      selection(t, archive.LevelNormal),
+		Encryption: archive.Encryption{Mode: archive.EncryptionNone},
+	})
+	must(t, autoMethod.ValidateAgainst(caps))
+	if _, ok := propertyValue(autoMethod, "m"); ok {
+		t.Error("Auto method must not send m")
+	}
+	if !contains(autoMethod.Parameters.Omitted(), "m") {
+		t.Error("Auto method must report m as omitted")
+	}
+}
+
+func TestPlanJSONRoundTripIsSerializable(t *testing.T) {
+	caps := testCapabilities(t)
+	plan := createPlan(t, archive.Format7z, resolved7zParameters(t, selection(t, archive.LevelMaximum)))
+	plan.Warnings = []archive.Warning{{Code: "weak-encryption", Message: "ZipCrypto is weak"}}
+	must(t, plan.ValidateAgainst(caps))
+
+	data, err := json.Marshal(plan)
+	must(t, err)
+	text := string(data)
+	for _, want := range []string{
+		`"level":7`,
+		`"state":"omit"`,
+		`"state":"sendDefault"`,
+		`"state":"custom"`,
+		`"mode":"aes256"`,
+		`"encryptHeaders":true`,
+		`"key":"memuse"`,
+		`"value":"80%"`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("plan JSON missing %s: %s", want, text)
+		}
+	}
+	for _, forbidden := range []string{`"password"`, `"secret"`, "hunter2"} {
+		if strings.Contains(strings.ToLower(text), forbidden) {
+			t.Errorf("plan JSON must not contain %q: %s", forbidden, text)
+		}
+	}
+
+	var decoded archive.OperationPlan
+	must(t, json.Unmarshal(data, &decoded))
+	must(t, decoded.ValidateAgainst(caps))
+	if !reflect.DeepEqual(decoded.Parameters.Properties(), plan.Parameters.Properties()) {
+		t.Errorf("decoded properties = %+v, want %+v", decoded.Parameters.Properties(), plan.Parameters.Properties())
+	}
+	if !reflect.DeepEqual(decoded.Parameters.Omitted(), plan.Parameters.Omitted()) {
+		t.Errorf("decoded omitted = %v, want %v", decoded.Parameters.Omitted(), plan.Parameters.Omitted())
+	}
+
+	autoPlan := createPlan(t, archive.Format7z, &archive.ResolvedParameters{
+		Level:      archive.AutoLevel(),
+		Encryption: archive.Encryption{Mode: archive.EncryptionNone},
+	})
+	autoJSON, err := json.Marshal(autoPlan)
+	must(t, err)
+	if !strings.Contains(string(autoJSON), `"level":"auto"`) {
+		t.Errorf("Auto level must serialize as \"auto\": %s", autoJSON)
+	}
+}
+
+func TestPlanNeverCarriesPasswordInParameters(t *testing.T) {
+	if _, err := archive.NewCustomParameter("password", "hunter2"); !errors.Is(err, archive.ErrCredentialParameter) {
+		t.Fatalf("NewCustomParameter(password) error = %v, want ErrCredentialParameter", err)
+	}
+	plan := createPlan(t, archive.Format7z, &archive.ResolvedParameters{
+		Codec:      archive.CodecLZMA2,
+		Level:      selection(t, archive.LevelMaximum),
+		Encryption: archive.Encryption{Mode: archive.EncryptionAES256, EncryptHeaders: true},
+		Parameters: []archive.ParameterValue{{Key: "password", State: archive.Custom, Value: "hunter2"}},
+	})
+	if err := plan.ValidateAgainst(testCapabilities(t)); !errors.Is(err, archive.ErrCredentialParameter) {
+		t.Fatalf("plan with password parameter: error = %v, want ErrCredentialParameter", err)
+	}
+}
+
+func TestPlanValidateRejectsMalformedCreate(t *testing.T) {
+	max := selection(t, archive.LevelMaximum)
+	base := func() archive.OperationPlan {
+		return createPlan(t, archive.Format7z, resolved7zParameters(t, max))
+	}
+	cases := []struct {
+		name   string
+		mutate func(*archive.OperationPlan)
+		want   error
+	}{
+		{"missing plan id", func(p *archive.OperationPlan) { p.PlanID = "" }, archive.ErrInvalid},
+		{"missing snapshot", func(p *archive.OperationPlan) { p.SnapshotID = "" }, archive.ErrInvalid},
+		{"invalid build", func(p *archive.OperationPlan) { p.Build.Protocol = 0 }, archive.ErrInvalid},
+		{"unknown operation", func(p *archive.OperationPlan) { p.Operation = "delete" }, archive.ErrInvalid},
+		{"invalid format", func(p *archive.OperationPlan) { p.Format = "ZIP" }, archive.ErrInvalid},
+		{"unknown overwrite policy", func(p *archive.OperationPlan) { p.Overwrite = "always" }, archive.ErrInvalid},
+		{"missing fingerprint", func(p *archive.OperationPlan) { p.Source.Fingerprint = "" }, archive.ErrInvalid},
+		{"create with archive source", func(p *archive.OperationPlan) {
+			p.Source.Archive = &archive.ArchiveRef{Path: filepath.Join(t.TempDir(), "x.7z")}
+		}, archive.ErrInvalid},
+		{"create without inputs", func(p *archive.OperationPlan) { p.Source.Inputs = nil }, archive.ErrInvalid},
+		{"create with relative input", func(p *archive.OperationPlan) { p.Source.Inputs = []string{"input.txt"} }, archive.ErrInvalid},
+		{"create with duplicate input", func(p *archive.OperationPlan) {
+			p.Source.Inputs = []string{p.Source.Inputs[0], p.Source.Inputs[0]}
+		}, archive.ErrInvalid},
+		{"create missing output name", func(p *archive.OperationPlan) { p.Target.Name = "" }, archive.ErrInvalid},
+		{"target name escapes root", func(p *archive.OperationPlan) { p.Target.Name = "../out.7z" }, archive.ErrInvalid},
+		{"target name has separator", func(p *archive.OperationPlan) { p.Target.Name = "sub/out.7z" }, archive.ErrInvalid},
+		{"target relative root", func(p *archive.OperationPlan) { p.Target.Root = "out" }, archive.ErrInvalid},
+		{"create missing parameters", func(p *archive.OperationPlan) { p.Parameters = nil }, archive.ErrInvalid},
+		{"empty warning code", func(p *archive.OperationPlan) {
+			p.Warnings = []archive.Warning{{Code: "  "}}
+		}, archive.ErrInvalid},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := base()
+			tc.mutate(&plan)
+			if err := plan.Validate(); !errors.Is(err, tc.want) {
+				t.Fatalf("Validate() = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestPlanValidateRejectsMalformedExtractAndReadOps(t *testing.T) {
+	max := selection(t, archive.LevelMaximum)
+	cases := []struct {
+		name   string
+		mutate func(*archive.OperationPlan)
+		want   error
+	}{
+		{"extract without archive", func(p *archive.OperationPlan) { p.Source.Archive = nil }, archive.ErrInvalid},
+		{"extract with inputs", func(p *archive.OperationPlan) {
+			p.Source.Inputs = []string{filepath.Join(t.TempDir(), "a.txt")}
+		}, archive.ErrInvalid},
+		{"extract with compression parameters", func(p *archive.OperationPlan) {
+			p.Parameters = resolved7zParameters(t, max)
+		}, archive.ErrInvalid},
+		{"extract missing target root", func(p *archive.OperationPlan) { p.Target = archive.Target{} }, archive.ErrInvalid},
+		{"extract container escapes root", func(p *archive.OperationPlan) { p.Target.Name = "../escape" }, archive.ErrInvalid},
+		{"unknown format", func(p *archive.OperationPlan) { p.Format = "" }, archive.ErrInvalid},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := extractPlan(t, archive.Format7z)
+			tc.mutate(&plan)
+			if err := plan.Validate(); !errors.Is(err, tc.want) {
+				t.Fatalf("Validate() = %v, want %v", err, tc.want)
+			}
+		})
+	}
+
+	// Test has no destination and must not carry compression parameters.
+	dir := t.TempDir()
+	ref := archive.ArchiveRef{Path: filepath.Join(dir, "input.7z")}
+	testPlan := archive.OperationPlan{
+		PlanID: "plan-test-1", SnapshotID: testSnapshot, Build: testBuild(),
+		Operation: archive.OperationTest, Format: archive.Format7z,
+		Source:    archive.Source{Archive: &ref, Fingerprint: "sha256:archive-fingerprint"},
+		Overwrite: archive.OverwriteAsk,
+	}
+	if err := testPlan.Validate(); err != nil {
+		t.Fatalf("valid test plan: %v", err)
+	}
+}
+
+func TestPlanValidateAgainstCapabilities(t *testing.T) {
+	caps := testCapabilities(t)
+	max := selection(t, archive.LevelMaximum)
+	params := func(level archive.LevelSelection, codec archive.Codec, encryption archive.Encryption) *archive.ResolvedParameters {
+		return &archive.ResolvedParameters{Level: level, Codec: codec, Encryption: encryption}
+	}
+	none := archive.Encryption{Mode: archive.EncryptionNone}
+	aes := archive.Encryption{Mode: archive.EncryptionAES256}
+	aesHeaders := archive.Encryption{Mode: archive.EncryptionAES256, EncryptHeaders: true}
+	zipCrypto := archive.Encryption{Mode: archive.EncryptionZipCrypto}
+	modifyPlan := func(format archive.Format) archive.OperationPlan {
+		dir := t.TempDir()
+		ref := archive.ArchiveRef{Path: filepath.Join(dir, "input."+string(format))}
+		return archive.OperationPlan{
+			PlanID: "plan-modify-1", SnapshotID: testSnapshot, Build: testBuild(),
+			Operation: archive.OperationModify, Format: format,
+			Source:    archive.Source{Archive: &ref, Fingerprint: "sha256:archive-fingerprint"},
+			Overwrite: archive.OverwriteAsk,
+		}
+	}
+
+	readMostlyCaps := testCapabilities(t)
+	readMostlyCaps.Formats = append(readMostlyCaps.Formats, archive.FormatCapability{
+		Format: archive.FormatGZip, Read: false, Write: true,
+	})
+	if err := readMostlyCaps.Validate(); err != nil {
+		t.Fatalf("readMostlyCaps should be structurally valid: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		plan archive.OperationPlan
+		caps archive.Capabilities
+		want error
+	}{
+		{"7z Maximum with LZMA2 and AES headers", createPlan(t, archive.Format7z, params(max, archive.CodecLZMA2, aesHeaders)), caps, nil},
+		{"zip Maximum with Deflate", createPlan(t, archive.FormatZip, params(max, archive.CodecDeflate, none)), caps, nil},
+		{"zip Store level", createPlan(t, archive.FormatZip, params(selection(t, archive.LevelStore), archive.CodecDeflate, none)), caps, nil},
+		{"zip ZipCrypto", createPlan(t, archive.FormatZip, params(max, archive.CodecDeflate, zipCrypto)), caps, nil},
+		{"zip AES without header encryption", createPlan(t, archive.FormatZip, params(max, archive.CodecDeflate, aes)), caps, nil},
+		{"tar Auto level", createPlan(t, archive.FormatTar, params(archive.AutoLevel(), "", none)), caps, nil},
+		{"tar Store level", createPlan(t, archive.FormatTar, params(selection(t, archive.LevelStore), "", none)), caps, nil},
+		{"extract RAR", extractPlan(t, archive.FormatRar), caps, nil},
+		{"modify 7z", modifyPlan(archive.Format7z), caps, nil},
+		{"tar Maximum", createPlan(t, archive.FormatTar, params(max, "", none)), caps, archive.ErrUnsupported},
+		{"tar Normal", createPlan(t, archive.FormatTar, params(selection(t, archive.LevelNormal), "", none)), caps, archive.ErrUnsupported},
+		{"zip level 2", createPlan(t, archive.FormatZip, params(selection(t, 2), archive.CodecDeflate, none)), caps, archive.ErrUnsupported},
+		{"7z unavailable codec", createPlan(t, archive.Format7z, params(max, archive.CodecBrotli, none)), caps, archive.ErrUnsupported},
+		{"zip LZMA2 method", createPlan(t, archive.FormatZip, params(max, archive.CodecLZMA2, none)), caps, archive.ErrUnsupported},
+		{"tar explicit method", createPlan(t, archive.FormatTar, params(archive.AutoLevel(), archive.CodecStore, none)), caps, archive.ErrUnsupported},
+		{"7z ZipCrypto", createPlan(t, archive.Format7z, params(max, archive.CodecLZMA2, zipCrypto)), caps, archive.ErrUnsupported},
+		{"zip header encryption", createPlan(t, archive.FormatZip, params(max, archive.CodecDeflate, aesHeaders)), caps, archive.ErrUnsupported},
+		{"tar AES", createPlan(t, archive.FormatTar, params(archive.AutoLevel(), "", aes)), caps, archive.ErrUnsupported},
+		{"create RAR read-only", createPlan(t, archive.FormatRar, params(archive.AutoLevel(), "", none)), caps, archive.ErrUnsupported},
+		{"modify RAR read-only", modifyPlan(archive.FormatRar), caps, archive.ErrUnsupported},
+		{"extract format not in snapshot", extractPlan(t, archive.FormatZstd), caps, archive.ErrUnsupported},
+		{"extract format not readable", extractPlan(t, archive.FormatGZip), readMostlyCaps, archive.ErrUnsupported},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.plan.ValidateAgainst(tc.caps)
+			if tc.want == nil {
+				if err != nil {
+					t.Fatalf("ValidateAgainst() = %v, want nil", err)
+				}
+				return
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("ValidateAgainst() = %v, want %v", err, tc.want)
+			}
+		})
+	}
+
+	// A plan belongs to one snapshot and build.
+	plan := createPlan(t, archive.Format7z, params(max, archive.CodecLZMA2, aesHeaders))
+	staleSnapshot := plan
+	staleSnapshot.SnapshotID = "cap-0"
+	if err := staleSnapshot.ValidateAgainst(caps); !errors.Is(err, archive.ErrUnsupported) {
+		t.Errorf("snapshot mismatch: error = %v, want ErrUnsupported", err)
+	}
+	staleBuild := plan
+	staleBuild.Build.Patch = "other-patch"
+	if err := staleBuild.ValidateAgainst(caps); !errors.Is(err, archive.ErrUnsupported) {
+		t.Errorf("build mismatch: error = %v, want ErrUnsupported", err)
+	}
+}
+
+func TestArchiveRefValidation(t *testing.T) {
+	dir := t.TempDir()
+	first := filepath.Join(dir, "a.7z.001")
+	second := filepath.Join(dir, "a.7z.002")
+	ref, err := archive.NewArchiveRef(first)
+	must(t, err)
+	if ref.Path != first || len(ref.Volumes) != 0 {
+		t.Errorf("NewArchiveRef = %+v", ref)
+	}
+	multi := archive.ArchiveRef{Path: first, Volumes: []string{first, second}}
+	must(t, multi.Validate())
+
+	cases := []struct {
+		name string
+		ref  archive.ArchiveRef
+	}{
+		{"empty path", archive.ArchiveRef{}},
+		{"relative path", archive.ArchiveRef{Path: "a.7z"}},
+		{"unclean path", archive.ArchiveRef{Path: dir + string(filepath.Separator) + "sub" + string(filepath.Separator) + ".." + string(filepath.Separator) + "a.7z"}},
+		{"NUL path", archive.ArchiveRef{Path: dir + "/a\x00.7z"}},
+		{"volumes not starting at path", archive.ArchiveRef{Path: first, Volumes: []string{second, first}}},
+		{"duplicate volume", archive.ArchiveRef{Path: first, Volumes: []string{first, first}}},
+		{"relative volume", archive.ArchiveRef{Path: first, Volumes: []string{first, "a.7z.002"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.ref.Validate(); !errors.Is(err, archive.ErrInvalid) {
+				t.Fatalf("Validate() = %v, want ErrInvalid", err)
+			}
+		})
+	}
+}
+
+func TestCapabilitiesValidation(t *testing.T) {
+	caps := testCapabilities(t)
+	must(t, caps.Validate())
+	fc, ok := caps.Format(archive.Format7z)
+	if !ok || !fc.Write || !fc.Read {
+		t.Errorf("Format(7z) = %+v, %v", fc, ok)
+	}
+	if _, ok := caps.Format(archive.FormatWim); ok {
+		t.Error("Format(wim) should not be present")
+	}
+
+	readOnly := func() archive.FormatCapability {
+		return archive.FormatCapability{Format: archive.FormatWim, Read: true}
+	}
+	cases := []struct {
+		name   string
+		mutate func(*archive.Capabilities)
+	}{
+		{"empty snapshot", func(c *archive.Capabilities) { c.SnapshotID = "" }},
+		{"invalid build", func(c *archive.Capabilities) { c.Build.UpstreamTag = "" }},
+		{"duplicate format", func(c *archive.Capabilities) { c.Formats = append(c.Formats, c.Formats[0]) }},
+		{"format neither read nor write", func(c *archive.Capabilities) {
+			c.Formats = append(c.Formats, archive.FormatCapability{Format: archive.FormatWim})
+		}},
+		{"read-only with write levels", func(c *archive.Capabilities) {
+			fc := readOnly()
+			fc.WriteLevels = mustLevelSet(t, 0)
+			c.Formats = append(c.Formats, fc)
+		}},
+		{"read-only with write codecs", func(c *archive.Capabilities) {
+			fc := readOnly()
+			fc.WriteCodecs = []archive.Codec{archive.CodecStore}
+			c.Formats = append(c.Formats, fc)
+		}},
+		{"level bit above 9", func(c *archive.Capabilities) { c.Formats[2].WriteLevels = archive.LevelSet(1 << 12) }},
+		{"invalid codec", func(c *archive.Capabilities) {
+			c.Formats[2].WriteCodecs = []archive.Codec{"Bad Codec"}
+		}},
+		{"duplicate codec", func(c *archive.Capabilities) {
+			c.Formats[0].WriteCodecs = append(c.Formats[0].WriteCodecs, archive.CodecLZMA2)
+		}},
+		{"none advertised as encryption mode", func(c *archive.Capabilities) {
+			fc := readOnly()
+			fc.Read, fc.Write = true, true
+			fc.WriteEncryption = []archive.EncryptionSupport{{Mode: archive.EncryptionNone}}
+			c.Formats = append(c.Formats, fc)
+		}},
+		{"header encryption with ZipCrypto", func(c *archive.Capabilities) {
+			c.Formats[1].WriteEncryption = append(c.Formats[1].WriteEncryption, archive.EncryptionSupport{Mode: archive.EncryptionZipCrypto, HeaderEncryption: true})
+		}},
+		{"duplicate encryption mode", func(c *archive.Capabilities) {
+			c.Formats[0].WriteEncryption = append(c.Formats[0].WriteEncryption, archive.EncryptionSupport{Mode: archive.EncryptionAES256})
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testCapabilities(t)
+			tc.mutate(&c)
+			if err := c.Validate(); !errors.Is(err, archive.ErrInvalid) {
+				t.Fatalf("Validate() = %v, want ErrInvalid", err)
+			}
+		})
+	}
+}
+
+func TestEventsValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		event   archive.Event
+		wantErr bool
+	}{
+		{"progress known total", archive.ProgressEvent(3, 10), false},
+		{"progress unknown total", archive.ProgressEvent(0, -1), false},
+		{"progress negative done", archive.ProgressEvent(-1, 10), true},
+		{"progress bad total", archive.ProgressEvent(0, -2), true},
+		{"progress done above total", archive.ProgressEvent(11, 10), true},
+		{"warning", archive.WarningEvent("weak-encryption", "ZipCrypto is weak"), false},
+		{"warning without code", archive.WarningEvent("", "x"), true},
+		{"item failure", archive.ItemFailedEvent("a/b.txt", "unsafe-path", ""), false},
+		{"item failure without path", archive.ItemFailedEvent("", "unsafe-path", ""), true},
+		{"item failure without code", archive.ItemFailedEvent("a/b.txt", "", ""), true},
+		{"zero event", archive.Event{}, true},
+		{"unknown kind", archive.Event{Kind: "bogus"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.event.Validate()
+			if tc.wantErr && err == nil {
+				t.Fatal("Validate() = nil, want error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("Validate() = %v, want nil", err)
+			}
+		})
+	}
+}
+
+func TestRunResultValidation(t *testing.T) {
+	dir := t.TempDir()
+	artifact := filepath.Join(dir, "out.7z")
+	cases := []struct {
+		name    string
+		result  archive.RunResult
+		wantErr bool
+	}{
+		{"completed", archive.RunResult{Status: archive.RunCompleted, Files: 2, Directories: 1, Bytes: 42, Artifacts: []string{artifact}}, false},
+		{"completed with warnings", archive.RunResult{Status: archive.RunCompleted, Warnings: []archive.Warning{{Code: "weak-encryption"}}}, false},
+		{"cancelled", archive.RunResult{Status: archive.RunCancelled}, false},
+		{"completed with failures", archive.RunResult{Status: archive.RunCompletedWithFailures, Failures: []archive.ItemFailure{{Path: "a.txt", Code: "unsafe-path"}}}, false},
+		{"completed with failures but none listed", archive.RunResult{Status: archive.RunCompletedWithFailures}, true},
+		{"completed with failure listed", archive.RunResult{Status: archive.RunCompleted, Failures: []archive.ItemFailure{{Path: "a.txt", Code: "x"}}}, true},
+		{"unknown status", archive.RunResult{Status: "done"}, true},
+		{"negative count", archive.RunResult{Status: archive.RunCompleted, Files: -1}, true},
+		{"relative artifact", archive.RunResult{Status: archive.RunCompleted, Artifacts: []string{"out.7z"}}, true},
+		{"duplicate artifact", archive.RunResult{Status: archive.RunCompleted, Artifacts: []string{artifact, artifact}}, true},
+		{"failure without path", archive.RunResult{Status: archive.RunCompletedWithFailures, Failures: []archive.ItemFailure{{Code: "x"}}}, true},
+		{"warning without code", archive.RunResult{Status: archive.RunCompleted, Warnings: []archive.Warning{{Message: "x"}}}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.result.Validate()
+			if tc.wantErr && err == nil {
+				t.Fatal("Validate() = nil, want error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("Validate() = %v, want nil", err)
+			}
+		})
+	}
+}
+
+func TestResolvedParametersReturnFreshSlices(t *testing.T) {
+	params := resolved7zParameters(t, selection(t, archive.LevelMaximum))
+	props := params.Properties()
+	props[0].Value = "9"
+	props = append(props, archive.Property{Key: "injected", Value: "1"})
+	if got := params.Properties()[0]; got.Value != "7" {
+		t.Errorf("mutating Properties() result changed the model: got %q, want 7", got.Value)
+	}
+	if got := len(params.Properties()); got != 4 {
+		t.Errorf("Properties() length = %d, want 4", got)
+	}
+	omitted := params.Omitted()
+	omitted[0] = "injected"
+	if got := params.Omitted()[0]; got != "fb" {
+		t.Errorf("mutating Omitted() result changed the model: got %q, want fb", got)
+	}
+}
+
+func TestRequestCarriesSelectionsAndNoCredentialField(t *testing.T) {
+	dir := t.TempDir()
+	req := archive.Request{
+		Operation:  archive.OperationCreate,
+		Inputs:     []string{filepath.Join(dir, "in.txt")},
+		TargetDir:  dir,
+		Format:     archive.Format7z,
+		Codec:      archive.CodecLZMA2,
+		Level:      selection(t, archive.LevelMaximum),
+		Encryption: archive.Encryption{Mode: archive.EncryptionAES256, EncryptHeaders: true},
+		CustomParameters: []archive.Property{
+			{Key: "d", Value: "64MiB"},
+		},
+		Overwrite: archive.OverwriteAsk,
+	}
+	data, err := json.Marshal(req)
+	must(t, err)
+	text := string(data)
+	for _, want := range []string{`"level":7`, `"encryption":{"mode":"aes256","encryptHeaders":true}`, `"customParameters":[{"key":"d","value":"64MiB"}]`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("request JSON missing %s: %s", want, text)
+		}
+	}
+	for _, forbidden := range []string{`"password"`, `"secret"`, `hunter2`} {
+		if strings.Contains(strings.ToLower(text), forbidden) {
+			t.Errorf("request JSON must not contain %s: %s", forbidden, text)
+		}
+	}
+	var decoded archive.Request
+	must(t, json.Unmarshal(data, &decoded))
+	if !reflect.DeepEqual(decoded, req) {
+		t.Errorf("round trip mismatch:\n got %+v\nwant %+v", decoded, req)
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"mygozip/internal/archive"
 	"mygozip/internal/command"
 	"mygozip/internal/enginehost"
+	"mygozip/internal/fileops"
 	"mygozip/internal/platform"
 	"mygozip/internal/settings"
 	"mygozip/internal/taskservice"
@@ -28,6 +29,7 @@ type Service struct {
 	caps         archive.Capabilities
 	gates        archive.StageGates
 	tasks        *taskservice.Service
+	files        *fileops.Service
 
 	memMu       sync.Mutex
 	memSettings settings.Settings
@@ -74,7 +76,17 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		svc.memSettings = settings.Default()
 	}
 	svc.gates = effectiveGates(opts.Gates, caps)
-	tasks, terr := taskservice.New(taskservice.Options{Engine: opts.Engine, Registry: opts.Registry, Share: svc.shareFollowUp})
+	// File management shares one fileops service between planning and task
+	// execution. Its only OS bridge is the injected platform Trash adapter:
+	// a refusal or an adapter that reports success without removing the source
+	// stays a fileops.ErrTrashFailed and never becomes a permanent delete.
+	svc.files = fileops.New(fileops.Config{Trash: fileops.TrashFunc(svc.trashForFileOps)})
+	tasks, terr := taskservice.New(taskservice.Options{
+		Engine:   opts.Engine,
+		Registry: opts.Registry,
+		Share:    svc.shareFollowUp,
+		FileOps:  svc.files,
+	})
 	if terr != nil {
 		return nil, fmt.Errorf("app: %w", terr)
 	}

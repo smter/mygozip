@@ -20,6 +20,7 @@ import (
 	"mygozip/internal/archive"
 	"mygozip/internal/command"
 	"mygozip/internal/enginehost"
+	"mygozip/internal/fileops"
 	"mygozip/internal/task"
 )
 
@@ -81,6 +82,12 @@ type Progress struct {
 	Phase Phase
 	Done  int64
 	Total int64
+	// File is the latest synchronous fileops progress while a file task runs;
+	// nil for archive tasks. Done and Total above are the aggregate entries the
+	// file task has observed across its items (Total is -1 until the task
+	// starts). File's phase, byte and entry counters are advisory and never
+	// promise completion.
+	File *fileops.Progress
 }
 
 // Prompt is a pending password request for one task. ID identifies it for
@@ -104,20 +111,89 @@ type FollowUpOutcome struct {
 	Error      string
 }
 
+// FileIntent is one confirmed filesystem operation: the command that produced
+// it, its immutable fileops plan and the explicit user confirmation issued for
+// that plan. The confirmation is valid for one plan and is never persisted,
+// copied into a TaskView/event or stored in settings. SubmitFileBatch never
+// re-plans and never retries implicitly.
+type FileIntent struct {
+	BatchID      task.BatchID
+	CommandID    command.ID
+	Plan         *fileops.Plan
+	Confirmation fileops.Confirmation
+}
+
+// FileErrorCode classifies a file task failure without exposing internals.
+type FileErrorCode string
+
+const (
+	FileErrorInvalidRequest FileErrorCode = "invalidRequest"
+	FileErrorUnsupported    FileErrorCode = "unsupported"
+	FileErrorConflict       FileErrorCode = "conflict"
+	FileErrorConfirmation   FileErrorCode = "confirmation"
+	FileErrorPlanStale      FileErrorCode = "planStale"
+	FileErrorSourceChanged  FileErrorCode = "sourceChanged"
+	FileErrorUnsafePath     FileErrorCode = "unsafePath"
+	FileErrorTrashFailed    FileErrorCode = "trashFailed"
+	FileErrorCancelled      FileErrorCode = "cancelled"
+	FileErrorFailed         FileErrorCode = "failed"
+)
+
+// FileError is the stable, secret-free failure of one file task. Message is
+// safe context from fileops and never contains a password (file operations
+// carry none).
+type FileError struct {
+	Code    FileErrorCode
+	Message string
+}
+
+// Error implements error.
+func (e *FileError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	return string(e.Code) + ": " + e.Message
+}
+
+// FileCounts summarizes the per-item outcomes of one file task.
+type FileCounts struct {
+	Done     int
+	Skipped  int
+	Partial  int
+	Failed   int
+	Canceled int
+}
+
+// FileResult is the terminal outcome of one file task. Result keeps fileops'
+// authoritative per-item Status, Published/Removed counts, Leftovers and
+// Canceled flag; Error is set when Run returned a failure; Artifacts lists the
+// clean absolute target paths that were actually published (empty for trash and
+// permanent delete); Counts summarizes item outcomes for the task center. No
+// plan, confirmation token or credential is exposed here.
+type FileResult struct {
+	fileops.Result
+	Error     *FileError
+	Artifacts []string
+	Counts    FileCounts
+}
+
 // TaskView is the current snapshot of one task. Result is the engine's
 // terminal result when one was produced; Error is set only when the task
 // itself failed; Prompt is set only while the task waits for a password;
 // FollowUp is set after the batch share follow-up, if any, has finished.
+// FileResult is the terminal outcome of a file task (instead of Result/Error);
+// it is nil for archive tasks.
 type TaskView struct {
-	ID        string
-	BatchID   task.BatchID
-	CommandID command.ID
-	State     task.TaskState
-	Progress  Progress
-	Prompt    *Prompt
-	Result    *archive.RunResult
-	Error     *enginehost.Error
-	FollowUp  *FollowUpOutcome
+	ID         string
+	BatchID    task.BatchID
+	CommandID  command.ID
+	State      task.TaskState
+	Progress   Progress
+	Prompt     *Prompt
+	Result     *archive.RunResult
+	Error      *enginehost.Error
+	FollowUp   *FollowUpOutcome
+	FileResult *FileResult
 }
 
 // TaskEvent is one observable change of one task. Seq is strictly increasing
@@ -128,16 +204,17 @@ type TaskView struct {
 // FollowUp mirror TaskView. Cleared reports that the terminal task record was
 // removed by ClearFinished.
 type TaskEvent struct {
-	TaskID   string
-	Seq      uint64
-	State    task.TaskState
-	Progress *Progress
-	Event    *archive.Event
-	Prompt   *Prompt
-	Result   *archive.RunResult
-	Error    *enginehost.Error
-	FollowUp *FollowUpOutcome
-	Cleared  bool
+	TaskID     string
+	Seq        uint64
+	State      task.TaskState
+	Progress   *Progress
+	Event      *archive.Event
+	Prompt     *Prompt
+	Result     *archive.RunResult
+	Error      *enginehost.Error
+	FollowUp   *FollowUpOutcome
+	FileResult *FileResult
+	Cleared    bool
 }
 
 // BatchCredential is an explicit, memory-only password source for one batch.

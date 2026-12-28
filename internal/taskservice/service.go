@@ -11,6 +11,7 @@ import (
 	"mygozip/internal/archive"
 	"mygozip/internal/command"
 	"mygozip/internal/enginehost"
+	"mygozip/internal/fileops"
 	"mygozip/internal/task"
 )
 
@@ -30,10 +31,36 @@ type Options struct {
 	// Share runs the batch share follow-up. Nil records a follow-up failure
 	// instead of silently dropping a requested share.
 	Share ShareFunc
+	// FileOps executes confirmed file plans. Nil uses a fileops service with no
+	// trash adapter, so trash plans fail as unsupported until one is wired. The
+	// app composes it with the platform trash adapter.
+	FileOps *fileops.Service
+}
+
+// taskKind distinguishes the two confirmed plan kinds that share this queue.
+// A live batch contains exactly one kind so a file task can never extend, or be
+// stranded by, an archive batch's share follow-up or credential lifetime.
+type taskKind uint8
+
+const (
+	taskKindArchive taskKind = iota + 1
+	taskKindFile
+)
+
+func (k taskKind) String() string {
+	switch k {
+	case taskKindArchive:
+		return "archive"
+	case taskKindFile:
+		return "file"
+	default:
+		return "unknown"
+	}
 }
 
 type batchState struct {
 	id     task.BatchID
+	kind   taskKind
 	active int
 	cred   *BatchCredential
 	tasks  []string
@@ -48,14 +75,21 @@ type taskRecord struct {
 	id              string
 	batch           task.BatchID
 	commandID       command.ID
+	kind            taskKind
 	plan            archive.OperationPlan
 	followUps       []command.FollowUp
-	target          task.TargetKey
+	filePlan        *fileops.Plan
+	fileConfirm     fileops.Confirmation
+	locks           []task.TargetKey
+	fileEntries     []int
+	fileDone        []int
+	fileTotal       int
 	state           task.TaskState
 	progress        Progress
 	prompt          *Prompt
 	pending         *pendingPrompt
 	result          *archive.RunResult
+	fileResult      *FileResult
 	err             *enginehost.Error
 	followUp        *FollowUpOutcome
 	cancel          context.CancelFunc
@@ -75,6 +109,7 @@ type Service struct {
 	engine     archive.Engine
 	registry   *command.Registry
 	share      ShareFunc
+	files      *fileops.Service
 	snapshotID string
 	build      archive.BuildInfo
 	closed     bool
@@ -108,10 +143,15 @@ func New(opts Options) (*Service, error) {
 	if registry == nil {
 		registry = command.DefaultRegistry()
 	}
+	files := opts.FileOps
+	if files == nil {
+		files = fileops.New(fileops.Config{})
+	}
 	return &Service{
 		engine:     opts.Engine,
 		registry:   registry,
 		share:      opts.Share,
+		files:      files,
 		snapshotID: caps.SnapshotID,
 		build:      caps.Build,
 		tasks:      make(map[string]*taskRecord),
@@ -145,16 +185,16 @@ func (s *Service) SubmitBatch(intents []JobIntent, opts SubmitOptions) ([]TaskVi
 	if len(intents) == 0 {
 		return nil, fmt.Errorf("%w: at least one job is required", ErrInvalidIntent)
 	}
-	targets := make([]task.TargetKey, len(intents))
+	locks := make([][]task.TargetKey, len(intents))
 	for i := range intents {
 		if err := s.validateIntent(&intents[i]); err != nil {
 			return nil, fmt.Errorf("job %d: %w", i, err)
 		}
-		key, err := targetKey(intents[i].Plan)
+		ls, err := archiveLocks(intents[i].Plan)
 		if err != nil {
 			return nil, fmt.Errorf("job %d: %w", i, err)
 		}
-		targets[i] = key
+		locks[i] = ls
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -163,6 +203,13 @@ func (s *Service) SubmitBatch(intents []JobIntent, opts SubmitOptions) ([]TaskVi
 	}
 	if opts.Credential != nil && opts.Credential.IsDestroyed() {
 		return nil, ErrCredentialDestroyed
+	}
+	// Reject mixing live archive and file intents in one batch before any
+	// credential check or state change: the batch can never end early.
+	for i := range intents {
+		if err := batchKindConflict(s.batches[intents[i].BatchID], taskKindArchive, intents[i].BatchID); err != nil {
+			return nil, fmt.Errorf("job %d: %w", i, err)
+		}
 	}
 	// Check every credential conflict before mutating any state, so a
 	// rejected batch never leaves partial tasks or an empty batch behind.
@@ -183,7 +230,7 @@ func (s *Service) SubmitBatch(intents []JobIntent, opts SubmitOptions) ([]TaskVi
 		intent := intents[i]
 		batch := s.batches[intent.BatchID]
 		if batch == nil {
-			batch = &batchState{id: intent.BatchID}
+			batch = &batchState{id: intent.BatchID, kind: taskKindArchive}
 			s.batches[intent.BatchID] = batch
 		}
 		if opts.Credential != nil && batch.cred == nil {
@@ -194,9 +241,10 @@ func (s *Service) SubmitBatch(intents []JobIntent, opts SubmitOptions) ([]TaskVi
 			id:        id,
 			batch:     intent.BatchID,
 			commandID: intent.CommandID,
+			kind:      taskKindArchive,
 			plan:      intent.Plan,
 			followUps: cloneFollowUps(intent.FollowUps),
-			target:    targets[i],
+			locks:     locks[i],
 			state:     task.Queued,
 			progress:  Progress{Phase: PhaseQueued, Total: -1},
 		}
@@ -241,38 +289,20 @@ func (s *Service) validateIntent(intent *JobIntent) error {
 	return nil
 }
 
-// targetKey returns the write-target coordination key. Tasks that write or
-// read under the same target root (or, for a read-only plan without a target,
-// the archive's directory) share a key and never run concurrently.
-func targetKey(plan archive.OperationPlan) (task.TargetKey, error) {
-	var raw string
-	switch {
-	case plan.Target.Root != "":
-		raw = plan.Target.Root
-	case plan.Source.Archive != nil:
-		raw = filepath.Dir(plan.Source.Archive.Path)
-	default:
-		return "", fmt.Errorf("%w: plan has no target root or archive source to coordinate on", ErrInvalidIntent)
-	}
-	key, err := task.NewTargetKey(raw)
-	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrInvalidIntent, err)
-	}
-	return key, nil
-}
-
-// startReadyLocked starts queued tasks in submission order whenever no active
-// task already holds their target key. Tasks for different target roots may
-// run concurrently; the engine itself may still serialize its worker calls.
+// startReadyLocked starts queued tasks in submission order whenever none of
+// their lock paths overlaps an active or already-started task. A task's lock
+// set conflicts when any path is equal or an ancestor/descendant of another,
+// so same-target and nested-path work is serialized while disjoint paths run
+// concurrently. The engine itself may still serialize its worker calls.
 func (s *Service) startReadyLocked() {
 	if s.closed {
 		return
 	}
-	held := make(map[task.TargetKey]bool)
+	var held [][]task.TargetKey
 	for _, id := range s.order {
 		rec := s.tasks[id]
 		if rec != nil && rec.state.IsActive() && rec.state != task.Queued {
-			held[rec.target] = true
+			held = append(held, rec.locks)
 		}
 	}
 	for _, id := range s.order {
@@ -280,10 +310,15 @@ func (s *Service) startReadyLocked() {
 		if rec == nil || rec.state != task.Queued {
 			continue
 		}
-		if held[rec.target] {
+		if locksConflict(rec.locks, held) {
 			continue
 		}
-		held[rec.target] = true
+		held = append(held, rec.locks)
+		if rec.kind == taskKindFile {
+			rec.progress.Total = int64(rec.fileTotal)
+			rec.progress.Done = 0
+			rec.progress.File = nil
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		rec.cancel = cancel
 		if !s.transitionLocked(rec, task.EventStart) {
@@ -298,6 +333,10 @@ func (s *Service) startReadyLocked() {
 
 func (s *Service) execute(rec *taskRecord, ctx context.Context) {
 	defer s.wg.Done()
+	if rec.kind == taskKindFile {
+		s.executeFile(rec, ctx)
+		return
+	}
 	runCtx := enginehost.WithPrompter(ctx, &taskPrompter{service: s, taskID: rec.id})
 	opts := archive.RunOptions{OnEvent: func(ev archive.Event) { s.observe(rec.id, ev) }}
 	result, err := s.engine.Run(runCtx, rec.plan, opts)
@@ -401,6 +440,13 @@ func (s *Service) finish(taskID string, result archive.RunResult, runErr error) 
 			job = s.finishTerminalLocked(rec)
 		}
 	}
+	s.finishEpilogueLocked(rec, job)
+}
+
+// finishEpilogueLocked runs after a terminal outcome is stored: it releases the
+// run context, starts queued tasks that are now unblocked and launches any
+// batch follow-up. Callers must hold s.mu; the mutex is unlocked before return.
+func (s *Service) finishEpilogueLocked(rec *taskRecord, job *followUpJob) {
 	if rec.cancel != nil {
 		rec.cancel()
 		rec.cancel = nil
@@ -508,6 +554,17 @@ func (s *Service) cancelLocked(rec *taskRecord) (*followUpJob, error) {
 	case rec.state.IsTerminal():
 		return nil, nil
 	case rec.state == task.Queued:
+		if rec.kind == taskKindFile {
+			// A file task cancelled before it started still has a typed
+			// terminal result: no item ran, Counts are zero and Artifacts empty.
+			fr := &FileResult{Canceled: true}
+			if rec.filePlan != nil {
+				fr.Op = rec.filePlan.Op()
+			}
+			rec.fileResult = fr
+			rec.filePlan = nil
+			rec.fileConfirm = fileops.Confirmation{}
+		}
 		if !s.terminalLocked(rec, task.EventCancelRequested, nil, nil) {
 			return nil, fmt.Errorf("%w: task can't be cancelled", ErrInvalidIntent)
 		}
@@ -949,17 +1006,18 @@ func (p *taskPrompter) Password(ctx context.Context, prompt enginehost.Prompt) (
 }
 
 func (s *Service) snapshotLocked(rec *taskRecord) TaskView {
-	progress := rec.progress
+	progress := cloneProgress(rec.progress)
 	return TaskView{
-		ID:        rec.id,
-		BatchID:   rec.batch,
-		CommandID: rec.commandID,
-		State:     rec.state,
-		Progress:  progress,
-		Prompt:    clonePrompt(rec.prompt),
-		Result:    cloneRunResult(rec.result),
-		Error:     cloneEngineError(rec.err),
-		FollowUp:  cloneFollowUpOutcome(rec.followUp),
+		ID:         rec.id,
+		BatchID:    rec.batch,
+		CommandID:  rec.commandID,
+		State:      rec.state,
+		Progress:   progress,
+		Prompt:     clonePrompt(rec.prompt),
+		Result:     cloneRunResult(rec.result),
+		Error:      cloneEngineError(rec.err),
+		FollowUp:   cloneFollowUpOutcome(rec.followUp),
+		FileResult: cloneFileResult(rec.fileResult),
 	}
 }
 
@@ -967,13 +1025,14 @@ func (s *Service) snapshotEventLocked(rec *taskRecord) TaskEvent {
 	view := s.snapshotLocked(rec)
 	progress := view.Progress
 	return TaskEvent{
-		TaskID:   view.ID,
-		State:    view.State,
-		Progress: &progress,
-		Prompt:   view.Prompt,
-		Result:   view.Result,
-		Error:    view.Error,
-		FollowUp: view.FollowUp,
+		TaskID:     view.ID,
+		State:      view.State,
+		Progress:   &progress,
+		Prompt:     view.Prompt,
+		Result:     view.Result,
+		Error:      view.Error,
+		FollowUp:   view.FollowUp,
+		FileResult: view.FileResult,
 	}
 }
 

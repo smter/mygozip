@@ -15,6 +15,7 @@ import (
 
 	"mygozip/internal/archive"
 	"mygozip/internal/command"
+	"mygozip/internal/fileops"
 	"mygozip/internal/platform"
 	"mygozip/internal/settings"
 	"mygozip/internal/taskservice"
@@ -33,6 +34,70 @@ type (
 	Progress        = taskservice.Progress
 	FollowUpOutcome = taskservice.FollowUpOutcome
 	Phase           = taskservice.Phase
+
+	// File-operation types and results, aliased so the UI imports only app.
+	// A FilePlan is an immutable read-only preflight; ConfirmFile is the only
+	// way to obtain the explicit FileConfirmation a FileIntent must carry.
+	FileRequest        = fileops.Request
+	FilePlan           = fileops.Plan
+	FileConfirmation   = fileops.Confirmation
+	FileReplacement    = fileops.Replacement
+	FileOp             = fileops.Op
+	FileConflictPolicy = fileops.ConflictPolicy
+	FileConflict       = fileops.Conflict
+	FileConflictError  = fileops.ConflictError
+	FileItemResult     = fileops.ItemResult
+	FilePublished      = fileops.Published
+	FileRemoved        = fileops.Removed
+	FileStatus         = fileops.Status
+	FileProgress       = fileops.Progress
+	FilePhase          = fileops.Phase
+	FileIntent         = taskservice.FileIntent
+	FileResult         = taskservice.FileResult
+	FileError          = taskservice.FileError
+	FileErrorCode      = taskservice.FileErrorCode
+	FileCounts         = taskservice.FileCounts
+)
+
+// File operation and conflict policy constants, aliased so a UI can build
+// FileRequest values without importing the fileops package.
+const (
+	OpCreateDir       = fileops.OpCreateDir
+	OpCreateFile      = fileops.OpCreateFile
+	OpCopy            = fileops.OpCopy
+	OpMove            = fileops.OpMove
+	OpRename          = fileops.OpRename
+	OpTrash           = fileops.OpTrash
+	OpDeletePermanent = fileops.OpDeletePermanent
+
+	ConflictAsk     = fileops.ConflictAsk
+	ConflictReplace = fileops.ConflictReplace
+	ConflictSkip    = fileops.ConflictSkip
+
+	FileStatusDone     = fileops.StatusDone
+	FileStatusSkipped  = fileops.StatusSkipped
+	FileStatusPartial  = fileops.StatusPartial
+	FileStatusFailed   = fileops.StatusFailed
+	FileStatusCanceled = fileops.StatusCanceled
+
+	FilePhasePrepare      = fileops.PhasePrepare
+	FilePhaseCopy         = fileops.PhaseCopy
+	FilePhasePublish      = fileops.PhasePublish
+	FilePhaseRemoveSource = fileops.PhaseRemoveSource
+	FilePhaseTrash        = fileops.PhaseTrash
+	FilePhaseRemove       = fileops.PhaseRemove
+	FilePhaseDone         = fileops.PhaseDone
+
+	FileErrorInvalidRequest = taskservice.FileErrorInvalidRequest
+	FileErrorUnsupported    = taskservice.FileErrorUnsupported
+	FileErrorConflict       = taskservice.FileErrorConflict
+	FileErrorConfirmation   = taskservice.FileErrorConfirmation
+	FileErrorPlanStale      = taskservice.FileErrorPlanStale
+	FileErrorSourceChanged  = taskservice.FileErrorSourceChanged
+	FileErrorUnsafePath     = taskservice.FileErrorUnsafePath
+	FileErrorTrashFailed    = taskservice.FileErrorTrashFailed
+	FileErrorCancelled      = taskservice.FileErrorCancelled
+	FileErrorFailed         = taskservice.FileErrorFailed
 )
 
 var (
@@ -54,6 +119,22 @@ var (
 	ErrInvalidPath = platform.ErrInvalidPath
 	// ErrMissing reports an item that no longer exists.
 	ErrMissing = platform.ErrMissing
+
+	// File-operation sentinels from fileops, exposed for callers that branch on
+	// PlanFile/ConfirmFile failures. Task failures carry FileResult.Error.Code.
+	ErrFileInvalidRequest       = fileops.ErrInvalidRequest
+	ErrFileUnsupported          = fileops.ErrUnsupported
+	ErrFileConflict             = fileops.ErrConflict
+	ErrFileConfirmationRequired = fileops.ErrConfirmationRequired
+	ErrFileConfirmationMismatch = fileops.ErrConfirmationMismatch
+	ErrFilePlanStale            = fileops.ErrPlanStale
+	ErrFileSourceChanged        = fileops.ErrSourceChanged
+	ErrFileSelfDescend          = fileops.ErrSelfDescend
+	ErrFileSamePath             = fileops.ErrSamePath
+	ErrFileOverlap              = fileops.ErrOverlap
+	ErrFilePathCollision        = fileops.ErrPathCollision
+	ErrFileUnsafeLink           = fileops.ErrUnsafeLink
+	ErrFileTrashFailed          = fileops.ErrTrashFailed
 )
 
 // NewBatchCredential copies password into an explicit, memory-only batch

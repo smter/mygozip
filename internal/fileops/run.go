@@ -34,17 +34,10 @@ func (s *Service) Run(ctx context.Context, plan *Plan, confirm Confirmation, opt
 		ctx = context.Background()
 	}
 	var res Result
-	if plan == nil {
-		return res, invalidf("nil plan")
+	if plan != nil {
+		res.Op = plan.req.Op
 	}
-	res.Op = plan.req.Op
-	if !confirm.ok {
-		return res, fmt.Errorf("%w: %s requires a Confirmation from Plan.Confirm", ErrConfirmationRequired, res.Op)
-	}
-	if confirm.plan != plan.id {
-		return res, fmt.Errorf("%w: confirmation belongs to another plan", ErrConfirmationMismatch)
-	}
-	if err := plan.validate(); err != nil {
+	if err := confirmationHeader(plan, confirm); err != nil {
 		return res, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -54,29 +47,9 @@ func (s *Service) Run(ctx context.Context, plan *Plan, confirm Confirmation, opt
 	if plan.req.Op == OpTrash && !s.trashAvailable() {
 		return res, unsupportedf("trash adapter is not configured; trash never falls back to permanent deletion")
 	}
-
-	confirmed := make(map[string]safefs.FileIdentity, len(confirm.repl))
-	if len(confirm.repl) > 0 && plan.req.Conflict != ConflictReplace {
-		return res, fmt.Errorf("%w: only replace plans take replacement confirmations", ErrConfirmationMismatch)
-	}
-	for _, r := range confirm.repl {
-		if r.Target == "" || r.Identity == (safefs.FileIdentity{}) {
-			return res, fmt.Errorf("%w: replacement confirmation is incomplete", ErrConfirmationMismatch)
-		}
-		if _, dup := confirmed[r.Target]; dup {
-			return res, fmt.Errorf("%w: duplicate replacement confirmation for %q", ErrConfirmationMismatch, r.Target)
-		}
-		matched := false
-		for _, c := range plan.conflicts {
-			if c.Target == r.Target && c.Identity == r.Identity && c.Replaceable {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return res, fmt.Errorf("%w: replacement for %q does not match a replaceable planned conflict", ErrConfirmationMismatch, r.Target)
-		}
-		confirmed[r.Target] = r.Identity
+	confirmed, err := plannedReplacements(plan, confirm)
+	if err != nil {
+		return res, err
 	}
 
 	var root *safefs.Root

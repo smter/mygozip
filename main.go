@@ -1,66 +1,270 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"runtime"
-	"time"
+	"strings"
 
 	"github.com/egoist/mygo"
+	_ "github.com/egoist/mygo/plugins/automation"
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+
+	"mygozip/internal/app"
+	"mygozip/internal/archive"
+	"mygozip/internal/enginehost"
+	"mygozip/internal/platform"
+	"mygozip/internal/settings"
+	appui "mygozip/internal/ui"
 )
 
-// Greeter is callable from the frontend: `mygo generate` turns its methods
-// into typed TypeScript functions in src/mygo.ts.
-type Greeter struct{}
+// appVersion and buildType are the build's own description, shown by About and
+// the diagnostics export. Release packaging may override them with -ldflags
+// "-X main.appVersion=... -X main.buildType=release"; a local build stays an
+// honest development build.
+var (
+	appVersion = "0.1.0"
+	buildType  = "development"
+)
 
-// Greet returns a greeting for name.
-func (Greeter) Greet(name string) string {
-	if name == "" {
-		name = "stranger"
+// verifiedGates are the stage gates this composition root turns on. Reading,
+// safe extraction and creation on the verified main profile, the app/UI command
+// path and the system share sheet were independently verified; the engine
+// sanitizes write gates against the live platform (so Windows still reports
+// them unsupported). Filesystem mutation, modification, hashing, splitting/SFX,
+// benchmark, version control and native extensions stay off until their own
+// verification passes: an unverified path is never advertised as available.
+func verifiedGates() archive.StageGates {
+	return archive.StageGates{
+		archive.GateRead:        true,
+		archive.GateExtractSafe: true,
+		archive.GateCreate:      true,
+		archive.GateShare:       true,
+		archive.GateAppUI:       true,
 	}
-	return "Hello, " + name + "! This message comes from Go."
 }
-
-// SystemInfo describes the machine the app runs on.
-type SystemInfo struct {
-	OS        string `json:"os"`
-	Arch      string `json:"arch"`
-	GoVersion string `json:"goVersion"`
-}
-
-// Info returns information about the system.
-func (Greeter) Info() SystemInfo {
-	return SystemInfo{OS: runtime.GOOS, Arch: runtime.GOARCH, GoVersion: runtime.Version()}
-}
-
-// Tick is sent to the page every second.
-var Tick = mygo.NewEvent[time.Time]("tick")
 
 func main() {
-	mygo.Bind(Greeter{})
-
+	var cleanup func()
 	mygo.App.WhenReady(func() {
-		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:           "mygozip",
-			Width:           960,
-			Height:          640,
-			MinWidth:        480,
-			MinHeight:       360,
-			BackgroundColor: "light-dark(#f6f7f9, #0f1115)", // the page's --bg in src/style.css
-			// Opens where the user left it last time.
-			StateKey: "main",
-			// The frontend: devUrl during `mygo dev`, frontendDist
-			// embedded by `mygo build` otherwise (see mygo.json).
-			URL: "/",
-		})
-		go func() {
-			for t := range time.Tick(time.Second) {
-				if Tick.Emit(win, t) != nil {
-					return // the window was closed
-				}
-			}
-		}()
+		c, err := startApp()
+		if err != nil {
+			showStartupError(err)
+			return
+		}
+		cleanup = c
 	})
 	if err := mygo.App.Run(); err != nil {
-		log.Fatal(err)
+		log.Printf("mygozip: %v", err)
 	}
+	if cleanup != nil {
+		cleanup()
+	}
+}
+
+// startApp wires the real engine, settings, application service and native UI,
+// then opens the one main window. It returns the cleanup that stops the
+// controller, service and engine after the event loop ends.
+func startApp() (func(), error) {
+	plat, display, err := hostPlatform()
+	if err != nil {
+		return nil, err
+	}
+	workerPath, moduleDir, err := locateWorker()
+	if err != nil {
+		return nil, err
+	}
+	ctx := context.Background()
+	gates := verifiedGates()
+	eng, err := enginehost.OpenEngine(ctx, enginehost.EngineOptions{
+		WorkerPath: workerPath,
+		ModuleDir:  moduleDir,
+		Gates:      gates,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("the archive engine could not start: %w", err)
+	}
+	userData, err := mygo.App.Path(mygo.PathUserData)
+	if err != nil {
+		_ = eng.Close()
+		return nil, fmt.Errorf("the user data folder is unavailable: %w", err)
+	}
+	if err := os.MkdirAll(userData, 0o700); err != nil {
+		_ = eng.Close()
+		return nil, fmt.Errorf("the user data folder cannot be created: %w", err)
+	}
+	store, err := settings.Open(filepath.Join(userData, "settings.json"))
+	if err != nil {
+		_ = eng.Close()
+		return nil, fmt.Errorf("the settings could not be read: %w", err)
+	}
+	svc, err := app.New(ctx, app.Options{
+		Engine:       eng,
+		Platform:     platform.NewSystem(),
+		Settings:     store,
+		Gates:        gates,
+		PlatformName: plat,
+	})
+	if err != nil {
+		_ = eng.Close()
+		return nil, err
+	}
+	ctrl, err := appui.New(appui.Options{
+		Service:      svc,
+		Version:      appVersion,
+		BuildType:    buildType,
+		Platform:     display,
+		OS:           runtime.GOOS,
+		Arch:         runtime.GOARCH,
+		InitialPaths: launchPaths(),
+	})
+	if err != nil {
+		_ = svc.Close()
+		_ = eng.Close()
+		return nil, err
+	}
+	win := mygo.NewWindow(mygo.WindowOptions{
+		Title:           "MyGoZip",
+		Width:           1180,
+		Height:          760,
+		MinWidth:        960,
+		MinHeight:       600,
+		StateKey:        "main",
+		BackgroundColor: "light-dark(#f5f6f8, #101114)",
+		Content:         ui.View(ctrl.View()),
+	})
+	ctrl.AttachWindow(win)
+
+	// Closing the window or quitting with active tasks asks first; the quit
+	// dialog cancels them before the app quits.
+	win.OnClose(func(e *mygo.CloseEvent) {
+		if ctrl.ShouldConfirmQuit() {
+			e.PreventDefault()
+			ctrl.PromptQuit()
+		}
+	})
+	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
+		if ctrl.ShouldConfirmQuit() {
+			e.PreventDefault()
+			ctrl.PromptQuit()
+		}
+	})
+	mygo.App.OnOpenFiles(func(paths []string) {
+		ctrl.HandleOpenFiles(paths)
+	})
+	cleanup := func() {
+		ctrl.Close()
+		_ = svc.Close()
+		_ = eng.Close()
+	}
+	return cleanup, nil
+}
+
+// hostPlatform maps the build target to the only two verified product
+// platforms. Linux is not a verified target and is refused instead of
+// pretending its commands are available.
+func hostPlatform() (archive.Platform, string, error) {
+	switch runtime.GOOS {
+	case "darwin":
+		return archive.PlatformMacOS, "macOS", nil
+	case "windows":
+		return archive.PlatformWindows, "Windows", nil
+	}
+	return "", runtime.GOOS, fmt.Errorf("MyGoZip supports macOS and Windows only; %s is not a verified platform", runtime.GOOS)
+}
+
+// locateWorker finds the fixed engine worker executable and its module
+// directory. MYGOZIP_WORKER_BIN (and optionally MYGOZIP_WORKER_DIR) is the
+// explicit override for development and tests; otherwise the packaged
+// Resources folder is searched for a platform folder or the packaged layout.
+func locateWorker() (string, string, error) {
+	if env := strings.TrimSpace(os.Getenv("MYGOZIP_WORKER_BIN")); env != "" {
+		bin, err := filepath.Abs(env)
+		if err != nil {
+			return "", "", fmt.Errorf("MYGOZIP_WORKER_BIN: %w", err)
+		}
+		if err := workerExecutable(bin); err != nil {
+			return "", "", fmt.Errorf("MYGOZIP_WORKER_BIN: %w", err)
+		}
+		dir := strings.TrimSpace(os.Getenv("MYGOZIP_WORKER_DIR"))
+		if dir == "" {
+			dir = filepath.Dir(bin)
+		}
+		return bin, dir, nil
+	}
+	resources, err := mygo.App.Path(mygo.PathResources)
+	if err != nil {
+		return "", "", fmt.Errorf("the app resources folder is unavailable: %w", err)
+	}
+	candidates := []string{
+		filepath.Join(resources, runtime.GOOS+"-"+runtime.GOARCH, "bin", "engine-worker"),
+		filepath.Join(resources, "bin", "engine-worker"),
+	}
+	var tried []string
+	for _, bin := range candidates {
+		tried = append(tried, bin)
+		if err := workerExecutable(bin); err == nil {
+			return bin, filepath.Dir(bin), nil
+		}
+	}
+	return "", "", fmt.Errorf("the bundled engine worker was not found (tried %s); set MYGOZIP_WORKER_BIN for a development build", strings.Join(tried, ", "))
+}
+
+func workerExecutable(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("no file at %s", path)
+		}
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", path)
+	}
+	if info.Mode()&0o111 == 0 {
+		return fmt.Errorf("%s is not executable", path)
+	}
+	return nil
+}
+
+// launchPaths are the filesystem paths passed on the command line, such as a
+// development run with an archive argument.
+func launchPaths() []string {
+	args := os.Args[1:]
+	paths := make([]string, 0, len(args))
+	for _, a := range args {
+		if a == "" || strings.HasPrefix(a, "-") {
+			continue
+		}
+		paths = append(paths, a)
+	}
+	return paths
+}
+
+// showStartupError opens a small honest window when the engine or data folder
+// cannot start, so the failure is visible instead of a silent exit.
+func showStartupError(err error) {
+	msg := err.Error()
+	mygo.NewWindow(mygo.WindowOptions{
+		Title:           "MyGoZip",
+		Width:           660,
+		Height:          380,
+		MinWidth:        480,
+		MinHeight:       260,
+		BackgroundColor: "light-dark(#f5f6f8, #101114)",
+		Content: ui.View(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(24), s.Gap(12), s.Background(s.Palette.Background)).Children(func() {
+				ui.Text("MyGoZip could not start").Style(s.FontSize(18), s.FontWeight(s.Bold))
+				ui.Text("No archive operation was performed.").Style(s.TextColor(s.Palette.TextMuted))
+				ui.Text(msg).Style(s.FontSize(13), s.MaxLines(8)).Label("startup error")
+				ui.Row().Style(s.Gap(8)).Children(func() {
+					ui.PrimaryButton("Quit").OnClick(func() { mygo.App.Quit() })
+				})
+			})
+		}),
+	})
 }

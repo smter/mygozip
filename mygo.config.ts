@@ -1,20 +1,14 @@
 import { defineConfig } from "mygo-cli";
 
+// MyGoZip is a native-UI MyGo application: the window is drawn by package ui
+// (see main.go), with no web frontend embedded or served.
 export default defineConfig({
-  name: "mygozip",
-  identifier: "com.example.mygozip",
+  name: "MyGoZip",
+  identifier: "com.mygozip.app",
   version: "0.1.0",
-  // `mygo dev` runs devCommand and loads devUrl; `mygo build` runs
-  // buildCommand and embeds frontendDist into the app.
-  devUrl: "http://localhost:5173",
-  devCommand: "bun run dev:web",
-  buildCommand: "bun run build:web",
-  frontendDist: "dist",
-  bindings: "src/mygo.ts",
+  // The app's own icon (drawn for this project; not copied from NanaZip).
+  icon: "assets/icons/app-icon.png",
   out: "build",
-  // Phones: `mygo dev -platform ios` and `-platform android` run the app on a
-  // simulator, an emulator or a device (`mygo devices` lists them, and
-  // `mygo doctor` tells what is missing). What devices and stores need:
-  // ios: { team: "ABCDE12345", infoPlist: { NSCameraUsageDescription: "Scan receipts." } },
-  // android: { keystore: "upload.jks", keyAlias: "upload", permissions: ["CAMERA"] },
+  // Native UI only: Linux packages need GTK alone and not WebKitGTK.
+  linux: { webview: false },
 });

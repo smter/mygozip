@@ -1,0 +1,234 @@
+// Package taskservice turns confirmed archive plans into queued, observable
+// tasks. It serializes tasks that write into the same target root, runs each
+// plan once through the archive engine, merges progress for slow subscribers
+// without losing state, prompts, observations or terminal outcomes, and runs
+// the batch share follow-up only for fully completed tasks.
+//
+// Passwords are never stored in a task record, plan, event or JSON. A password
+// reaches one engine prompt either from an explicit memory-only BatchCredential
+// (reused only inside the current batch and destroyed when the batch ends) or
+// from AnswerPrompt, which builds a fresh opaque enginehost.Secret for each
+// answer.
+package taskservice
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+
+	"mygozip/internal/archive"
+	"mygozip/internal/command"
+	"mygozip/internal/enginehost"
+	"mygozip/internal/task"
+)
+
+var (
+	// ErrClosed reports that the service was closed.
+	ErrClosed = errors.New("taskservice: service is closed")
+	// ErrTaskNotFound reports an unknown task id.
+	ErrTaskNotFound = errors.New("taskservice: task not found")
+	// ErrInvalidIntent reports a job that is not a confirmed, runnable job.
+	ErrInvalidIntent = errors.New("taskservice: invalid job intent")
+	// ErrNoPendingPrompt reports an answer that does not match a password
+	// prompt the task is currently waiting on.
+	ErrNoPendingPrompt = errors.New("taskservice: no matching pending prompt")
+	// ErrCredentialDestroyed reports a batch credential that was already wiped.
+	ErrCredentialDestroyed = errors.New("taskservice: batch credential was destroyed")
+	// ErrBatchCredentialConflict reports two different credentials for one batch.
+	ErrBatchCredentialConflict = errors.New("taskservice: the batch already has a different credential")
+)
+
+// JobIntent is one confirmed job: the command that produced it, its confirmed
+// plan and the follow-ups requested by the command. Submit never re-plans.
+type JobIntent struct {
+	BatchID   task.BatchID
+	CommandID command.ID
+	Plan      archive.OperationPlan
+	FollowUps []command.FollowUp
+}
+
+// SubmitOptions carries transient per-submission inputs that never enter a
+// task record.
+type SubmitOptions struct {
+	// Credential explicitly enables password reuse inside this task's batch.
+	// Nil keeps prompts interactive: the task waits for AnswerPrompt and
+	// never guesses an empty password.
+	Credential *BatchCredential
+}
+
+// Phase names what a task is doing. It is derived from the task state, so it
+// never claims work that has not started: a queued task is queued, and a
+// cancelled-before-start task is already terminal.
+type Phase string
+
+const (
+	PhaseQueued             Phase = "queued"
+	PhaseRunning            Phase = "running"
+	PhaseWaitingForConflict Phase = "waitingForConflict"
+	PhaseWaitingForPassword Phase = "waitingForPassword"
+	PhaseCancelling         Phase = "cancelling"
+	PhaseDone               Phase = "done"
+)
+
+// Progress is the latest honest progress of a task. Done and Total are the
+// cumulative units the engine itself reports (the current worker reports bytes
+// for Test and completed items for extract/create); Total is -1 when unknown
+// and is never invented, and Done never decreases. These numbers are advisory
+// progress only, not a quota: this service enforces no input-size or byte
+// budget and promises no resource limit.
+type Progress struct {
+	Phase Phase
+	Done  int64
+	Total int64
+}
+
+// Prompt is a pending password request for one task. ID identifies it for
+// AnswerPrompt; Kind and Message are safe context from the engine and never
+// contain a password.
+type Prompt struct {
+	ID      uint64
+	TaskID  string
+	Kind    string
+	Message string
+}
+
+// FollowUpOutcome reports the result of the batch's automatic system-share
+// follow-up. SheetShown is true only when the share call returned nil, which
+// means the sheet was shown, not that the user sent or completed anything.
+// Error is set when the call failed; the task stays completed and its
+// artifacts stay in place either way.
+type FollowUpOutcome struct {
+	Kind       command.FollowUpKind
+	SheetShown bool
+	Error      string
+}
+
+// TaskView is the current snapshot of one task. Result is the engine's
+// terminal result when one was produced; Error is set only when the task
+// itself failed; Prompt is set only while the task waits for a password;
+// FollowUp is set after the batch share follow-up, if any, has finished.
+type TaskView struct {
+	ID        string
+	BatchID   task.BatchID
+	CommandID command.ID
+	State     task.TaskState
+	Progress  Progress
+	Prompt    *Prompt
+	Result    *archive.RunResult
+	Error     *enginehost.Error
+	FollowUp  *FollowUpOutcome
+}
+
+// TaskEvent is one observable change of one task. Seq is strictly increasing
+// across the service; a subscriber may see gaps only for coalesced progress.
+// State is always the state after the change. Progress is the latest honest
+// snapshot. Prompt is set when a password prompt appears. Event carries a
+// warning or item failure observation, never progress. Result, Error and
+// FollowUp mirror TaskView. Cleared reports that the terminal task record was
+// removed by ClearFinished.
+type TaskEvent struct {
+	TaskID   string
+	Seq      uint64
+	State    task.TaskState
+	Progress *Progress
+	Event    *archive.Event
+	Prompt   *Prompt
+	Result   *archive.RunResult
+	Error    *enginehost.Error
+	FollowUp *FollowUpOutcome
+	Cleared  bool
+}
+
+// BatchCredential is an explicit, memory-only password source for one batch.
+// The UI creates it only when the user opts into reusing a password inside the
+// current batch. It has no JSON or String form and is never stored in a task
+// record, settings, history or logs. Every answer gets a fresh opaque
+// enginehost.Secret copy. The service destroys it when the batch finishes or
+// the service closes; it must not be reused across sessions.
+type BatchCredential struct {
+	mu        sync.Mutex
+	password  []byte
+	destroyed bool
+}
+
+// NewBatchCredential copies password into a transient batch credential.
+func NewBatchCredential(password []byte) *BatchCredential {
+	return &BatchCredential{password: append([]byte(nil), password...)}
+}
+
+// Destroy wipes the password bytes and makes the credential unusable. It is
+// safe to call more than once.
+func (c *BatchCredential) Destroy() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.password != nil {
+		for i := range c.password {
+			c.password[i] = 0
+		}
+		c.password = nil
+	}
+	c.destroyed = true
+}
+
+// IsDestroyed reports whether the credential was destroyed.
+func (c *BatchCredential) IsDestroyed() bool {
+	if c == nil {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.destroyed
+}
+
+// Password answers one engine prompt with a fresh opaque Secret copy. It
+// implements enginehost.Prompter, so planning and running can use the same
+// explicit source without exposing the password bytes.
+func (c *BatchCredential) Password(ctx context.Context, prompt enginehost.Prompt) (enginehost.Secret, error) {
+	if c == nil {
+		return enginehost.Secret{}, ErrCredentialDestroyed
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.destroyed {
+		return enginehost.Secret{}, ErrCredentialDestroyed
+	}
+	return enginehost.NewSecret(c.password), nil
+}
+
+func (s *Service) newTaskIDLocked() string {
+	s.nextTask++
+	return fmt.Sprintf("task-%d", s.nextTask)
+}
+
+// Subscription is one live task-event stream. A slow reader never blocks the
+// runner: progress coalesces to the latest value per task while state changes,
+// prompts, warnings, item failures, terminal outcomes and follow-up results
+// queue without loss. Close (or Service.Close) ends the stream and closes
+// Events().
+type Subscription struct {
+	service *Service
+	ch      chan TaskEvent
+	notify  chan struct{}
+	done    chan struct{}
+	once    sync.Once
+}
+
+// Events returns the event stream. It is closed after Close or Service.Close.
+func (sub *Subscription) Events() <-chan TaskEvent { return sub.ch }
+
+// Close stops the subscription; it is safe to call more than once.
+func (sub *Subscription) Close() {
+	if sub == nil {
+		return
+	}
+	sub.once.Do(func() {
+		close(sub.done)
+		if sub.service != nil {
+			sub.service.removeSubscriber(sub)
+		}
+	})
+}

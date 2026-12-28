@@ -1,0 +1,4 @@
+LIBRARY MyGoZipShell
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

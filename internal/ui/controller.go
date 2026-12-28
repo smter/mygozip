@@ -110,6 +110,10 @@ type Controller struct {
 	historyItems *ui.Signal[[]historyView]
 	patternOpen  *ui.Signal[bool]
 	pattern      *patternForm
+	// hashUI is this window's private hash/checksum dialog state. It is
+	// created and used on the UI thread and dropped by Close, so no closed
+	// window leaves dialog forms or signals reachable.
+	hashUI       *hashState
 	passwordOpen *ui.Signal[bool]
 	password     *passwordForm
 	quitOpen     *ui.Signal[bool]
@@ -528,6 +532,7 @@ func (c *Controller) Close() {
 	}
 	c.clearBatchPasswords()
 	c.clearDialogPasswords()
+	c.closeHashState()
 }
 
 // HandleOpenFiles opens paths delivered by an OS open-file event or the

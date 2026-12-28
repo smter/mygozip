@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	s "github.com/egoist/mygo/style"
@@ -33,23 +32,37 @@ type hashState struct {
 	resultsTask   string
 }
 
-var hashStates = struct {
-	sync.Mutex
-	m map[*Controller]*hashState
-}{m: map[*Controller]*hashState{}}
-
+// hashState returns this controller's hash dialog state. The state is owned by
+// the Controller (see Controller.hashUI), created and used only on the UI
+// thread, and dropped by Controller.Close through closeHashState; no package
+// level registry keeps a closed controller or its dialog signals reachable.
+// A closed controller never creates or exposes hash state again.
 func (c *Controller) hashState() *hashState {
-	hashStates.Lock()
-	defer hashStates.Unlock()
-	st := hashStates.m[c]
-	if st == nil {
-		st = &hashState{
+	if c.closed {
+		return nil
+	}
+	if c.hashUI == nil {
+		c.hashUI = &hashState{
 			overwriteOpen: ui.NewSignal(false),
 			resultsOpen:   ui.NewSignal(false),
 		}
-		hashStates.m[c] = st
 	}
-	return st
+	return c.hashUI
+}
+
+// closeHashState runs on the UI thread from Controller.Close. It drops the
+// transient forms, task reference and dialog signals so a closed window keeps
+// no disposed hash signals reachable from the controller.
+func (c *Controller) closeHashState() {
+	st := c.hashUI
+	if st == nil {
+		return
+	}
+	st.overwriteForm = nil
+	st.resultsTask = ""
+	st.overwriteOpen = nil
+	st.resultsOpen = nil
+	c.hashUI = nil
 }
 
 type hashOverwriteForm struct {
@@ -153,6 +166,9 @@ func (c *Controller) startHashOperation(p *Pane, id command.ID, algorithm archiv
 			source := req.Inputs[0]
 			c.post(func() {
 				st := c.hashState()
+				if st == nil {
+					return
+				}
 				st.overwriteForm = &hashOverwriteForm{
 					commandID: id, p: p, req: req, sel: sel, source: source, target: target, batch: batch,
 					busy: ui.NewSignal(false), err: ui.NewSignal(""),
@@ -183,6 +199,9 @@ func planHasWarning(plan archive.OperationPlan, code string) bool {
 }
 
 func (c *Controller) hashSubmitted(id command.ID) {
+	if c.closed {
+		return
+	}
 	c.refreshTasks()
 	c.taskOpen.Set(true)
 	c.toast("toast.taskQueued", c.trPeek(cmdLabelKey(string(id))))
@@ -225,6 +244,9 @@ func (c *Controller) submitHashOverwrite(form *hashOverwriteForm) {
 		return
 	}
 	st := c.hashState()
+	if st == nil {
+		return
+	}
 	inv, err := c.resolveHashSelection(form.commandID, form.sel)
 	if err != nil || !inv.Present || !inv.Availability.Available {
 		form.err.Set(c.hashUnavailableText(inv, err))
@@ -270,9 +292,12 @@ func (c *Controller) submitHashOverwrite(form *hashOverwriteForm) {
 }
 
 // mountHashDialogs is called once from the main view. The dialogs read their
-// forms from controller-attached state so no Controller fields are added here.
+// forms from the controller-owned hash state created for this window.
 func (c *Controller) mountHashDialogs() {
 	st := c.hashState()
+	if st == nil {
+		return
+	}
 	c.hashOverwriteDialog(st)
 	c.hashResultsDialog(st)
 }
@@ -309,6 +334,9 @@ func (c *Controller) hashOverwriteDialog(st *hashState) {
 
 func (c *Controller) openHashResults(taskID string) {
 	st := c.hashState()
+	if st == nil {
+		return
+	}
 	st.resultsTask = taskID
 	st.resultsOpen.Set(true)
 }
@@ -613,9 +641,24 @@ func (c *Controller) hashTaskText(v app.TaskView) string {
 		return b.String()
 	}
 	b.WriteString("\n")
+	counts := ""
 	if rk := r.Checksum; rk != nil {
 		b.WriteString(c.hiPeek("hash.results.checksumFile") + ": " + rk.File + "\n")
-		b.WriteString(c.hashCountsText(rk) + "\n")
+		counts = c.hashCountsText(rk)
+	}
+	// Copy text keeps the aggregate failure count next to the per-status
+	// counts (for verify and digest failures alike) while the per-entry and
+	// per-failure detail lines below stay in place.
+	if len(r.Failures) > 0 {
+		if counts != "" {
+			counts += " · "
+		}
+		counts += c.hiPeek("hash.counts.failures", len(r.Failures))
+	}
+	if counts != "" {
+		b.WriteString(counts + "\n")
+	}
+	if rk := r.Checksum; rk != nil {
 		for _, e := range rk.Entries {
 			b.WriteString("[" + c.hashStatusLabel(e.Status) + "] " + e.Path + " · " + e.Algorithm)
 			if e.Expected != "" {

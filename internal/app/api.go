@@ -17,6 +17,7 @@ import (
 	"mygozip/internal/command"
 	"mygozip/internal/fileops"
 	"mygozip/internal/platform"
+	"mygozip/internal/resourcebudget"
 	"mygozip/internal/settings"
 	"mygozip/internal/taskservice"
 )
@@ -169,6 +170,15 @@ type Options struct {
 	// Settings is the non-password settings store. Nil keeps settings in memory
 	// for this service only.
 	Settings *settings.Store
+	// Budget is the shared logical admission ledger for staging archive runs.
+	// Production composition roots create it from the same configured policy
+	// passed to the engine's fixed RunPolicy and share it with both the engine
+	// and this service. When nil, New refuses a mismatch with an engine that
+	// exposes RunPolicy and otherwise builds a non-nil budget from that fixed
+	// policy (or the Auto defaults for engines without the getter). New never
+	// hands the task service a nil budget in production; a nil taskservice
+	// Budget remains only a direct-unit-test compatibility path.
+	Budget *resourcebudget.Budget
 	// Registry is the one command catalog. Nil uses command.DefaultRegistry().
 	Registry *command.Registry
 	// Gates are the independently verified app/platform gates (for example
@@ -182,6 +192,23 @@ type Options struct {
 	// PlatformName is the host platform for command availability. Empty derives
 	// it from the build target (darwin => macOS, windows => Windows).
 	PlatformName archive.Platform
+}
+
+// ResourceStatus is a read-only snapshot distinguishing the persisted
+// configuration from the fixed policy the running engine and shared ledger
+// actually use. Effective and Usage come from the startup composition and do
+// not change when SaveSettings writes a new configuration; RestartRequired is
+// true exactly when the saved configuration is valid and resolves to a policy
+// different from Effective. A resource change therefore needs a process
+// restart, never a live engine reopen or ledger setter. All values are logical
+// in-process ceilings, not OS memory, RSS or disk quotas.
+type ResourceStatus struct {
+	Configured        settings.Resources
+	ConfiguredPolicy  resourcebudget.Policy
+	ConfiguredInvalid bool
+	Effective         resourcebudget.Policy
+	Usage             resourcebudget.Usage
+	RestartRequired   bool
 }
 
 // Compile-time check that the production adapter satisfies Platform.

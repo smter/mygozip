@@ -11,6 +11,8 @@ import (
 	"github.com/egoist/mygo"
 
 	"mygozip/internal/appconfig"
+	"mygozip/internal/resourcebudget"
+	"mygozip/internal/settings"
 )
 
 type pathCall struct {
@@ -192,6 +194,69 @@ func TestConfigureUserDataAppliesToMyGoPaths(t *testing.T) {
 		got, err := mygo.App.Path(name)
 		if err != nil || got != expected {
 			t.Fatalf("mygo.App.Path(%s) = %q, %v; want %q", name, got, err, expected)
+		}
+	}
+}
+
+func TestResourceBudgetForResolvedSettings(t *testing.T) {
+	autoPolicy, autoBudget, err := resourceBudgetFor(settings.DefaultResources())
+	if err != nil {
+		t.Fatalf("resourceBudgetFor(Auto): %v", err)
+	}
+	if autoPolicy != resourcebudget.DefaultPolicy() || autoBudget == nil || autoBudget.Policy() != autoPolicy {
+		t.Fatalf("Auto budget = %+v / %+v, want shared Auto defaults", autoPolicy, autoBudget)
+	}
+	if usage := autoBudget.Usage(); usage.UsedBytes != 0 || usage.ActiveSlots != 0 || usage.ActiveLeases != 0 {
+		t.Fatalf("fresh Auto budget usage = %+v, want empty", usage)
+	}
+
+	custom := settings.Resources{
+		Mode: settings.ResourceModeCustom, MaxRunBytes: 1 << 20, SharedBytes: 2 << 20,
+		MaxConcurrentRuns: 2, MaxEntries: 100, MaxListingBytes: 1 << 20,
+	}
+	want := resourcebudget.Policy{
+		MaxRunBytes: 1 << 20, SharedBytes: 2 << 20, MaxConcurrentRuns: 2, MaxEntries: 100, MaxListingBytes: 1 << 20,
+	}
+	policy, budget, err := resourceBudgetFor(custom)
+	if err != nil {
+		t.Fatalf("resourceBudgetFor(Custom): %v", err)
+	}
+	if policy != want || budget == nil || budget.Policy() != want {
+		t.Fatalf("Custom budget = %+v / %+v, want %+v", policy, budget, want)
+	}
+
+	// The startup source is the private settings store: a missing file resolves
+	// Auto, and a saved Custom document resolves the same policy after reopening.
+	root := t.TempDir()
+	path := filepath.Join(root, "settings.json")
+	store, err := settings.Open(path)
+	if err != nil {
+		t.Fatalf("settings.Open(missing): %v", err)
+	}
+	if policy, budget, err := resourceBudgetFor(store.Get().Resources); err != nil || policy != resourcebudget.DefaultPolicy() || budget.Policy() != policy {
+		t.Fatalf("resourceBudgetFor(store default) = %+v / %+v, %v; want Auto", policy, budget, err)
+	}
+	next := store.Get()
+	next.Resources = custom
+	if err := store.Set(next); err != nil {
+		t.Fatalf("store.Set(Custom): %v", err)
+	}
+	reopened, err := settings.Open(path)
+	if err != nil {
+		t.Fatalf("settings.Open(reopened): %v", err)
+	}
+	if policy, budget, err := resourceBudgetFor(reopened.Get().Resources); err != nil || policy != want || budget.Policy() != want {
+		t.Fatalf("resourceBudgetFor(reopened Custom) = %+v / %+v, %v; want %+v", policy, budget, err, want)
+	}
+
+	for _, invalid := range []settings.Resources{
+		{},
+		{Mode: settings.ResourceModeAuto, MaxRunBytes: 1},
+		{Mode: settings.ResourceModeCustom},
+		{Mode: settings.ResourceModeCustom, MaxRunBytes: 1 << 20, SharedBytes: 1 << 20, MaxConcurrentRuns: 1, MaxEntries: 0, MaxListingBytes: 1 << 20},
+	} {
+		if _, budget, err := resourceBudgetFor(invalid); err == nil || budget != nil {
+			t.Fatalf("resourceBudgetFor(%+v) = %v, %v; want error and nil budget", invalid, budget, err)
 		}
 	}
 }

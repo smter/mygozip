@@ -12,6 +12,7 @@ import (
 	"mygozip/internal/command"
 	"mygozip/internal/enginehost"
 	"mygozip/internal/fileops"
+	"mygozip/internal/resourcebudget"
 	"mygozip/internal/task"
 )
 
@@ -35,6 +36,13 @@ type Options struct {
 	// trash adapter, so trash plans fail as unsupported until one is wired. The
 	// app composes it with the platform trash adapter.
 	FileOps *fileops.Service
+	// Budget is the shared logical admission ledger for staging archive runs
+	// (Extract/Create and the future Modify/Update path). Production callers
+	// always pass a non-nil Budget from the app composition root, shared with
+	// the engine's fixed RunPolicy. Nil is only the legacy compatibility path
+	// for direct unit tests and embedded callers: no admission or reservation
+	// is performed, and no production fallback relies on it.
+	Budget *resourcebudget.Budget
 }
 
 // taskKind distinguishes the two confirmed plan kinds that share this queue.
@@ -93,6 +101,7 @@ type taskRecord struct {
 	err             *enginehost.Error
 	followUp        *FollowUpOutcome
 	cancel          context.CancelFunc
+	lease           *resourcebudget.Lease
 	batchDone       bool
 	followUpPending bool
 }
@@ -110,6 +119,7 @@ type Service struct {
 	registry   *command.Registry
 	share      ShareFunc
 	files      *fileops.Service
+	budget     *resourcebudget.Budget
 	snapshotID string
 	build      archive.BuildInfo
 	closed     bool
@@ -152,6 +162,7 @@ func New(opts Options) (*Service, error) {
 		registry:   registry,
 		share:      opts.Share,
 		files:      files,
+		budget:     opts.Budget,
 		snapshotID: caps.SnapshotID,
 		build:      caps.Build,
 		tasks:      make(map[string]*taskRecord),
@@ -293,7 +304,14 @@ func (s *Service) validateIntent(intent *JobIntent) error {
 // their lock paths overlaps an active or already-started task. A task's lock
 // set conflicts when any path is equal or an ancestor/descendant of another,
 // so same-target and nested-path work is serialized while disjoint paths run
-// concurrently. The engine itself may still serialize its worker calls.
+// concurrently. Staging archive runs also need a non-blocking shared budget
+// admission: a path-lock conflict is decided first and does not create a
+// budget barrier, while an earlier no-lock staging run refused by the budget
+// creates a FIFO barrier for later staging runs only (non-staging Test/Hash
+// and file tasks are not blocked by it). Queued tasks hold no lease; a granted
+// lease is attached only after the start transition succeeds and is released
+// if that transition fails. The engine itself may still serialize worker
+// calls.
 func (s *Service) startReadyLocked() {
 	if s.closed {
 		return
@@ -305,6 +323,7 @@ func (s *Service) startReadyLocked() {
 			held = append(held, rec.locks)
 		}
 	}
+	budgetBarrier := false
 	for _, id := range s.order {
 		rec := s.tasks[id]
 		if rec == nil || rec.state != task.Queued {
@@ -313,7 +332,18 @@ func (s *Service) startReadyLocked() {
 		if locksConflict(rec.locks, held) {
 			continue
 		}
-		held = append(held, rec.locks)
+		var lease *resourcebudget.Lease
+		if rec.kind == taskKindArchive && s.budget != nil && stagingOperation(rec.plan.Operation) {
+			if budgetBarrier {
+				continue
+			}
+			admitted, ok := s.tryAdmitStagingLocked(rec)
+			if !ok {
+				budgetBarrier = true
+				continue
+			}
+			lease = admitted
+		}
 		if rec.kind == taskKindFile {
 			rec.progress.Total = int64(rec.fileTotal)
 			rec.progress.Done = 0
@@ -324,8 +354,13 @@ func (s *Service) startReadyLocked() {
 		if !s.transitionLocked(rec, task.EventStart) {
 			cancel()
 			rec.cancel = nil
+			if lease != nil {
+				_ = lease.Release()
+			}
 			continue
 		}
+		rec.lease = lease
+		held = append(held, rec.locks)
 		s.wg.Add(1)
 		go s.execute(rec, ctx)
 	}
@@ -393,6 +428,11 @@ func firstPlanPath(plan archive.OperationPlan) string {
 // that the engine already completed as a full success stays Completed; a
 // cancellation the engine confirmed becomes Cancelled.
 func (s *Service) finish(taskID string, result archive.RunResult, runErr error) {
+	// Decide cleanup from the engine's original structured result/error before
+	// any error conversion or state transition. The helper inspects only the
+	// structured cleanupFailed warning / Error.CleanupIncomplete fields and
+	// never message text.
+	cleanupIncomplete := enginehost.CleanupIncomplete(result, runErr)
 	s.mu.Lock()
 	rec := s.tasks[taskID]
 	if rec == nil || rec.state.IsTerminal() {
@@ -439,6 +479,9 @@ func (s *Service) finish(taskID string, result archive.RunResult, runErr error) 
 		if s.terminalLocked(rec, task.EventCompletedWithFailures, &res, nil) {
 			job = s.finishTerminalLocked(rec)
 		}
+	}
+	if rec.state.IsTerminal() {
+		s.settleLeaseLocked(rec, cleanupIncomplete)
 	}
 	s.finishEpilogueLocked(rec, job)
 }

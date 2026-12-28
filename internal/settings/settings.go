@@ -1,6 +1,7 @@
 // Package settings stores the non-password user preferences of MyGoZip:
 // language, appearance, window and column layout, the remembered non-password
-// compression choices and the ten bookmark slots.
+// compression choices, the logical resource configuration and the ten
+// bookmark slots.
 //
 // The document is untrusted input at the boundary. Unknown fields, credential
 // fields and one-time sensitive choices (encryption, header encryption, SFX,
@@ -264,15 +265,18 @@ type Settings struct {
 	Columns     []Column    `json:"columns,omitempty"`
 	Compression Compression `json:"compression"`
 	Bookmarks   Bookmarks   `json:"bookmarks"`
+	Resources   Resources   `json:"resources"`
 }
 
 // Default returns first-run settings: system language and appearance, no
-// remembered geometry or columns, the Q15 create default and empty bookmarks.
+// remembered geometry or columns, the Q15 create default, empty bookmarks and
+// the automatic resource configuration.
 func Default() Settings {
 	return Settings{
 		Language:    LanguageSystem,
 		Theme:       ThemeSystem,
 		Compression: DefaultCompression(),
+		Resources:   DefaultResources(),
 	}
 }
 
@@ -303,6 +307,9 @@ func (s Settings) Validate() error {
 		return err
 	}
 	if err := s.Bookmarks.Validate(); err != nil {
+		return err
+	}
+	if err := s.Resources.Validate(); err != nil {
 		return err
 	}
 	return nil
@@ -370,7 +377,7 @@ func Parse(data []byte) (Settings, error) {
 	if err := dec.Decode(&extra); err != io.EOF {
 		return Settings{}, fmt.Errorf("%w: settings document has trailing data", ErrInvalid)
 	}
-	known := map[string]bool{"language": true, "theme": true, "window": true, "columns": true, "compression": true, "bookmarks": true}
+	known := map[string]bool{"language": true, "theme": true, "window": true, "columns": true, "compression": true, "bookmarks": true, "resources": true}
 	keys := make([]string, 0, len(fields))
 	for key := range fields {
 		keys = append(keys, key)
@@ -417,6 +424,11 @@ func Parse(data []byte) (Settings, error) {
 			}
 		case "bookmarks":
 			if err := decodeStrict(raw, &out.Bookmarks, key); err != nil {
+				return Settings{}, err
+			}
+		case "resources":
+			out.Resources = Resources{}
+			if err := decodeStrict(raw, &out.Resources, key); err != nil {
 				return Settings{}, err
 			}
 		}

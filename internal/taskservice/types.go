@@ -76,8 +76,11 @@ const (
 // cumulative units the engine itself reports (the current worker reports bytes
 // for Test and completed items for extract/create); Total is -1 when unknown
 // and is never invented, and Done never decreases. These numbers are advisory
-// progress only, not a quota: this service enforces no input-size or byte
-// budget and promises no resource limit.
+// progress only, not a quota. Staging archive runs (Extract/Create and the
+// future Modify path) now pass a logical admission reservation from the shared
+// resource budget before they start; that reservation is a process-local
+// ceiling and never an OS memory, RSS, disk quota or verification of physical
+// resource use.
 type Progress struct {
 	Phase Phase
 	Done  int64

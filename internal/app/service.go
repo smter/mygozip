@@ -15,6 +15,7 @@ import (
 	"mygozip/internal/enginehost"
 	"mygozip/internal/fileops"
 	"mygozip/internal/platform"
+	"mygozip/internal/resourcebudget"
 	"mygozip/internal/settings"
 	"mygozip/internal/taskservice"
 )
@@ -30,6 +31,8 @@ type Service struct {
 	gates        archive.StageGates
 	tasks        *taskservice.Service
 	files        *fileops.Service
+	budget       *resourcebudget.Budget
+	effective    resourcebudget.Policy
 
 	memMu       sync.Mutex
 	memSettings settings.Settings
@@ -57,6 +60,10 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	if opts.PlatformName == "" {
 		opts.PlatformName = hostPlatform()
 	}
+	budget, effective, err := resolveResourceBudget(opts)
+	if err != nil {
+		return nil, err
+	}
 	caps, err := opts.Engine.Capabilities(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("app: live capabilities are unavailable: %w", err)
@@ -71,6 +78,8 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		settings:     opts.Settings,
 		platformName: opts.PlatformName,
 		caps:         copyCapabilities(caps),
+		budget:       budget,
+		effective:    effective,
 	}
 	if opts.Settings == nil {
 		svc.memSettings = settings.Default()
@@ -86,12 +95,48 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		Registry: opts.Registry,
 		Share:    svc.shareFollowUp,
 		FileOps:  svc.files,
+		Budget:   budget,
 	})
 	if terr != nil {
 		return nil, fmt.Errorf("app: %w", terr)
 	}
 	svc.tasks = tasks
 	return svc, nil
+}
+
+// runPolicyProvider is implemented by an engine that exposes the fixed policy
+// snapshot chosen when it was opened (the production enginehost.Engine does).
+// The app uses it only to verify that the engine and shared budget agree.
+type runPolicyProvider interface {
+	RunPolicy() resourcebudget.Policy
+}
+
+// resolveResourceBudget selects the app's effective resource policy and
+// shared budget. An explicit Budget is validated and must match the engine's
+// fixed RunPolicy when the engine exposes one; otherwise the app creates a
+// non-nil budget from the engine's fixed policy or the Auto defaults. It never
+// changes an engine policy or a budget policy after creation.
+func resolveResourceBudget(opts Options) (*resourcebudget.Budget, resourcebudget.Policy, error) {
+	provider, hasProvider := opts.Engine.(runPolicyProvider)
+	if opts.Budget != nil {
+		policy := opts.Budget.Policy()
+		if err := policy.Validate(); err != nil {
+			return nil, resourcebudget.Policy{}, fmt.Errorf("app: the shared resource budget policy is invalid: %w", err)
+		}
+		if hasProvider && provider.RunPolicy() != policy {
+			return nil, resourcebudget.Policy{}, errors.New("app: the engine's fixed run policy does not match the shared resource budget policy")
+		}
+		return opts.Budget, policy, nil
+	}
+	policy := resourcebudget.DefaultPolicy()
+	if hasProvider {
+		policy = provider.RunPolicy()
+	}
+	budget, err := resourcebudget.NewBudget(policy)
+	if err != nil {
+		return nil, resourcebudget.Policy{}, fmt.Errorf("app: the effective resource budget policy is invalid: %w", err)
+	}
+	return budget, policy, nil
 }
 
 func hostPlatform() archive.Platform {
@@ -365,8 +410,34 @@ func (s *Service) SetWindow(window *mygo.Window) {
 // Settings returns a deep copy of the non-password settings and bookmarks.
 func (s *Service) Settings() settings.Settings { return s.currentSettings() }
 
+// ResourceStatus reports the persisted resource configuration beside the
+// fixed effective policy and current ledger usage of this process. Saving a
+// new configuration never changes Effective, Usage or the engine; it only
+// makes RestartRequired true when the valid saved policy differs. Safe for
+// concurrent use: it reads the settings store and budget under their own locks
+// without taking the task-service mutex.
+func (s *Service) ResourceStatus() ResourceStatus {
+	configured := s.currentSettings().Resources
+	status := ResourceStatus{Configured: configured, Effective: s.effective}
+	if s.budget != nil {
+		status.Usage = s.budget.Usage()
+	}
+	policy, err := configured.Policy()
+	if err != nil {
+		status.ConfiguredInvalid = true
+		return status
+	}
+	status.ConfiguredPolicy = policy
+	status.RestartRequired = policy != s.effective
+	return status
+}
+
 // SaveSettings validates and persists the complete non-password settings
 // document. A rejected or failed save leaves the previous settings in effect.
+// Resource settings are persisted only: the running engine keeps its fixed
+// RunPolicy, the shared budget keeps its startup policy and no engine reopen
+// or live policy setter happens here. ResourceStatus reports RestartRequired
+// until a new process starts with the saved policy.
 func (s *Service) SaveSettings(next settings.Settings) error {
 	if s.closed.Load() {
 		return ErrClosed

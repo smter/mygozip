@@ -19,6 +19,7 @@ import (
 	"mygozip/internal/archive"
 	"mygozip/internal/enginehost"
 	"mygozip/internal/platform"
+	"mygozip/internal/resourcebudget"
 	"mygozip/internal/settings"
 	appui "mygozip/internal/ui"
 )
@@ -124,32 +125,38 @@ func startApp() (func(), error) {
 	}
 	ctx := context.Background()
 	gates := verifiedGates()
-	eng, err := enginehost.OpenEngine(ctx, enginehost.EngineOptions{
-		WorkerPath: workerPath,
-		ModuleDir:  moduleDir,
-		Gates:      gates,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("the archive engine could not start: %w", err)
-	}
 	userData, err := mygo.App.Path(mygo.PathUserData)
 	if err != nil {
-		_ = eng.Close()
 		return nil, fmt.Errorf("the user data folder is unavailable: %w", err)
 	}
 	if err := os.MkdirAll(userData, 0o700); err != nil {
-		_ = eng.Close()
 		return nil, fmt.Errorf("the user data folder cannot be created: %w", err)
 	}
 	store, err := settings.Open(filepath.Join(userData, "settings.json"))
 	if err != nil {
-		_ = eng.Close()
 		return nil, fmt.Errorf("the settings could not be read: %w", err)
+	}
+	// Resolve the configured resource policy before starting the worker so an
+	// invalid configuration fails without launching an engine, and open the
+	// engine with exactly the same fixed policy the shared budget uses.
+	policy, budget, err := resourceBudgetFor(store.Get().Resources)
+	if err != nil {
+		return nil, err
+	}
+	eng, err := enginehost.OpenEngine(ctx, enginehost.EngineOptions{
+		WorkerPath: workerPath,
+		ModuleDir:  moduleDir,
+		Gates:      gates,
+		RunPolicy:  &policy,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("the archive engine could not start: %w", err)
 	}
 	svc, err := app.New(ctx, app.Options{
 		Engine:       eng,
 		Platform:     platform.NewSystem(),
 		Settings:     store,
+		Budget:       budget,
 		Gates:        gates,
 		PlatformName: plat,
 	})
@@ -206,6 +213,23 @@ func startApp() (func(), error) {
 		_ = eng.Close()
 	}
 	return cleanup, nil
+}
+
+// resourceBudgetFor resolves the configured resource resources into the fixed
+// logical policy and the one shared admission ledger used by both the engine
+// and the task service. The settings document is the only source for a restart:
+// neither value changes at runtime, so a later settings save keeps this
+// process on the old fixed policy and the UI reports RestartRequired.
+func resourceBudgetFor(resources settings.Resources) (resourcebudget.Policy, *resourcebudget.Budget, error) {
+	policy, err := resources.Policy()
+	if err != nil {
+		return resourcebudget.Policy{}, nil, fmt.Errorf("the configured resource limits are invalid: %w", err)
+	}
+	budget, err := resourcebudget.NewBudget(policy)
+	if err != nil {
+		return resourcebudget.Policy{}, nil, fmt.Errorf("the resource budget could not be created: %w", err)
+	}
+	return policy, budget, nil
 }
 
 // hostPlatform maps the build target to the only two verified product

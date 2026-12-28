@@ -144,6 +144,7 @@ func (c *Controller) settingsGeneral(form *settingsForm) {
 		})
 		ui.Text(c.trPeek("settings.appearanceNote")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 		ui.Divider()
+		resourceSettingsSection(c.svc.ResourceStatus(), c.lang.Peek())
 		ui.Text(c.trPeek("settings.compressionMemory")).Style(s.FontWeight(s.Semibold))
 		ui.Text(c.trPeek("settings.compressionMemoryNote")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.MaxLines(4))
 		ui.Row().Children(func() {

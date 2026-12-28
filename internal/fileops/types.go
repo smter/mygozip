@@ -355,7 +355,10 @@ type ItemSummary struct {
 
 // Plan is an immutable, read-only preflight description of one operation. Its
 // methods return copies; the only way to authorize [Service.Run] is
-// [Plan.Confirm].
+// [Plan.Confirm]. The zero value is not a valid plan: [Plan.Confirm] rejects
+// it with ErrInvalidRequest, and [Service.Run] never authorizes it (a missing or
+// foreign confirmation fails first; a matching token fails validation with
+// ErrInvalidRequest).
 type Plan struct {
 	id        [32]byte
 	req       Request
@@ -463,13 +466,15 @@ func (p *Plan) Items() []ItemSummary {
 
 // Confirm returns a Confirmation bound to this plan. Every mutating Run
 // requires one; the zero Confirmation is rejected. Under ConflictAsk, a plan
-// with conflicts cannot be confirmed: the caller must re-plan after asking.
+// with conflicts cannot be confirmed: the caller must re-plan after asking. A
+// zero-valued or malformed plan is rejected with ErrInvalidRequest and issues
+// no token.
 // Under ConflictReplace, replacements must contain exactly one entry for every
 // planned conflict with the identical target and identity. Under ConflictSkip,
 // replacements must be empty. No other plan accepts replacements.
 func (p *Plan) Confirm(replacements ...Replacement) (Confirmation, error) {
-	if p == nil {
-		return Confirmation{}, invalidf("nil plan")
+	if err := p.validate(); err != nil {
+		return Confirmation{}, err
 	}
 	switch p.req.Conflict {
 	case ConflictAsk:

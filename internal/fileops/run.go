@@ -18,6 +18,10 @@ const copyChunkSize = 64 * 1024
 // Confirmation issued by [Plan.Confirm]; a zero value or a confirmation issued
 // for a different plan is rejected before any filesystem access.
 //
+// A zero-valued or malformed plan never authorizes a run: without a usable
+// Confirmation it fails with ErrConfirmationRequired or ErrConfirmationMismatch,
+// and a token matching such a plan fails validation with ErrInvalidRequest.
+//
 // Run revalidates target root identity, target conflicts, and source snapshots
 // before writing. It never silently overwrites or merges: ConflictAsk refuses
 // unresolved conflicts, ConflictSkip leaves them untouched, and ConflictReplace
@@ -39,6 +43,9 @@ func (s *Service) Run(ctx context.Context, plan *Plan, confirm Confirmation, opt
 	}
 	if confirm.plan != plan.id {
 		return res, fmt.Errorf("%w: confirmation belongs to another plan", ErrConfirmationMismatch)
+	}
+	if err := plan.validate(); err != nil {
+		return res, err
 	}
 	if err := ctx.Err(); err != nil {
 		res.Canceled = true
@@ -619,6 +626,16 @@ func (s *Service) runTrash(ctx context.Context, plan *Plan, item *planItem, res 
 		return false, err
 	}
 	emit(Progress{Source: snap.abs, Phase: PhaseTrash, BytesTotal: snap.bytes, EntriesTotal: totalEntries})
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	// PhaseTrash is synchronous and runs before the adapter call, so a callback
+	// can add or change entries inside a source directory. Prove the complete
+	// snapshot again immediately before handing the path to the adapter; a
+	// changed source is refused without calling the adapter.
+	if err := snap.validate(ctx); err != nil {
+		return false, fmt.Errorf("fileops: revalidate source %q before trash: %w", snap.abs, err)
+	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}

@@ -5,6 +5,9 @@ package fileops
 // symbolic link, and must return an error without silently falling back to
 // permanent deletion when the volume or session cannot trash the entry. It must
 // leave the source in place when it returns an error.
+// The service revalidates the complete source snapshot after the synchronous
+// PhaseTrash progress event and before calling Trash, so a source that changed
+// in that window is refused without invoking the adapter.
 //
 // A platform adapter such as the existing *platform.System Trash method can be
 // connected later without changing this package. This unit never calls the OS

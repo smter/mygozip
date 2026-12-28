@@ -436,6 +436,198 @@ func buildTransferMapping(targetName safefs.RelativePath, snap *sourceSnapshot) 
 	return out, nil
 }
 
+// validate rejects zero, forged, or structurally incomplete plans. A valid plan
+// has a normalized request, a target root and items matching its operation, and
+// a digest that still binds every planned field. Confirm and Run call it;
+// read-only getters never do.
+func (p *Plan) validate() error {
+	if p == nil {
+		return invalidf("nil plan")
+	}
+	norm, err := normalizeRequest(p.req)
+	if err != nil {
+		return err
+	}
+	if norm.Op != p.req.Op || norm.Name != p.req.Name || norm.Conflict != p.req.Conflict || norm.TargetDir != p.req.TargetDir || len(norm.Sources) != len(p.req.Sources) {
+		return invalidf("plan request is not normalized")
+	}
+	for i := range norm.Sources {
+		if norm.Sources[i] != p.req.Sources[i] {
+			return invalidf("plan request is not normalized")
+		}
+	}
+	if p.needsTarget() {
+		if p.rootDir == "" || !filepath.IsAbs(p.rootDir) || p.rootID == (safefs.FileIdentity{}) {
+			return invalidf("plan has no valid target root")
+		}
+		wantRoot := p.req.TargetDir
+		if p.req.Op == OpRename {
+			wantRoot = filepath.Dir(p.req.Sources[0])
+		}
+		if p.rootDir != wantRoot {
+			return invalidf("plan target root %q does not match request root %q", p.rootDir, wantRoot)
+		}
+	} else if p.rootDir != "" || p.rootID != (safefs.FileIdentity{}) {
+		return invalidf("plan has an unexpected target root")
+	}
+	switch p.req.Op {
+	case OpCreateDir, OpCreateFile, OpRename:
+		if len(p.items) != 1 {
+			return invalidf("plan for %s must have exactly one item", p.req.Op)
+		}
+	default:
+		if len(p.items) == 0 {
+			return invalidf("plan has no items")
+		}
+		if len(p.items) != len(p.req.Sources) {
+			return invalidf("plan item count %d does not match %d sources", len(p.items), len(p.req.Sources))
+		}
+	}
+	for i := range p.items {
+		if err := p.validateItem(i); err != nil {
+			return err
+		}
+		switch p.req.Op {
+		case OpCopy, OpMove, OpTrash, OpDeletePermanent:
+			if p.items[i].sourceAbs != p.req.Sources[i] {
+				return invalidf("plan item %d source %q does not match request source %q", i, p.items[i].sourceAbs, p.req.Sources[i])
+			}
+		case OpRename:
+			if p.items[i].sourceAbs != p.req.Sources[0] {
+				return invalidf("plan item source %q does not match request source %q", p.items[i].sourceAbs, p.req.Sources[0])
+			}
+		}
+	}
+	seen := make(map[string]bool, len(p.conflicts))
+	for i := range p.conflicts {
+		c := &p.conflicts[i]
+		if c.Target == "" || !filepath.IsAbs(c.Target) || c.Identity == (safefs.FileIdentity{}) {
+			return invalidf("plan conflict %d has no valid target identity", i)
+		}
+		if seen[c.Target] {
+			return invalidf("plan has duplicate conflict for %q", c.Target)
+		}
+		seen[c.Target] = true
+		switch c.Kind {
+		case safefs.OutputFile, safefs.OutputDir, safefs.OutputSymlink, safefs.OutputOther:
+		default:
+			return invalidf("plan conflict %q has invalid kind %d", c.Target, c.Kind)
+		}
+		var item *planItem
+		for j := range p.items {
+			if p.items[j].targetAbs == c.Target {
+				item = &p.items[j]
+				break
+			}
+		}
+		if item == nil {
+			return invalidf("plan conflict target %q is not a planned item", c.Target)
+		}
+		if c.Source != item.sourceAbs {
+			return invalidf("plan conflict source %q does not match item source %q", c.Source, item.sourceAbs)
+		}
+		replaceableOp := p.req.Op == OpCreateFile || p.req.Op == OpCopy || p.req.Op == OpMove || p.req.Op == OpRename
+		wantReplaceable := replaceableOp && c.Kind == safefs.OutputFile && item.kind == safefs.OutputFile
+		if c.Replaceable != wantReplaceable {
+			return invalidf("plan conflict %q has inconsistent replaceable flag", c.Target)
+		}
+	}
+	if p.id != p.digest() {
+		return invalidf("plan digest does not match its contents")
+	}
+	return nil
+}
+
+func (p *Plan) validateItem(i int) error {
+	it := &p.items[i]
+	invalid := func(format string, args ...any) error {
+		return invalidf("plan item %d: %s", i, fmt.Sprintf(format, args...))
+	}
+	switch p.req.Op {
+	case OpCreateDir, OpCreateFile:
+		if it.sourceAbs != "" || it.snap != nil {
+			return invalid("create item must not carry a source")
+		}
+		if _, err := parseNewName(p.req.Name); err != nil {
+			return err
+		}
+		wantKind := safefs.OutputDir
+		if p.req.Op == OpCreateFile {
+			wantKind = safefs.OutputFile
+		}
+		if it.kind != wantKind || it.targetRel != p.req.Name || it.targetPath.String() != it.targetRel || it.targetAbs != filepath.Join(p.req.TargetDir, p.req.Name) || it.entries != 1 || it.bytes != 0 {
+			return invalid("create item does not match the request")
+		}
+		if len(it.mapping) != 1 || it.mapping[0].Path.String() != it.targetRel || it.mapping[0].Kind != wantKind || it.mapping[0].LinkTarget != "" {
+			return invalid("create item mapping does not match the request")
+		}
+	case OpCopy, OpMove, OpRename:
+		snap := it.snap
+		if snap == nil || len(snap.entries) == 0 || snap.entries[0].rel != snap.base || it.sourceAbs == "" || it.sourceAbs != snap.abs {
+			return invalid("transfer item has no valid source snapshot")
+		}
+		if err := validateSnapshotEntries(snap, false); err != nil {
+			return invalid("%v", err)
+		}
+		if it.kind != snap.entries[0].kind || it.entries != len(snap.entries) || it.bytes != snap.bytes {
+			return invalid("transfer item does not match its source snapshot")
+		}
+		var wantTargetAbs, wantTargetRel string
+		if p.req.Op == OpRename {
+			if snap.parent != filepath.Dir(it.sourceAbs) || snap.base != filepath.Base(it.sourceAbs) {
+				return invalid("rename snapshot parent/base mismatch")
+			}
+			wantTargetRel = p.req.Name
+			wantTargetAbs = filepath.Join(filepath.Dir(it.sourceAbs), p.req.Name)
+		} else {
+			wantTargetRel = snap.base
+			wantTargetAbs = filepath.Join(p.req.TargetDir, snap.base)
+		}
+		if it.targetRel != wantTargetRel || it.targetAbs != wantTargetAbs || it.targetPath.String() != it.targetRel {
+			return invalid("transfer item target does not match the request")
+		}
+		if len(it.mapping) != len(snap.entries) || it.mapping[0].Path.String() != it.targetRel || it.mapping[0].Kind != it.kind || it.mapping[0].LinkTarget != snap.entries[0].linkTarget {
+			return invalid("transfer item mapping does not match the target")
+		}
+	case OpTrash, OpDeletePermanent:
+		snap := it.snap
+		if snap == nil || len(snap.entries) == 0 || snap.entries[0].rel != snap.base || it.sourceAbs == "" || it.sourceAbs != snap.abs || snap.parent != filepath.Dir(it.sourceAbs) || snap.base != filepath.Base(it.sourceAbs) {
+			return invalid("removal item has no valid source snapshot")
+		}
+		if err := validateSnapshotEntries(snap, true); err != nil {
+			return invalid("%v", err)
+		}
+		if it.kind != snap.entries[0].kind || it.entries != len(snap.entries) || it.bytes != snap.bytes {
+			return invalid("removal item does not match its source snapshot")
+		}
+		if it.targetAbs != "" || it.targetRel != "" || it.targetPath.String() != "" || len(it.mapping) != 0 {
+			return invalid("removal item must not carry a target")
+		}
+	default:
+		return invalidf("unknown operation %d", p.req.Op)
+	}
+	return nil
+}
+
+func validateSnapshotEntries(snap *sourceSnapshot, allowOther bool) error {
+	for i := range snap.entries {
+		e := &snap.entries[i]
+		if e.rel == "" || e.info == nil {
+			return fmt.Errorf("source snapshot entry %d is incomplete", i)
+		}
+		switch e.kind {
+		case safefs.OutputFile, safefs.OutputDir, safefs.OutputSymlink:
+		case safefs.OutputOther:
+			if !allowOther {
+				return fmt.Errorf("source snapshot entry %q cannot be transferred", e.rel)
+			}
+		default:
+			return fmt.Errorf("source snapshot entry %q has invalid kind %d", e.rel, e.kind)
+		}
+	}
+	return nil
+}
+
 // digest binds a Confirmation to the complete planned effect, including source
 // snapshots, target root identity, mappings, and conflict identities.
 func (p *Plan) digest() [32]byte {

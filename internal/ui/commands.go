@@ -176,6 +176,14 @@ func (c *Controller) perform(id command.ID, params command.Params) {
 }
 
 func (c *Controller) performIn(p *Pane, id command.ID, params command.Params) {
+	// Hash commands never consume archive entries: an archive session shows
+	// virtual entries, not filesystem paths, and archive-internal hashing has
+	// no core support yet. Refuse before any resolution or plan so no entry
+	// path can ever be handed to a filesystem hash request.
+	if isHashCommand(id) && p != nil && p.snapPeek().Loc.kind == locArchive {
+		c.showAlert("reason.stageDeferred", c.hiPeek("hash.archiveGuard"))
+		return
+	}
 	inv, err := c.resolveFileUIAware(p, id, params, c.baseOptions())
 	if err != nil {
 		c.showAlert("err.unknown", err.Error())
@@ -211,11 +219,12 @@ func (c *Controller) execute(p *Pane, inv command.Invocation) {
 	case command.IDArchiveInfo:
 		c.openArchiveInfo(p, inv)
 	case command.IDArchiveModifyAdd, command.IDArchiveModifyDelete, command.IDArchiveModifyRename,
-		command.IDArchiveModifyCopy, command.IDArchiveModifyMove, command.IDArchiveModifyComment,
-		command.IDArchiveHashCRC32, command.IDArchiveHashCRC64, command.IDArchiveHashSHA1,
+		command.IDArchiveModifyCopy, command.IDArchiveModifyMove, command.IDArchiveModifyComment:
+		c.showAlert("reason.unavailable", c.trPeek("reason.stageDeferred"))
+	case command.IDArchiveHashCRC32, command.IDArchiveHashCRC64, command.IDArchiveHashSHA1,
 		command.IDArchiveHashSHA256, command.IDArchiveHashAll, command.IDArchiveHashSHA256ToFile,
 		command.IDArchiveTestChecksum:
-		c.showAlert("reason.unavailable", c.trPeek("reason.stageDeferred"))
+		c.startHashOperation(p, inv.ID, inv.Params.HashAlgorithm)
 	case command.IDFileCreateFolder, command.IDFileCreateFile, command.IDFileRename,
 		command.IDFileCopyTo, command.IDFileMoveTo, command.IDFileDelete, command.IDFileDeletePermanent:
 		c.startFileOperation(p, inv.ID)

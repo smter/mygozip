@@ -26,6 +26,7 @@ func (c *Controller) mainView() {
 		c.splitBody()
 		c.mountDialogs()
 		c.mountFileOpsDialogs()
+		c.mountHashDialogs()
 	})
 }
 

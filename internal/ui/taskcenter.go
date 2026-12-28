@@ -295,6 +295,22 @@ func (c *Controller) taskRow(v app.TaskView) {
 				return strings.Join(parts, " · ")
 			}).Style(taskMutedStyle)
 		}
+		// Hash and checksum tasks show their own compact terminal summary, the
+		// weak-checksum security note when relevant, and explicit copy/view
+		// actions. The full digests, entries, failures and artifacts live in the
+		// hash results dialog; nothing here mutates the task snapshot.
+		if v.Result != nil && isHashCommand(v.CommandID) {
+			ui.Text(func() string { return c.hashSummaryText(v) }).Style(taskMutedStyle)
+			ui.Show(func() bool { return c.hashWeakHint(v.Result) != "" }, func() {
+				ui.Text(func() string { return c.hashWeakHint(v.Result) }).Style(s.FontSize(12), s.TextColor(s.Palette.Warning))
+			})
+			if v.State.IsTerminal() {
+				ui.Row().Style(s.Gap(6)).Children(func() {
+					ui.Button(func() string { return c.hiTr("hash.results.view") }).Key("hash-results-" + v.ID).OnClick(func() { c.openHashResults(v.ID) })
+					ui.Button(func() string { return c.hiTr("hash.results.copy") }).Key("hash-copy-" + v.ID).OnClick(func() { c.copyHashTaskByID(v.ID) })
+				})
+			}
+		}
 		if v.FileResult != nil {
 			ui.Text(func() string { return c.fileOpResultText(v.FileResult) }).Style(taskMutedStyle)
 		}

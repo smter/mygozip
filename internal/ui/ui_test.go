@@ -856,20 +856,55 @@ func TestCreateValidationAndWireErrors(t *testing.T) {
 		t.Fatal("no create form")
 	}
 
-	// Unsupported codec: 7z + Lizard is not offered by this build's write caps;
-	// the form's method list must not include it, and a forced request is
-	// rejected by the real planner.
-	if methods := h.ctrl.methodsFor(archive.Format7z); containsCodecString(methods, "Lizard") {
-		t.Errorf("7z method list offers unverified Lizard: %v", methods)
+	// Codec availability follows the actual runtime snapshot: base17 has no
+	// raw Lizard handler for 7z, while a runtime with NanaZip.ZS.Codecs
+	// publishes Lizard as a real 7z write codec. The form list and the real
+	// planner must agree with the live write caps in both cases.
+	caps := h.svc.Capabilities()
+	fc7z, has7z := caps.Format(archive.Format7z)
+	lizardAvailable := has7z && containsCodecString(fc7z.WriteCodecs, "Lizard")
+	methods := h.ctrl.methodsFor(archive.Format7z)
+	if lizardAvailable {
+		if !containsCodecString(methods, "Lizard") {
+			t.Errorf("7z method list omits runtime-provided Lizard: %v", methods)
+		}
+		form.format.Set("7z")
+		form.level.Set("5")
+		form.method.Set("Lizard")
+		req, msg := h.ctrl.buildCreateRequest(form)
+		if msg != "" {
+			t.Errorf("runtime-provided 7z Lizard rejected by local validation: %s", msg)
+		} else if _, err := h.svc.Plan(context.Background(), req); err != nil {
+			t.Errorf("runtime-provided 7z Lizard rejected by real Plan: %v", err)
+		}
+	} else {
+		if containsCodecString(methods, "Lizard") {
+			t.Errorf("7z method list offers unverified Lizard: %v", methods)
+		}
+		form.format.Set("7z")
+		form.level.Set("5")
+		form.method.Set("Lizard")
+		if _, msg := h.ctrl.buildCreateRequest(form); msg == "" {
+			// If the local gate accepts it, the real planner must still refuse it.
+			req, _ := h.ctrl.buildCreateRequest(form)
+			if _, err := h.svc.Plan(context.Background(), req); err == nil {
+				t.Errorf("7z Lizard was accepted by build and real Plan; unverified codec must not succeed")
+			}
+		}
+	}
+	// A genuinely unknown codec is never offered and never accepted, in
+	// either runtime: the method list stays honest and a forced request is
+	// refused locally, or by the real planner if local validation lets it pass.
+	if containsCodecString(methods, "NoSuchCodec") {
+		t.Errorf("7z method list offers unknown NoSuchCodec: %v", methods)
 	}
 	form.format.Set("7z")
 	form.level.Set("5")
-	form.method.Set("Lizard")
+	form.method.Set("NoSuchCodec")
 	if _, msg := h.ctrl.buildCreateRequest(form); msg == "" {
-		// If the local gate accepts it, the real planner must still refuse it.
 		req, _ := h.ctrl.buildCreateRequest(form)
 		if _, err := h.svc.Plan(context.Background(), req); err == nil {
-			t.Errorf("7z Lizard was accepted by build and real Plan; unverified codec must not succeed")
+			t.Errorf("unknown codec NoSuchCodec was accepted by build and real Plan")
 		}
 	}
 

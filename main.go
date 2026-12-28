@@ -34,14 +34,17 @@ var (
 
 // verifiedGates are the stage gates this composition root turns on. Reading,
 // safe extraction and creation on the verified main profile, the app/UI command
-// path, the system share sheet and the filesystem operations (create folder/
-// file, copy, move, rename, trash and explicit permanent delete through the app
-// FileOps bridge) were independently verified; the engine sanitizes write gates
-// against the live platform (so Windows still reports them unsupported). Archive
-// modification, hashing, splitting/SFX, benchmark, version control and native
-// extensions stay off until their own verification passes, and the UI marks
-// file commands it has no handler for as not provided at this stage: an
-// unverified path is never advertised as available.
+// path, the system share sheet, the filesystem operations (create folder/file,
+// copy, move, rename, trash and explicit permanent delete through the app
+// FileOps bridge) and hashing/checksum generation and verification were
+// independently verified; the engine sanitizes write gates against the live
+// platform (so Windows still reports them unsupported). Hash commands hash
+// filesystem files, recursive folders and raw archive bytes through the live
+// runtime hashers; hashing archive-internal entries is not implemented and is
+// marked unavailable. Archive modification, splitting/SFX, benchmark, version
+// control and native extensions stay off until their own verification passes,
+// and the UI marks commands it has no handler for as not provided at this
+// stage: an unverified path is never advertised as available.
 func verifiedGates() archive.StageGates {
 	return archive.StageGates{
 		archive.GateRead:        true,
@@ -50,6 +53,7 @@ func verifiedGates() archive.StageGates {
 		archive.GateShare:       true,
 		archive.GateAppUI:       true,
 		archive.GateFileOps:     true,
+		archive.GateHash:        true,
 	}
 }
 

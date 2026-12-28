@@ -342,15 +342,29 @@ func (c *Controller) fileMenu(p *Pane) menuNode {
 }
 
 func (c *Controller) hashMenu(p *Pane) menuNode {
+	// In an archive session the panel lists virtual entries, not filesystem
+	// paths. Hashing those entries has no core support yet, so the entries stay
+	// present and disabled with an explicit archive-entry reason (the hidden
+	// archive bytes are a separate filesystem-selection hash, never a substitute
+	// for an entry's digest).
+	archiveView := p != nil && p.snapPeek().Loc.kind == locArchive
+	hashItem := func(id command.ID) menuNode {
+		n := c.menuCmd(p, id, command.Params{}, "")
+		if archiveView {
+			n.Enabled = false
+			n.Label = c.commandLabel(p, id, command.Params{}) + " — " + c.hiPeek("hash.archiveEntryUnsupported")
+		}
+		return n
+	}
 	return menuSub("hash", c.trPeek("menu.file.check"),
-		c.menuCmd(p, command.IDArchiveHashCRC32, command.Params{}, ""),
-		c.menuCmd(p, command.IDArchiveHashCRC64, command.Params{}, ""),
-		c.menuCmd(p, command.IDArchiveHashSHA1, command.Params{}, ""),
-		c.menuCmd(p, command.IDArchiveHashSHA256, command.Params{}, ""),
-		c.menuCmd(p, command.IDArchiveHashAll, command.Params{}, ""),
+		hashItem(command.IDArchiveHashCRC32),
+		hashItem(command.IDArchiveHashCRC64),
+		hashItem(command.IDArchiveHashSHA1),
+		hashItem(command.IDArchiveHashSHA256),
+		hashItem(command.IDArchiveHashAll),
 		menuSep(),
-		c.menuCmd(p, command.IDArchiveHashSHA256ToFile, command.Params{}, ""),
-		c.menuCmd(p, command.IDArchiveTestChecksum, command.Params{}, ""),
+		hashItem(command.IDArchiveHashSHA256ToFile),
+		hashItem(command.IDArchiveTestChecksum),
 	)
 }
 

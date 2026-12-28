@@ -2,6 +2,7 @@ package enginehost
 
 import (
 	"bytes"
+	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -161,13 +162,39 @@ func TestRealHashPlanRejectionsAndStale(t *testing.T) {
 	file := filepath.Join(dir, "data.bin")
 	hashWrite(t, file, []byte("alpha"))
 	ctx := shortCtx(t)
+	caps, cerr := e.Capabilities(ctx)
+	if cerr != nil {
+		t.Fatalf("Capabilities: %v", cerr)
+	}
 
 	// Bare legacy hash requests stay Unsupported at Plan.
 	_, err := e.Plan(ctx, archive.Request{Operation: archive.OperationHash, Inputs: []string{file}})
 	hashErrorCode(t, err, CodeUnsupported)
-	// Unknown runtime algorithm is rejected, never defaulted.
-	_, err = e.Plan(ctx, archive.Request{Operation: archive.OperationHash, Inputs: []string{file}, Hash: &archive.HashOptions{Mode: archive.HashModeDigest, Algorithms: []archive.HashName{"MD5"}}})
+	// An algorithm that no runtime provides is rejected, never defaulted.
+	_, err = e.Plan(ctx, archive.Request{Operation: archive.OperationHash, Inputs: []string{file}, Hash: &archive.HashOptions{Mode: archive.HashModeDigest, Algorithms: []archive.HashName{"NO-SUCH-HASH"}}})
 	hashErrorCode(t, err, CodeUnsupported)
+	// MD5 is supplied by the extra hasher module. A runtime that has it must
+	// plan and run MD5; one that lacks it defers MD5 without substituting
+	// another algorithm.
+	if caps.HasHasher("MD5") {
+		md5Plan, perr := e.Plan(ctx, archive.Request{Operation: archive.OperationHash, Inputs: []string{file}, Hash: &archive.HashOptions{Mode: archive.HashModeDigest, Algorithms: []archive.HashName{"MD5"}}})
+		if perr != nil {
+			t.Fatalf("Plan MD5: %v", perr)
+		}
+		md5Res, rerr := e.Run(ctx, md5Plan, archive.RunOptions{})
+		if rerr != nil {
+			t.Fatalf("Run MD5: %v", rerr)
+		}
+		if md5Res.Status != archive.RunCompleted || len(md5Res.Hashes) != 1 || len(md5Res.Hashes[0].Digests) != 1 {
+			t.Fatalf("MD5 result = %+v", md5Res)
+		}
+		if got := md5Res.Hashes[0].Digests[0]; got.Algorithm != "MD5" || got.DigestSize != 16 || got.Hex != hashMD5Hex([]byte("alpha")) {
+			t.Fatalf("MD5 digest = %+v, want %s", got, hashMD5Hex([]byte("alpha")))
+		}
+	} else {
+		_, err = e.Plan(ctx, archive.Request{Operation: archive.OperationHash, Inputs: []string{file}, Hash: &archive.HashOptions{Mode: archive.HashModeDigest, Algorithms: []archive.HashName{"MD5"}}})
+		hashErrorCode(t, err, CodeUnsupported)
+	}
 	// Create-only fields are rejected.
 	for _, req := range []archive.Request{
 		{Operation: archive.OperationHash, Inputs: []string{file}, Format: archive.FormatZip, Hash: &archive.HashOptions{Mode: archive.HashModeDigest, Algorithms: []archive.HashName{"SHA256"}}},
@@ -324,6 +351,11 @@ func TestRealHashRecursiveNoFollow(t *testing.T) {
 
 func hashSHA256Hex(data []byte) string {
 	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func hashMD5Hex(data []byte) string {
+	sum := md5.Sum(data)
 	return hex.EncodeToString(sum[:])
 }
 
@@ -637,10 +669,61 @@ func TestRealHashVerifyStatusesAndBounds(t *testing.T) {
 	_, err = e.Plan(ctx, archive.Request{Operation: archive.OperationHash, Inputs: []string{unsafe}, Hash: &archive.HashOptions{Mode: archive.HashModeVerifyChecksum}})
 	hashErrorCode(t, err, CodeUnsafePath)
 	// Checksum algorithms are resolved against the live runtime; an unknown
-	// extension or an unavailable method is rejected, never defaulted.
-	md5Name := filepath.Join(dir, "SUMS.md5")
-	hashWrite(t, md5Name, []byte(hashSHA256Hex(goodData)+"  good.txt\n"))
-	_, err = e.Plan(ctx, archive.Request{Operation: archive.OperationHash, Inputs: []string{md5Name}, Hash: &archive.HashOptions{Mode: archive.HashModeVerifyChecksum}})
+	// extension or method is rejected, never defaulted.
+	caps, cerr := e.Capabilities(ctx)
+	if cerr != nil {
+		t.Fatalf("Capabilities: %v", cerr)
+	}
+	if caps.HasHasher("MD5") {
+		// A live extra module makes `.md5` a real checksum method: an actual
+		// MD5 checksum file verifies end to end.
+		md5Name := filepath.Join(dir, "SUMS.md5")
+		hashWrite(t, md5Name, []byte(hashMD5Hex(goodData)+"  good.txt\n"))
+		md5Plan, perr := e.Plan(ctx, archive.Request{Operation: archive.OperationHash, Inputs: []string{md5Name}, Hash: &archive.HashOptions{Mode: archive.HashModeVerifyChecksum}})
+		if perr != nil {
+			t.Fatalf("Plan MD5 verify: %v", perr)
+		}
+		md5Res, rerr := e.Run(ctx, md5Plan, archive.RunOptions{})
+		if rerr != nil {
+			t.Fatalf("Run MD5 verify: %v", rerr)
+		}
+		if md5Res.Status != archive.RunCompleted || md5Res.Checksum == nil || md5Res.Files != 1 || len(md5Res.Failures) != 0 {
+			t.Fatalf("MD5 verify result = %+v", md5Res)
+		}
+		got := md5Res.Checksum
+		if got.File != md5Name || got.OK != 1 || got.Mismatch != 0 || got.Missing != 0 || got.Changed != 0 || got.Unsupported != 0 || len(got.Entries) != 1 {
+			t.Fatalf("MD5 verify report = %+v", got)
+		}
+		if entry := got.Entries[0]; entry.Path != "good.txt" || entry.Algorithm != "MD5" || entry.Status != archive.ChecksumOK || entry.Expected != hashMD5Hex(goodData) || entry.Actual != hashMD5Hex(goodData) {
+			t.Fatalf("MD5 verify entry = %+v", entry)
+		}
+		// A SHA-256-sized digest under a `.md5` name is not guessed as
+		// SHA-256; the entry stays Unsupported.
+		mislabeled := filepath.Join(dir, "mislabeled.md5")
+		hashWrite(t, mislabeled, []byte(hashSHA256Hex(goodData)+"  good.txt\n"))
+		misPlan, perr := e.Plan(ctx, archive.Request{Operation: archive.OperationHash, Inputs: []string{mislabeled}, Hash: &archive.HashOptions{Mode: archive.HashModeVerifyChecksum}})
+		if perr != nil {
+			t.Fatalf("Plan mislabeled MD5 checksum: %v", perr)
+		}
+		misRes, rerr := e.Run(ctx, misPlan, archive.RunOptions{})
+		if rerr != nil {
+			t.Fatalf("Run mislabeled MD5 checksum: %v", rerr)
+		}
+		if misRes.Status != archive.RunCompletedWithFailures || misRes.Checksum == nil || misRes.Checksum.Unsupported != 1 || len(misRes.Failures) != 1 || misRes.Failures[0].Code != "checksumUnsupported" {
+			t.Fatalf("mislabeled MD5 result = %+v", misRes)
+		}
+	} else {
+		// Without the extra module `.md5` is deferred as Unsupported rather
+		// than defaulted to another method.
+		md5Name := filepath.Join(dir, "SUMS.md5")
+		hashWrite(t, md5Name, []byte(hashMD5Hex(goodData)+"  good.txt\n"))
+		_, err = e.Plan(ctx, archive.Request{Operation: archive.OperationHash, Inputs: []string{md5Name}, Hash: &archive.HashOptions{Mode: archive.HashModeVerifyChecksum}})
+		hashErrorCode(t, err, CodeUnsupported)
+	}
+	// A syntactically valid BSD method that no runtime provides is rejected.
+	unknownMethod := filepath.Join(dir, "unknown.checksum")
+	hashWrite(t, unknownMethod, []byte("NO-SUCH-HASH (good.txt) = "+hashSHA256Hex(goodData)+"\n"))
+	_, err = e.Plan(ctx, archive.Request{Operation: archive.OperationHash, Inputs: []string{unknownMethod}, Hash: &archive.HashOptions{Mode: archive.HashModeVerifyChecksum}})
 	hashErrorCode(t, err, CodeUnsupported)
 	noHint := filepath.Join(dir, "plain.txt")
 	hashWrite(t, noHint, []byte(hashSHA256Hex(goodData)+"  good.txt\n"))

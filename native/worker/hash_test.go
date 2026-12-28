@@ -138,12 +138,42 @@ func TestHashProtocolVectorsAndFailures(t *testing.T) {
 	}
 	requireAlive(t, w, &id)
 	id++
-	w.send(t, hashMsg{Type: "hash", ID: id, Inputs: []string{inputs["abc"]}, Algorithms: []string{"MD5"}})
+	w.send(t, hashMsg{Type: "hash", ID: id, Inputs: []string{inputs["abc"]}, Algorithms: []string{"NO-SUCH-HASH"}})
 	res = w.finish(t, nil)
 	if res.done.m.Type != "error" || res.done.m.Code != "unsupported" {
 		t.Fatalf("unknown algorithm = %s", res.done.raw)
 	}
 	requireAlive(t, w, &id)
+	// MD5 is supplied by the extra hasher module. A live runtime must execute
+	// it; a runtime without it keeps MD5 unsupported.
+	if hasHasher(ack.m.Capabilities, "MD5") != nil {
+		id++
+		w.send(t, hashMsg{Type: "hash", ID: id, Inputs: []string{inputs["abc"]}, Algorithms: []string{"MD5"}})
+		res = w.finish(t, nil)
+		if res.done.m.Type != "done" || res.done.m.Status != "ok" {
+			t.Fatalf("MD5 response = %s", res.done.raw)
+		}
+		done = doneMsg{}
+		if err := json.Unmarshal(res.done.raw, &done); err != nil {
+			t.Fatalf("decode MD5 done: %v", err)
+		}
+		if len(done.Hashes) != 1 || len(done.HashFailures) != 0 || len(done.Hashes[0].Digests) != 1 {
+			t.Fatalf("MD5 hashes = %+v", done)
+		}
+		// MD5("abc") known vector from the independent 47-hasher oracle.
+		if got := done.Hashes[0].Digests[0]; got.Algorithm != "MD5" || got.DigestSize != 16 || got.Hex != "900150983cd24fb0d6963f7d28e17f72" {
+			t.Fatalf("MD5 digest = %+v", got)
+		}
+		requireAlive(t, w, &id)
+	} else {
+		id++
+		w.send(t, hashMsg{Type: "hash", ID: id, Inputs: []string{inputs["abc"]}, Algorithms: []string{"MD5"}})
+		res = w.finish(t, nil)
+		if res.done.m.Type != "error" || res.done.m.Code != "unsupported" {
+			t.Fatalf("deferred MD5 = %s", res.done.raw)
+		}
+		requireAlive(t, w, &id)
+	}
 
 	// Recursive walk: real files are hashed; symlinks are per-item failures and
 	// never followed; results are deterministic sorted walk order.

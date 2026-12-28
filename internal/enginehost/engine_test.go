@@ -283,8 +283,27 @@ func TestEngineCapabilitiesRealCore(t *testing.T) {
 			t.Fatalf("readable format %s missing: %+v ok=%v", format, fc, ok)
 		}
 	}
+	// Native extension formats appear only when the actual runtime manifest
+	// supplies their raw handler. Core-only builds lack them; builds with the
+	// optional ZS/Codecs modules expose them.
+	runtimeFormat := func(format archive.Format) bool {
+		for _, rf := range e.manifest.Capabilities.Formats {
+			if !rf.CanExtract || rf.IsHashHandler {
+				continue
+			}
+			if f, ok := archive.FormatForRuntimeName(rf.Name); ok && f == format {
+				return true
+			}
+		}
+		return false
+	}
 	for _, format := range []archive.Format{archive.FormatBrotli, archive.FormatLZ4, archive.FormatLZ5, archive.FormatLizard} {
-		if _, ok := caps.Format(format); ok {
+		fc, ok := caps.Format(format)
+		if runtimeFormat(format) {
+			if !ok || !fc.Read {
+				t.Fatalf("compiled native format %s missing from capabilities: %+v ok=%v", format, fc, ok)
+			}
+		} else if ok {
 			t.Fatalf("uncompiled native format %s appeared in capabilities", format)
 		}
 	}

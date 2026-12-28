@@ -8,7 +8,11 @@ implementation unit tracked by
 **Status (2026-12-28).** Verified on macOS 27.2.1 arm64: stable tag `7.0.1935.0`
 (`b41904d1c7d5ea8401af91b107f8f6c9411d3df5`) builds `NanaZip.Core.so` plus the
 C ABI library, and the Go+cgo engine worker passes protocol, password, cancel,
-malformed-archive and independent-oracle create/extract tests. A Windows x64
+malformed-archive and independent-oracle create/extract tests. The SafeFS
+product path is wired: `extractApproved` and `createToStage` stream through
+approved output callbacks into an inherited `internal/safefs` staging handle,
+and the host publishes with `Root.Commit`. Legacy path-writing `extract` and
+`create` requests remain only in an explicit probe mode. A Windows x64
 **feasibility probe** also compiled the same engine with MinGW-w64 and ran it
 under Wine; that is a probe, not a supported Windows build yet. See
 [What is verified](#what-is-verified) and [Not implemented or not
@@ -21,18 +25,21 @@ verified](#not-implemented-or-not-verified).
 | `patches/0001-*` | Restores the upstream POSIX files removed from the 7-Zip trees; applies unchanged from `nanazip-mac`. |
 | `patches/0002-*` | Rebased for 7.0.1935.0: drops the old `Extract.cpp` hunk because the stable tag already wraps the smart-extract folder name with `us2fs(Get_Correct_FsFile_Name(replaceName))`; the other six files apply cleanly. |
 | `shim/K7Base.*` | Policy shim: every policy answers "allowed", matching NanaZip's no-policy Windows fallback. |
-| `engine/NanaZipEngine.h, .cpp` | C ABI over the real Core module: initialize, open/list/test/extract/create, callbacks, plus the new capability snapshot. |
+| `engine/NanaZipEngine.h, .cpp` | C ABI over the real Core module: initialize, open/list/test/extract/create, callbacks, the capability snapshot, and the approved output callbacks (`nz_extract_to_output`, `nz_create_to_output`). |
 | `engine/NanaZipEngineWindowsShim.cpp` | Windows-only link shims (`g_hInstance`, no-op module-dir hint) used by the probe; not compiled on macOS. |
 | `engine/test/engine-probe.c` | Standalone C smoke harness. It reads `NZ_PASSWORD` from the environment for probe convenience only and must never be used as the product password channel. |
 | `worker/` | Go worker process (`module mygozip/native/worker`). Speaks the framed JSON protocol, owns password prompting, cancellation and progress forwarding, and reaches the engine through the platform `nativeBackend` seam. |
-| `worker/engine_darwin.go` | macOS `darwin && cgo` backend over the C ABI (`native/engine`), with `callbacks_darwin.c/.h` and `callbacks.go` for password/progress/overwrite/failure callbacks. |
-| `worker/engine_windows.go` | Reserved Windows split, currently a pure-Go fail-closed placeholder (no cgo) until the official Core DLL + pure-Go COM adapter from the separate probe is ready. |
+| `worker/engine_darwin.go` | macOS `darwin && cgo` backend over the C ABI (`native/engine`), with `callbacks_darwin.c/.h` and `callbacks.go` for password/progress/overwrite/failure and output callbacks. |
+| `worker/engine_windows.go`, `wincom*.go` | Windows pure-Go COM read backend (inspect/test) over the pinned official `NanaZip.Core.dll`; extract/create stay fail-closed until a Windows staged-output adapter exists. |
+| `worker/stage_output.go` | Approved extraction map validation and staging output; the single-archive `createToStage` staging output; optional `approvedExtractor`/`stagedCreator` interfaces over the unchanged 7-method `nativeBackend`. |
+| `worker/stage_inherit_unix.go`, `stage_inherit_windows.go` | Platform descriptor/handle validation and `safefs.StageFromInheritedHandle`; inherited stage handles stay open for the worker lifetime and can serve several requests. |
 | `worker/engine_failclosed.go`, `engine_unsupported.go` | Fail-closed backends for non-macOS or non-cgo builds; they report no capabilities and fail startup instead of pretending an engine is present. |
 | `worker/manifest_source.json` | Embedded source provenance (tag, commit, patch hashes, dependency pin, protocol/ABI version, scope notes). |
 | `scripts/fetch-sources.sh` | Fetches the pinned tag and Mile.Mobility headers into `tmp/native-engine-worker/` and applies both patches; idempotent marker includes patch bytes. |
 | `scripts/build-macos.sh` | Builds engine + worker, dumps the live capability snapshot, writes `engine-build.json` and license copies. |
-| `scripts/test-macos.sh` | Runs `go vet` and the worker test suite against oracle-created samples. |
-| `scripts/win-probe.sh` | MinGW-w64 + Wine cross-build/run probe for Windows x64 (feasibility only). |
+| `scripts/test-macos.sh` | Runs `go vet`, the pure-Go Windows builds (explicit amd64 and arm64 `GOARCH`), and the worker test suite against oracle-created samples. |
+| `scripts/win-probe.sh` | MinGW-w64 + Wine cross-build/run probe for Windows x64 (feasibility only); invoke it with `bash`, not `sh`. |
+| `scripts/fetch-windows-core.sh`, `write-windows-manifest.mjs`, `test-windows-wine.sh` | Pins the official Windows Core DLL and verifies the pure-Go read adapter under Wine (Windows owner; see `native/windows/README.md`). |
 | `scripts/write-build-manifest.mjs` | Verifies patch hashes and source marker, then records toolchain, artifact hashes, capabilities and licenses in `engine-build.json`. |
 | `manifest/NOTICE.md` | Third-party license summary; full texts are copied next to the build output. |
 
@@ -108,13 +115,25 @@ host with stdin/stdout pipes and no secrets in argv or the environment.
   `capabilities`, and `limits`. Protocol mismatch or any other first message
   fails before touching an archive. A missing/mismatched build manifest is
   refused at startup.
-- **Requests.** `inspect`, `test`, `extract`, `create`, `capabilities`; each
-  has a non-zero `id` and a strict schema with unknown fields rejected. Request objects never
+- **Requests.** `inspect`, `test`, `extractApproved`, `createToStage`,
+  `capabilities`, plus probe-only `extract`/`create`; each has a non-zero
+  `id` and a strict schema with unknown fields rejected. Request objects never
   contain a password field; such a field is rejected as `unknownField` before
-  any handler runs. `create` takes `archive`, `format`, `inputs`,
-  `properties` (raw engine property pairs such as `{"name":"x","value":"7"}`,
-  `{"name":"0","value":"LZMA2"}`, `{"name":"he","value":"on"}`; the leading
-  `-m` is not part of the name), and `needsPassword`.
+  any handler runs.
+  - `createToStage` takes `stageFd`, `stageIdentity`, `archive` (a path
+    relative to the inherited staging directory), `format`, `inputs`,
+    `properties` (raw engine property pairs such as `{"name":"x","value":"7"}`,
+    `{"name":"0","value":"LZMA2"}`, `{"name":"he","value":"on"}`,
+    `{"name":"em","value":"AES256"}`; the leading `-m` is not part of the
+    name), and `needsPassword`. No destination path is accepted.
+  - `extractApproved` takes `path`, `stageFd`, `stageIdentity` and
+    `entries`: a complete approved list of `{index, path, kind, linkTarget?}`
+    where `kind` is `file`, `dir` or `symlink`. The worker validates the
+    mapping, checks every engine `begin_item` against it, and writes only
+    through the stage handle.
+  - The legacy path-writing `extract`/`create` requests are rejected with
+    `error{code:"unsupported"}` unless the worker was started with
+    `MYGOZIP_WORKER_ALLOW_LEGACY_PATH_WRITE=1` (probe/test use only).
 - **Password.** When the engine asks for a password, or `create` has
   `needsPassword:true`, the worker sends
   `{"type":"prompt","id":...,"promptId":N,"kind":"password",...}` and waits.
@@ -129,8 +148,9 @@ host with stdin/stdout pipes and no secrets in argv or the environment.
   safe `message`, counts for test/extract/create, `archive` for inspect, or
   `capabilities`. `itemFailure` events carry engine failures; `error` frames
   carry protocol/argument codes. Request validation errors with a known `id`
-  (for example `destinationExists`, `archiveExists`, `invalidRequest`) keep
-  the worker alive; protocol/frame errors are fatal.
+  (for example `destinationExists`, `archiveExists`, `invalidRequest`,
+  `invalidApprovedMap`, `stageUnavailable`) keep the worker alive;
+  protocol/frame errors are fatal.
 - **Progress and backpressure.** Engine progress frames are throttled by the
   engine (about 30 ms) and written synchronously; a slow host naturally blocks
   the engine instead of growing an unbounded queue. Terminal `done`/`error`
@@ -138,14 +158,19 @@ host with stdin/stdout pipes and no secrets in argv or the environment.
 - **Cancel.** `{"type":"cancel"}` sets the active request's cancel flag and
   closes the prompt wait. Progress callbacks check the flag even between
   throttled reports; cancellation is cooperative. The worker does not kill the
-  engine; a host grace timeout may terminate the process. A cancelled create
-  removes the fresh temporary archive; a cancelled extract may leave a partial
-  destination (spike caveat below). After cancel, the worker stays usable and
-  can serve the next request.
+  engine; a host grace timeout may terminate the process. A cancelled
+  `createToStage` aborts and unlinks the partial staged archive; a cancelled
+  `extractApproved` aborts the active item and publishes nothing (earlier
+  staged items remain in staging only and must be cleaned by the host). A
+  cancelled probe `create` removes its fresh temporary archive; a cancelled
+  probe `extract` may leave a partial destination. After cancel, the worker
+  stays usable and can serve the next request.
 - **Lifecycle.** stdin EOF cancels in-flight work and lets the worker exit 0
   after settling. The worker does not start subprocesses, open network
   connections or log to stdout; stderr is reserved for fatal startup errors.
-  No secrets are written to stderr.
+  No secrets are written to stderr. A worker started with inherited stage
+  handles keeps them open for its lifetime so several requests can refer to the
+  same stage; each request duplicates the handle through safefs.
 
 ## C ABI additions (ABI version 2)
 
@@ -165,6 +190,25 @@ archive_info/get_item/extract/create` surface and adds `NZ_ABI_VERSION 2` plus
   the handler's `kUpdate` property. This checkpoint's build reports 63
   formats, 26 codecs and 17 hashers; the list is a build-specific fact, not a
   hard-coded product catalog.
+
+Approved output is a pure additive extension to ABI 2; the existing
+`NZCallbacks`, `NZCreateOptions` and other layouts are unchanged:
+
+- `NZOutputCallbacks` is a new, independent struct. Its first two fields are
+  `structSize` and `version` (currently 1). The engine validates both and the
+  required function pointers before beginning any output; an unknown or short
+  header, or a missing required callback, returns `unsupported` without
+  writing a partial item.
+- `begin_item`/`write_item`/`end_item`/`abort_item` stream item bytes and
+  lifecycle. `seek_item`/`truncate_item` are optional for extraction and
+  required for creation: they map to `safefs.StageFile.Seek`/`Truncate`
+  because 7z needs a real seekable `IOutStream`. No output path is opened by
+  the engine in either entry point.
+- `nz_extract_to_output` extracts only the requested indices (range-checked
+  against the archive item count). `nz_create_to_output` implements the
+  create-new subset of the 7-Zip update pipeline and streams the archive to
+  the callbacks. Updating an existing archive, volumes, SFX and post-compress
+  deletion are not part of this entry point.
 
 The worker converts this snapshot to JSON for the handshake and capabilities
 request. Catalog/model work (allowed level sets, Auto/omit rules, `x=7` vs
@@ -192,30 +236,51 @@ worker never derives or writes an internal Zstd level.
   the first progress frame of an extract-over-800-entries and of an
   LZMA2-create-over-64 MiB compressible input returns `cancelled` and removes
   the fresh create output; the worker remains usable afterwards.
+- **SafeFS output.** `extractApproved` from real 7z/zip/tar archives writes
+  only through an inherited safefs stage; the worker checks every index, path,
+  kind, link target and the full approved mapping, and host `Root.Commit`
+  publishes the approved tree with no-overwrite semantics. `createToStage`
+  creates 7z (`x=7`) and zip (`x=5`) archives in staging; the host commits
+  them and the independent 7zz oracle tests and extracts them byte-identically
+  to the input. Wrong/missing/extra approved entries, unsafe paths, malicious
+  or mismatched link targets and out-of-range indices fail closed before any
+  target publish; the worker and stage stay usable after failures.
+- **Encrypted staged create.** Header-encrypted 7z (`x=7`, `0=LZMA2`,
+  `he=on`) and AES-256 zip (`x=5`, `em=AES256`) are streamed to staging and
+  committed; the oracle fails without the password, confirms AES-256 for zip,
+  and extracts both byte-identically with the password. Passwords still travel
+  only in answer frames; a password field in the new request is rejected before
+  parsing.
+- **Staged cancel and legacy gate.** Cancelling a prompt or a 64 MiB LZMA2
+  `createToStage` leaves no target or staged archive and the same worker/stage
+  can retry successfully. A production worker rejects legacy `extract`/`create`
+  with `unsupported`; only the explicit probe environment enables them.
 - **Malformed input.** Garbage, truncated, empty and bit-flipped archives never
   report `ok` for test/extract (payload-corrupt inspect may still be `ok`,
   which only reads headers); the worker stays alive and serves the next
   request. Malformed frames/JSON/unknown fields/password fields fail with a
   controlled error and exit code 2; the host process is separate and survives.
-- **Unit tests.** `go vet ./...` clean; `go test -count=1 ./...` passes:
-  protocol strictness, manifest/file hash alignment, and all end-to-end cases
-  above. See `tmp/native-engine-worker/test-verbose.log`.
+- **Unit tests.** `go vet ./...` clean; `go test -count=1 ./...` passes 29
+  top-level tests (29 PASS / 0 FAIL / 0 SKIP) covering protocol strictness,
+  manifest/file hash alignment, the existing create/extract probes, and all
+  staged-output cases above. See `tmp/native-engine-worker/test-verbose.log`.
 
-### Platform split for a future Windows adapter
+### Platform split and staged output seam
 
 The worker keeps the protocol, password handling, cancellation and progress
-logic platform-neutral. `backend.go` declares the small `nativeBackend`
-interface and the package-level wrappers the server calls; `engine_darwin.go`
-implements it with cgo over the real Core module. `engine_windows.go` reserves
-the Windows split and currently returns the fail-closed backend from
-`engine_failclosed.go`: `CGO_ENABLED=0 GOOS=windows go build` compiles a
-pure-Go Windows worker (verified exit 0 in `test-macos.sh`), but at startup it
-fails with "native engine backend is unavailable" and advertises no
-capabilities. That is deliberate: a future pure-Go COM adapter can implement
-the same `nativeBackend` interface and be chosen in `engine_windows.go`
-without cgo, and the official Core DLL + COM probe is being evaluated
-separately. The MinGW/C++ probe below is only a bounded feasibility result and
-does not choose the Windows adapter.
+logic platform-neutral. `backend.go` declares the unchanged seven-method
+`nativeBackend` interface and the package-level wrappers the server calls;
+`engine_darwin.go` implements it with cgo over the real Core module and also
+implements the optional `approvedExtractor`/`stagedCreator` interfaces used
+by `extractApproved`/`createToStage`. `stage_output.go` and
+`stage_inherit_unix.go`/`stage_inherit_windows.go` hold the shared
+approved-map and inherited-stage logic. Windows builds the separate pure-Go
+COM read backend (`engine_windows.go`, `wincom*.go`) over the pinned official
+Core DLL; its extract/create remain fail-closed until a Windows staged-output
+adapter is added by the Windows owner, and the non-cgo/fail-closed backends
+reject staged requests. `CGO_ENABLED=0 GOOS=windows GOARCH=amd64|arm64 go
+build` compiles in `test-macos.sh`. The MinGW/C++ probe below is only a
+bounded feasibility result and does not choose the Windows adapter.
 
 ### Windows x64 feasibility probe (Wine simulation, not real Windows)
 
@@ -243,21 +308,27 @@ Wine 11.0 on this Mac:
 
 ## Not implemented or not verified
 
-- **No Windows engine adapter.** `engine_windows.go` is a fail-closed pure-Go placeholder; `GOOS=windows CGO_ENABLED=0 go build` compiles, but the worker refuses to start until a real Windows adapter is implemented. No Windows capability is advertised or claimed.
-- **No SafeFS yet.** `extract` calls the legacy path-based `nz_extract` with a
-  destination path; `create` writes directly to the requested archive path
-  (it checks freshness first and removes its fresh output on engine failure or
-  cancel). These are protocol-spike paths for trusted temporary samples: they
-  are not handle-relative, do not validate archive paths/links, and must not be
-  presented as the product extraction/creation path. The product path needs
-  the new approved-entry/directory-handle output callback and host-side
-  atomic commit planned with `internal/safefs` (fd inheritance via
-  `ExtraFiles` and `StageFromInheritedHandle`). That integration is not in this
-  checkpoint.
-- **No overwrite semantics.** Extract requires a fresh, non-existing
-  destination and returns `destinationExists` otherwise. A would-be overwrite
-  during extraction aborts and reports failure rather than overwriting.
-  Duplicate entries inside an archive therefore cause a controlled failure.
+- **Windows has read only, no staged output yet.** `engine_windows.go` and
+  `wincom*.go` implement the pure-Go COM read backend (inspect/test) over the
+  pinned official Core DLL; Windows extract/create remain fail-closed until a
+  Windows adapter for the approved output callbacks and inherited stage HANDLE
+  is added by the Windows owner. The Windows read adapter is covered by the
+  separate Wine-based scripts; it is not a real-Windows claim.
+- **Staged output is new-archive/extract only.** `extractApproved` and
+  `createToStage` require the host to open the safefs stage and commit it; the
+  worker never publishes. Creation supports new archives only (no update,
+  append, split volumes, SFX or delete). Probe `extract`/`create` still use
+  the legacy path-writing C ABI and are disabled unless
+  `MYGOZIP_WORKER_ALLOW_LEGACY_PATH_WRITE=1`; they are not the product path.
+  Symlink extraction is limited to targets allowed by the approved mapping and
+  safefs link rules; hardlinks are rejected. Duplicate paths or kind/link
+  mismatches fail closed.
+- **Host-owned publish and overwrite.** The worker never publishes staged
+  output; the host `Root.Commit` validates the approved mapping and defaults to
+  no-overwrite (`ErrExists` when a target exists; replacement needs explicit
+  overwrite confirmation). The probe-only path extract still requires a fresh,
+  non-existing destination, and duplicate entries there cause a controlled
+  failure.
 - **No archive modification, split volumes, SFX, hash commands or extended
   `NanaZip.Codecs` / `NanaZip.ZS.Codecs` modules.** The C ABI has no
   modify/delete/rename/hash functions; only Core handlers/codecs present in

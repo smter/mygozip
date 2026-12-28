@@ -298,7 +298,7 @@ func TestInspectTestExtractWithOracle(t *testing.T) {
 		{"sample.7z", []string{"a", "-bso0", "-m0=LZMA2", "-mx=7"}, "7z"},
 		{"sample.zip", []string{"a", "-bso0", "-m0=Deflate", "-mx=7"}, "zip"},
 	}
-	w := startWorker(t)
+	w := startLegacyWorker(t)
 	handshake(t, w)
 	var id uint64
 	for _, tc := range cases {
@@ -398,7 +398,7 @@ func TestInspectTestExtractWithOracle(t *testing.T) {
 
 func TestCreateWithOracle(t *testing.T) {
 	_, inDir := makeSampleTree(t)
-	w := startWorker(t)
+	w := startLegacyWorker(t)
 	handshake(t, w)
 	var id uint64
 	cases := []struct {
@@ -481,7 +481,7 @@ func TestPasswordFlows(t *testing.T) {
 	sampleDir, inDir := makeSampleTree(t)
 	enc7z := createOracleSample(t, sampleDir, "enc.7z", "a", "-bso0", "-m0=LZMA2", "-mx=7", "-p"+testPassword, "-mhe=on")
 	encZip := createOracleSample(t, sampleDir, "enc.zip", "a", "-bso0", "-tzip", "-mem=AES256", "-mx=5", "-p"+testPassword)
-	w := startWorker(t)
+	w := startLegacyWorker(t)
 	handshake(t, w)
 	var id uint64
 
@@ -619,7 +619,7 @@ func TestMalformedArchivesDoNotCrashWorker(t *testing.T) {
 		corrupt[i] ^= 0xa5
 	}
 	cases["corrupt.7z"] = corrupt
-	w := startWorker(t)
+	w := startLegacyWorker(t)
 	handshake(t, w)
 	var id uint64
 	for name, data := range cases {
@@ -708,7 +708,7 @@ func TestCancelRunningOperations(t *testing.T) {
 	}
 	runOracle(t, bigRoot, "a", "-bso0", "-m0=Copy", filepath.Join(bigRoot, "big.7z"), "big")
 	bigArchive := filepath.Join(bigRoot, "big.7z")
-	w := startWorker(t)
+	w := startLegacyWorker(t)
 	handshake(t, w)
 	var id uint64
 

@@ -34,8 +34,10 @@
     "upstreamLicense": "License.md at stable tag commit"
   },
   "scopeNotes": [
-    "macOS arm64 only in this checkpoint; Windows build is not claimed.",
-    "Legacy nz_extract writes through a destination path; the worker Extract request is a protocol spike for trusted temporary samples, not SafeFS and not the product extraction path.",
+    "macOS arm64 is the executed platform for this checkpoint; Windows pure-Go builds are compile-checked and the read adapter is verified separately under Wine, not on real Windows.",
+    "Protocol version 1 adds the extractApproved and createToStage request types; responses keep using the existing done/error frames and no helloAck fields were added.",
+    "ABI version 2 is additive: nz_extract_to_output and nz_create_to_output plus the separate NZOutputCallbacks struct (leading structSize/version, validated before use). Existing struct layouts are unchanged.",
+    "Legacy path-writing nz_extract/nz_create and the worker extract/create requests are probe-only (MYGOZIP_WORKER_ALLOW_LEGACY_PATH_WRITE=1); the product extraction/creation path uses approved output callbacks and a host-committed safefs stage.",
     "Codecs/ZS extra modules are not built in this checkpoint; compiled capabilities come from the loaded NanaZip.Core module."
   ]
 }

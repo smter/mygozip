@@ -109,6 +109,37 @@ type createMsg struct {
 	NeedsPassword bool          `json:"needsPassword,omitempty"`
 }
 
+type approvedEntryMsg struct {
+	Index      uint32 `json:"index"`
+	Path       string `json:"path"`
+	Kind       string `json:"kind"`
+	LinkTarget string `json:"linkTarget,omitempty"`
+}
+
+type extractApprovedMsg struct {
+	Type          string             `json:"type"`
+	ID            uint64             `json:"id"`
+	Path          string             `json:"path"`
+	StageFD       int                `json:"stageFd"`
+	StageIdentity string             `json:"stageIdentity"`
+	Entries       []approvedEntryMsg `json:"entries"`
+}
+
+// createToStageMsg asks the worker to create a new archive inside the
+// inherited stage. Archive is a relative path inside that stage; the request
+// never carries a filesystem destination for the worker to open.
+type createToStageMsg struct {
+	Type          string        `json:"type"`
+	ID            uint64        `json:"id"`
+	StageFD       int           `json:"stageFd"`
+	StageIdentity string        `json:"stageIdentity"`
+	Archive       string        `json:"archive"`
+	Format        string        `json:"format"`
+	Inputs        []string      `json:"inputs"`
+	Properties    []propertyMsg `json:"properties"`
+	NeedsPassword bool          `json:"needsPassword,omitempty"`
+}
+
 type capabilitiesMsg struct {
 	Type string `json:"type"`
 	ID   uint64 `json:"id"`
@@ -131,14 +162,16 @@ type request struct {
 }
 
 var allowedKeys = map[string]map[string]bool{
-	"hello":        {"type": true, "protocol": true, "client": true, "appVersion": true},
-	"inspect":      {"type": true, "id": true, "path": true},
-	"test":         {"type": true, "id": true, "path": true},
-	"extract":      {"type": true, "id": true, "path": true, "destination": true},
-	"create":       {"type": true, "id": true, "archive": true, "format": true, "inputs": true, "properties": true, "needsPassword": true},
-	"capabilities": {"type": true, "id": true},
-	"answer":       {"type": true, "promptId": true, "value": true},
-	"cancel":       {"type": true, "id": true},
+	"hello":           {"type": true, "protocol": true, "client": true, "appVersion": true},
+	"inspect":         {"type": true, "id": true, "path": true},
+	"test":            {"type": true, "id": true, "path": true},
+	"extract":         {"type": true, "id": true, "path": true, "destination": true},
+	"extractApproved": {"type": true, "id": true, "path": true, "stageFd": true, "stageIdentity": true, "entries": true},
+	"createToStage":   {"type": true, "id": true, "stageFd": true, "stageIdentity": true, "archive": true, "format": true, "inputs": true, "properties": true, "needsPassword": true},
+	"create":          {"type": true, "id": true, "archive": true, "format": true, "inputs": true, "properties": true, "needsPassword": true},
+	"capabilities":    {"type": true, "id": true},
+	"answer":          {"type": true, "promptId": true, "value": true},
+	"cancel":          {"type": true, "id": true},
 }
 
 // decodeInbound rejects unknown message types, unknown fields, wrong JSON
@@ -184,6 +217,10 @@ func decodeInbound(payload []byte) (any, *protoError) {
 		target = &testMsg{}
 	case "extract":
 		target = &extractMsg{}
+	case "extractApproved":
+		target = &extractApprovedMsg{}
+	case "createToStage":
+		target = &createToStageMsg{}
 	case "create":
 		target = &createMsg{}
 	case "capabilities":
@@ -226,6 +263,10 @@ func requestID(m any) uint64 {
 	case *testMsg:
 		return v.ID
 	case *extractMsg:
+		return v.ID
+	case *extractApprovedMsg:
+		return v.ID
+	case *createToStageMsg:
 		return v.ID
 	case *createMsg:
 		return v.ID

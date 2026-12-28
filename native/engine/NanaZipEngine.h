@@ -72,6 +72,49 @@ typedef struct {
     bool hasCRC;
 } NZItem;
 
+typedef enum {
+    NZItemKindFile = 0,
+    NZItemKindDirectory = 1,
+    NZItemKindSymlink = 2,
+} NZItemKind;
+
+// Approved output callbacks. Extraction streams item bytes through
+// begin_item/write_item/end_item/abort_item. Creation streams one archive file
+// item (index 0, kind NZItemKindFile) through the same callbacks and also
+// requires seek_item/truncate_item because 7z uses a seekable IOutStream. The
+// engine never resolves or opens an output path for either entry point; the
+// caller (the worker) maps the archive index or archive path to its approved
+// relative path and writes through its handle-relative staging layer. kind is
+// one of NZItemKind; linkTarget is non-NULL only for symlinks. Each callback
+// returns 0 on success; on failure it writes a NUL-terminated message into
+// error and returns nonzero.
+#define NZ_OUTPUT_CALLBACKS_VERSION 1u
+
+typedef struct {
+    // Size and version of this structure. The engine rejects a callbacks
+    // struct whose layout it does not know before any output item starts.
+    // structSize must be at least sizeof(NZOutputCallbacks); a future layout
+    // bump must also bump the version.
+    uint32_t structSize;
+    uint32_t version;
+    void *context;
+    int (*begin_item)(void *context, uint32_t index, uint32_t kind,
+                      const char *linkTarget, char *error, uint32_t errorSize);
+    int (*write_item)(void *context, const uint8_t *data, uint64_t size,
+                      char *error, uint32_t errorSize);
+    int (*end_item)(void *context, uint32_t index, char *error, uint32_t errorSize);
+    // Drops the partially written current item (file); idempotent.
+    void (*abort_item)(void *context, uint32_t index);
+    // Optional for extraction, required for archive creation (7z needs a
+    // seekable output stream). origin is 0=SET, 1=CURRENT, 2=END; seek reports
+    // the new absolute position. Return 0 on success and nonzero with a
+    // message on failure.
+    int (*seek_item)(void *context, int64_t offset, uint32_t origin,
+                     uint64_t *newPosition, char *error, uint32_t errorSize);
+    int (*truncate_item)(void *context, uint64_t size,
+                         char *error, uint32_t errorSize);
+} NZOutputCallbacks;
+
 typedef struct {
     const char *format;
     const char *method;
@@ -168,6 +211,12 @@ NZResult nz_extract(NZArchive *archive, const uint32_t *indices, uint32_t count,
                     const char *destination, const char *stripPrefix, uint32_t flags,
                     const NZCallbacks *callbacks);
 
+// Extracts exactly the given indices (indices NULL or count 0 does nothing)
+// into the caller's output callbacks. flags must be 0 in this version.
+NZResult nz_extract_to_output(NZArchive *archive, const uint32_t *indices, uint32_t count,
+                              uint32_t flags, const NZCallbacks *callbacks,
+                              const NZOutputCallbacks *output);
+
 typedef struct {
     const char *name;
     const char *value;
@@ -190,6 +239,15 @@ typedef struct {
 // inputs are still being scanned.
 NZResult nz_create(const char *archivePath, const char *const *inputs, uint32_t inputCount,
                    const NZCreateOptions *options, const NZCallbacks *callbacks);
+
+// Creates a new archive and streams its bytes through output callbacks. Only
+// format, inputs, properties and password are used; no archive path is opened.
+// The callbacks see one item: index 0, kind NZItemKindFile. archiveName is a
+// display name only (used for messages).
+NZResult nz_create_to_output(const char *archiveName, const char *format,
+                             const char *const *inputs, uint32_t inputCount,
+                             const NZCreateOptions *options, const NZCallbacks *callbacks,
+                             const NZOutputCallbacks *output);
 
 #ifdef __cplusplus
 }

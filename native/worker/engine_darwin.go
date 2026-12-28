@@ -227,6 +227,35 @@ func (cgoBackend) extract(path, destination string, bridge Bridge) (Result, erro
 	return resultFromC(res), nil
 }
 
+func (cgoBackend) extractApproved(path string, indices []uint32, bridge Bridge, output OutputBridge) (Result, error) {
+	setActiveBridge(bridge)
+	defer setActiveBridge(nil)
+	setActiveOutput(output)
+	defer setActiveOutput(nil)
+	cbs := fillCallbacks()
+	archive, oerr := openArchive(path, &cbs)
+	if oerr != nil {
+		return Result{}, oerr
+	}
+	defer C.nz_close(archive)
+
+	var cindices []C.uint32_t
+	if len(indices) > 0 {
+		cindices = make([]C.uint32_t, len(indices))
+		for i, index := range indices {
+			cindices[i] = C.uint32_t(index)
+		}
+	}
+	var idxPtr *C.uint32_t
+	if len(cindices) > 0 {
+		idxPtr = &cindices[0]
+	}
+	var ocbs C.NZOutputCallbacks
+	C.mygo_fill_output_callbacks(&ocbs, nil)
+	res := C.nz_extract_to_output(archive, idxPtr, C.uint32_t(len(cindices)), 0, &cbs, &ocbs)
+	return resultFromC(res), nil
+}
+
 func (cgoBackend) create(opts CreateOptions, bridge Bridge) Result {
 	setActiveBridge(bridge)
 	defer setActiveBridge(nil)
@@ -286,6 +315,69 @@ func (cgoBackend) create(opts CreateOptions, bridge Bridge) Result {
 
 	res := C.nz_create(carchive, inputsPtr, C.uint32_t(len(opts.Inputs)), copts, &cbs)
 	return resultFromC(res)
+}
+
+func (cgoBackend) createToStage(archiveName string, opts CreateOptions, bridge Bridge, output OutputBridge) (Result, error) {
+	setActiveBridge(bridge)
+	defer setActiveBridge(nil)
+	setActiveOutput(output)
+	defer setActiveOutput(nil)
+	cbs := fillCallbacks()
+
+	cname := C.CString(archiveName)
+	defer C.free(unsafe.Pointer(cname))
+	cformat := C.CString(opts.Format)
+	defer C.free(unsafe.Pointer(cformat))
+
+	var inputsPtr **C.char
+	if len(opts.Inputs) > 0 {
+		mem := C.calloc(C.size_t(len(opts.Inputs)), C.size_t(unsafe.Sizeof((*C.char)(nil))))
+		defer C.free(mem)
+		arr := unsafe.Slice((**C.char)(mem), len(opts.Inputs))
+		for i, in := range opts.Inputs {
+			ci := C.CString(in)
+			arr[i] = ci
+			defer C.free(unsafe.Pointer(ci))
+		}
+		inputsPtr = (**C.char)(mem)
+	}
+
+	var propsPtr *C.NZProperty
+	if len(opts.Props) > 0 {
+		mem := C.calloc(C.size_t(len(opts.Props)), C.size_t(C.sizeof_NZProperty))
+		defer C.free(mem)
+		arr := unsafe.Slice((*C.NZProperty)(mem), len(opts.Props))
+		for i, p := range opts.Props {
+			cn := C.CString(p.Name)
+			cv := C.CString(p.Value)
+			defer C.free(unsafe.Pointer(cn))
+			defer C.free(unsafe.Pointer(cv))
+			arr[i].name = cn
+			arr[i].value = cv
+		}
+		propsPtr = (*C.NZProperty)(mem)
+	}
+
+	copts := (*C.NZCreateOptions)(C.calloc(1, C.sizeof_NZCreateOptions))
+	defer C.free(unsafe.Pointer(copts))
+	copts.format = cformat
+	copts.properties = propsPtr
+	copts.propertyCount = C.uint32_t(len(opts.Props))
+	if opts.Password != nil {
+		cpw := C.CString(*opts.Password)
+		copts.password = cpw
+		defer func() {
+			if cpw != nil && len(*opts.Password) > 0 {
+				C.memset(unsafe.Pointer(cpw), 0, C.size_t(len(*opts.Password)))
+			}
+			C.free(unsafe.Pointer(cpw))
+		}()
+	}
+
+	var ocbs C.NZOutputCallbacks
+	C.mygo_fill_output_callbacks(&ocbs, nil)
+	res := C.nz_create_to_output(cname, cformat, inputsPtr, C.uint32_t(len(opts.Inputs)), copts, &cbs, &ocbs)
+	return resultFromC(res), nil
 }
 
 func resultFromC(res C.NZResult) Result {

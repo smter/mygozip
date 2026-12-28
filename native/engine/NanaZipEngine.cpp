@@ -22,6 +22,11 @@
 #include "7zip/UI/Common/LoadCodecs.h"
 #include "7zip/UI/Common/OpenArchive.h"
 #include "7zip/UI/Common/Update.h"
+#include "7zip/UI/Common/DirItem.h"
+#include "7zip/UI/Common/EnumDirItems.h"
+#include "7zip/UI/Common/SetProperties.h"
+#include "7zip/UI/Common/UpdateCallback.h"
+#include "7zip/UI/Common/UpdateProduce.h"
 
 #include <algorithm>
 #include <chrono>
@@ -324,6 +329,335 @@ Z7_COM7F_IMF(ExtractUI::CryptoGetTextPassword(BSTR *password))
     return _password.Get(password);
 }
 
+
+bool OutputCallbacksHeaderValid(const NZOutputCallbacks *output)
+{
+    return output != nullptr
+        && output->version == NZ_OUTPUT_CALLBACKS_VERSION
+        && output->structSize >= sizeof(NZOutputCallbacks);
+}
+
+class ApprovedExtractCallback;
+
+class ApprovedOutputStream final : public ISequentialOutStream, public CMyUnknownImp
+{
+    Z7_COM_QI_BEGIN2(ISequentialOutStream)
+    Z7_COM_QI_END
+    Z7_COM_ADDREF_RELEASE
+    Z7_IFACE_COM7_IMP(ISequentialOutStream)
+public:
+    ApprovedExtractCallback *_callback;
+    explicit ApprovedOutputStream(ApprovedExtractCallback *callback): _callback(callback) {}
+};
+
+// Approved extraction callback: item bytes go to the output callbacks instead
+// of CArchiveExtractCallback's path-based filesystem writes. Directories and
+// symlinks are created by the caller in end_item when the item result is OK.
+class ApprovedExtractCallback final:
+    public IArchiveExtractCallback,
+    public ICryptoGetTextPassword,
+    public CMyUnknownImp
+{
+    Z7_COM_QI_BEGIN2(IArchiveExtractCallback)
+    Z7_COM_QI_ENTRY(ICryptoGetTextPassword)
+    Z7_COM_QI_END
+    Z7_COM_ADDREF_RELEASE
+    Z7_IFACE_COM7_IMP(IProgress)
+    Z7_IFACE_COM7_IMP(IArchiveExtractCallback)
+    Z7_IFACE_COM7_IMP(ICryptoGetTextPassword)
+
+    const NZCallbacks *_callbacks;
+    const NZOutputCallbacks *_output;
+    const CArc &_arc;
+    IInArchive *_in;
+    PasswordSource &_password;
+    ProgressReporter _progress;
+    UInt64 _completed = 0;
+    UInt32 _currentIndex = 0;
+    AString _currentPath;
+    unsigned _currentKind = 0; // 0 none, 1 file, 2 dir, 3 symlink
+    bool _begun = false;
+    bool _itemFailed = false;
+    bool _writeFailed = false;
+    bool _currentEncrypted = false;
+    AString _writeError;
+
+    void ClearCurrent()
+    {
+        _currentIndex = 0;
+        _currentKind = 0;
+        _begun = false;
+        _itemFailed = false;
+        _writeFailed = false;
+        _currentEncrypted = false;
+        _writeError.Empty();
+        _currentPath.Empty();
+    }
+
+    void Fail(const char *message)
+    {
+        FailureCount++;
+        if (_callbacks && _callbacks->failure) {
+            const char *path = _currentPath.IsEmpty() ? nullptr : _currentPath.Ptr();
+            _callbacks->failure(_callbacks->context, path, message);
+        }
+    }
+
+    HRESULT ReadItemProps(UInt32 index, bool &isDir, bool &isSymlink, bool &isHardLink, AString &linkTarget)
+    {
+        isDir = false;
+        isSymlink = false;
+        isHardLink = false;
+        linkTarget.Empty();
+        _currentPath.Empty();
+        UString path;
+        if (_arc.GetItem_Path(index, path) == S_OK)
+            _currentPath = ToUTF8(path);
+        if (Archive_IsItem_Dir(_in, index, isDir) != S_OK)
+            return E_FAIL;
+        Archive_GetItemBoolProp(_in, index, kpidEncrypted, _currentEncrypted);
+        NCOM::CPropVariant prop;
+        if (_in->GetProperty(index, kpidSymLink, &prop) == S_OK
+            && prop.vt == VT_BSTR && prop.bstrVal && ::SysStringLen(prop.bstrVal) > 0) {
+            isSymlink = true;
+            linkTarget = ToUTF8(UString(prop.bstrVal));
+        }
+        prop.Clear();
+        if (_in->GetProperty(index, kpidHardLink, &prop) == S_OK
+            && prop.vt == VT_BSTR && prop.bstrVal && ::SysStringLen(prop.bstrVal) > 0)
+            isHardLink = true;
+        return S_OK;
+    }
+
+public:
+    UInt64 FileCount = 0;
+    UInt64 FolderCount = 0;
+    UInt64 FailureCount = 0;
+    bool SawWrongPassword = false;
+
+    ApprovedExtractCallback(const CArc &arc, const NZCallbacks *callbacks,
+                            const NZOutputCallbacks *output, PasswordSource &password):
+        _callbacks(callbacks), _output(output), _arc(arc), _in(arc.Archive),
+        _password(password), _progress(callbacks) {}
+
+    int WriteBytes(const Byte *data, size_t size)
+    {
+        if (!_output || !_output->write_item)
+            return 1;
+        char error[512] = {};
+        if (_output->write_item(_output->context, data, (uint64_t)size,
+                                error, (uint32_t)sizeof(error)) != 0) {
+            _writeFailed = true;
+            _writeError = error[0] ? error : "Can't write the staged file";
+            return 1;
+        }
+        return 0;
+    }
+
+    // Called after IInArchive::Extract returns. Aborts an item that the engine
+    // could not finish and turns an engine-level failure into one failure
+    // event/count if the callback path did not already report it.
+    void Finalize(HRESULT res)
+    {
+        if (_begun) {
+            if (_output && _output->abort_item)
+                _output->abort_item(_output->context, _currentIndex);
+            if (!_itemFailed) {
+                if (_writeFailed)
+                    Fail(_writeError.IsEmpty() ? "Can't write the staged file" : _writeError.Ptr());
+                else if (res != E_ABORT)
+                    Fail("Extraction of the item was interrupted");
+            }
+        } else if (!_itemFailed && res != S_OK && res != E_ABORT
+                   && !SawWrongPassword && FailureCount == 0) {
+            AString message = ToUTF8(NError::MyFormatMessage(res));
+            Fail(message.IsEmpty() ? "Extraction failed" : message.Ptr());
+        }
+        ClearCurrent();
+    }
+};
+
+Z7_COM7F_IMF(ApprovedExtractCallback::SetTotal(UInt64 total))
+{
+    _progress.SetTotal(total);
+    return S_OK;
+}
+
+Z7_COM7F_IMF(ApprovedExtractCallback::SetCompleted(const UInt64 *completed))
+{
+    if (completed)
+        _completed = *completed;
+    return _progress.Report(_completed);
+}
+
+Z7_COM7F_IMF(ApprovedExtractCallback::GetStream(UInt32 index, ISequentialOutStream **outStream, Int32 askExtractMode))
+{
+    *outStream = nullptr;
+    ClearCurrent();
+    _currentIndex = index;
+    if (askExtractMode != NArchive::NExtract::NAskMode::kExtract) {
+        UString path;
+        if (_arc.GetItem_Path(index, path) == S_OK)
+            _currentPath = ToUTF8(path);
+        Archive_GetItemBoolProp(_in, index, kpidEncrypted, _currentEncrypted);
+        return S_OK;
+    }
+    bool isDir = false, isSymlink = false, isHardLink = false;
+    AString target;
+    if (ReadItemProps(index, isDir, isSymlink, isHardLink, target) != S_OK) {
+        Fail("Can't read item metadata");
+        _itemFailed = true;
+        return S_OK;
+    }
+    if (isHardLink) {
+        Fail("Hard links are not supported by the staged output adapter");
+        _itemFailed = true;
+        return S_OK;
+    }
+    uint32_t kind = NZItemKindFile;
+    unsigned stateKind = 1;
+    const char *targetPtr = nullptr;
+    if (isDir) {
+        kind = NZItemKindDirectory;
+        stateKind = 2;
+    } else if (isSymlink) {
+        kind = NZItemKindSymlink;
+        stateKind = 3;
+        targetPtr = target.Ptr();
+    }
+    if (!_output || !_output->begin_item) {
+        Fail("Output callbacks are missing");
+        _itemFailed = true;
+        return S_OK;
+    }
+    char error[512] = {};
+    if (_output->begin_item(_output->context, index, kind, targetPtr,
+                            error, (uint32_t)sizeof(error)) != 0) {
+        Fail(error[0] ? error : "Can't prepare the staged output item");
+        _itemFailed = true;
+        return S_OK;
+    }
+    _currentKind = stateKind;
+    _begun = true;
+    if (kind == NZItemKindFile) {
+        ApprovedOutputStream *stream = new ApprovedOutputStream(this);
+        CMyComPtr<ISequentialOutStream> ref(stream);
+        *outStream = ref.Detach();
+    } else if (kind == NZItemKindSymlink) {
+        // Formats such as tar handle symlinks entirely inside GetStream: with
+        // no output stream they neither call PrepareOperation nor
+        // SetOperationResult. Finish the staged link here, otherwise Finalize
+        // would report a completed item as interrupted.
+        char endError[512] = {};
+        const int rc = _output->end_item
+            ? _output->end_item(_output->context, index, endError, (uint32_t)sizeof(endError))
+            : 1;
+        if (rc != 0) {
+            if (_output->abort_item)
+                _output->abort_item(_output->context, index);
+            Fail(endError[0] ? endError : "Can't create the staged link");
+            _itemFailed = true;
+        } else {
+            FileCount++;
+            _begun = false;
+            _currentKind = 0;
+        }
+    }
+    if (!_currentPath.IsEmpty())
+        _progress.CurrentPath = _currentPath;
+    return S_OK;
+}
+
+Z7_COM7F_IMF(ApprovedExtractCallback::PrepareOperation(Int32 askExtractMode))
+{
+    (void)askExtractMode;
+    if (!_currentPath.IsEmpty())
+        _progress.CurrentPath = _currentPath;
+    return _progress.Report(_completed);
+}
+
+Z7_COM7F_IMF(ApprovedExtractCallback::SetOperationResult(Int32 opRes))
+{
+    if (_itemFailed) {
+        ClearCurrent();
+        return S_OK;
+    }
+    if (!_begun) {
+        if (opRes != NArchive::NExtract::NOperationResult::kOK) {
+            if (_currentEncrypted)
+                SawWrongPassword = true;
+            Fail(OperationResultMessage(opRes, _currentEncrypted));
+        }
+        ClearCurrent();
+        return S_OK;
+    }
+    char error[512] = {};
+    const bool ok = (opRes == NArchive::NExtract::NOperationResult::kOK) && !_writeFailed;
+    if (_currentKind == 1) {
+        if (!ok) {
+            if (_output && _output->abort_item)
+                _output->abort_item(_output->context, _currentIndex);
+            if (_currentEncrypted)
+                SawWrongPassword = true;
+            if (_writeFailed)
+                Fail(_writeError.IsEmpty() ? "Can't write the staged file" : _writeError.Ptr());
+            else
+                Fail(OperationResultMessage(opRes, _currentEncrypted));
+        } else {
+            int rc = (_output && _output->end_item)
+                ? _output->end_item(_output->context, _currentIndex, error, (uint32_t)sizeof(error))
+                : 1;
+            if (rc != 0) {
+                if (_output && _output->abort_item)
+                    _output->abort_item(_output->context, _currentIndex);
+                Fail(error[0] ? error : "Can't finish the staged file");
+            } else {
+                FileCount++;
+            }
+        }
+    } else if (_currentKind == 2 || _currentKind == 3) {
+        if (!ok) {
+            if (_output && _output->abort_item)
+                _output->abort_item(_output->context, _currentIndex);
+            if (_currentEncrypted)
+                SawWrongPassword = true;
+            Fail(OperationResultMessage(opRes, _currentEncrypted));
+        } else {
+            int rc = (_output && _output->end_item)
+                ? _output->end_item(_output->context, _currentIndex, error, (uint32_t)sizeof(error))
+                : 1;
+            if (rc != 0) {
+                if (_output && _output->abort_item)
+                    _output->abort_item(_output->context, _currentIndex);
+                Fail(error[0] ? error : "Can't create the staged entry");
+            } else if (_currentKind == 2) {
+                FolderCount++;
+            } else {
+                FileCount++;
+            }
+        }
+    }
+    ClearCurrent();
+    return S_OK;
+}
+
+Z7_COM7F_IMF(ApprovedExtractCallback::CryptoGetTextPassword(BSTR *password))
+{
+    return _password.Get(password);
+}
+
+Z7_COM7F_IMF(ApprovedOutputStream::Write(const void *data, UInt32 size, UInt32 *processedSize))
+{
+    if (processedSize)
+        *processedSize = 0;
+    if (size == 0)
+        return S_OK;
+    if (!_callback || _callback->WriteBytes((const Byte *)data, size) != 0)
+        return E_FAIL;
+    if (processedSize)
+        *processedSize = size;
+    return S_OK;
+}
 
 UInt64 UInt64Prop(const NCOM::CPropVariant &prop, bool &defined)
 {
@@ -739,6 +1073,308 @@ HRESULT UpdateUI::MoveArc_Finish() { return S_OK; }
 
 }
 
+namespace {
+
+// ApprovedArchiveStream turns the archive bytes of a create operation into
+// write_item calls. The caller owns the output destination (the worker opens a
+// file inside its inherited safefs stage); this stream never opens a path.
+class ApprovedArchiveStream final : public IOutStream, public CMyUnknownImp
+{
+    Z7_COM_QI_BEGIN2(IOutStream)
+    Z7_COM_QI_END
+    Z7_COM_ADDREF_RELEASE
+    Z7_IFACE_COM7_IMP(ISequentialOutStream)
+    Z7_IFACE_COM7_IMP(IOutStream)
+public:
+    const NZOutputCallbacks *_output;
+    UInt64 Written = 0;
+    AString Error;
+    explicit ApprovedArchiveStream(const NZOutputCallbacks *output): _output(output) {}
+};
+
+Z7_COM7F_IMF(ApprovedArchiveStream::Write(const void *data, UInt32 size, UInt32 *processedSize))
+{
+    if (processedSize)
+        *processedSize = 0;
+    if (size == 0)
+        return S_OK;
+    if (!_output || !_output->write_item) {
+        Error = "output callbacks are missing";
+        return E_FAIL;
+    }
+    char error[512] = {};
+    if (_output->write_item(_output->context, (const uint8_t *)data, (uint64_t)size,
+                            error, (uint32_t)sizeof(error)) != 0) {
+        Error = error[0] ? error : "Can't write the staged archive";
+        return E_FAIL;
+    }
+    Written += size;
+    if (processedSize)
+        *processedSize = size;
+    return S_OK;
+}
+
+Z7_COM7F_IMF(ApprovedArchiveStream::Seek(Int64 offset, UInt32 seekOrigin, UInt64 *newPosition))
+{
+    if (seekOrigin >= 3)
+        return STG_E_INVALIDFUNCTION;
+    if (!_output || !_output->seek_item) {
+        Error = "output callbacks cannot seek";
+        return E_NOTIMPL;
+    }
+    char error[512] = {};
+    uint64_t position = 0;
+    if (_output->seek_item(_output->context, (int64_t)offset, seekOrigin, &position,
+                           error, (uint32_t)sizeof(error)) != 0) {
+        Error = error[0] ? error : "Can't seek the staged archive";
+        return E_FAIL;
+    }
+    if (newPosition)
+        *newPosition = position;
+    return S_OK;
+}
+
+Z7_COM7F_IMF(ApprovedArchiveStream::SetSize(UInt64 newSize))
+{
+    if (!_output || !_output->truncate_item) {
+        Error = "output callbacks cannot resize the archive";
+        return E_NOTIMPL;
+    }
+    char error[512] = {};
+    if (_output->truncate_item(_output->context, newSize, error, (uint32_t)sizeof(error)) != 0) {
+        Error = error[0] ? error : "Can't resize the staged archive";
+        return E_FAIL;
+    }
+    return S_OK;
+}
+
+// UpdateArchiveToOutput is the create-new-only counterpart of UpdateArchive.
+// It performs the same scan/pair/update pipeline as UpdateArchive::Compress
+// for an archive that does not exist yet, but writes to outStream instead of
+// opening an archive path. Updating an existing archive, volumes, SFX and
+// post-compression deletion are intentionally not part of this entry point.
+HRESULT UpdateArchiveToOutput(
+    CCodecs *codecs,
+    int formatIndex,
+    const UString &archiveName,
+    NWildcard::CCensor &censor,
+    CUpdateOptions &options,
+    CUpdateErrorInfo &errorInfo,
+    IUpdateCallbackUI2 *callback,
+    ApprovedArchiveStream *outStream)
+{
+    censor.AddPathsToCensor(options.PathMode);
+    #ifdef _WIN32
+    ConvertToLongNames(censor);
+    #endif
+    censor.ExtendExclude();
+
+    CMyComPtr<IOutArchive> outArchive;
+    RINOK(codecs->CreateOutArchive((unsigned)formatIndex, outArchive))
+    #ifdef Z7_EXTERNAL_CODECS
+    {
+        CMyComPtr<ISetCompressCodecsInfo> setCompressCodecsInfo;
+        outArchive.QueryInterface(IID_ISetCompressCodecsInfo, (void **)&setCompressCodecsInfo);
+        if (setCompressCodecsInfo)
+            RINOK(setCompressCodecsInfo->SetCompressCodecsInfo(codecs))
+    }
+    #endif
+    if (!outArchive)
+        return E_NOTIMPL;
+
+    RINOK(SetProperties(outArchive, options.MethodMode.Properties))
+
+    NFileTimeType::EEnum fileTimeType;
+    {
+        UInt32 value;
+        RINOK(outArchive->GetFileTimeType(&value))
+        fileTimeType = (NFileTimeType::EEnum)value;
+    }
+    {
+        const CArcInfoEx &arcInfo = codecs->Formats[(unsigned)formatIndex];
+        if (arcInfo.Is_Xz() || arcInfo.Is_BZip2())
+            fileTimeType = NFileTimeType::kNotDefined;
+        if (options.AltStreams.Val && !arcInfo.Flags_AltStreams())
+            return E_NOTIMPL;
+        if (options.NtSecurity.Val && !arcInfo.Flags_NtSecurity())
+            return E_NOTIMPL;
+    }
+
+    CDirItems dirItems;
+    dirItems.Callback = callback;
+    CDirItem parentDirItem;
+    CDirItem *parentDirItem_Ptr = NULL;
+
+    RINOK(callback->StartScanning())
+    dirItems.SymLinks = options.SymLinks.Val;
+    #if defined(_WIN32) && !defined(UNDER_CE)
+    dirItems.ReadSecure = options.NtSecurity.Val;
+    #endif
+    dirItems.ScanAltStreams = options.AltStreams.Val;
+    dirItems.ExcludeDirItems = censor.ExcludeDirItems;
+    dirItems.ExcludeFileItems = censor.ExcludeFileItems;
+    dirItems.ShareForWrite = options.OpenShareForWrite;
+    #ifndef _WIN32
+    dirItems.StoreOwnerName = options.StoreOwnerName.Val;
+    #endif
+    {
+        const HRESULT res = EnumerateItems(censor, options.PathMode, UString(), dirItems);
+        if (res != S_OK) {
+            if (res != E_ABORT)
+                errorInfo.Message = "Scanning error";
+            return res;
+        }
+    }
+    RINOK(callback->FinishScanning(dirItems.Stat))
+    if (options.PathMode != NWildcard::k_AbsPath)
+    if (censor.Pairs.Size() == 1)
+    {
+        NWindows::NFile::NFind::CFileInfo fi;
+        FString prefix = us2fs(censor.Pairs[0].Prefix);
+        prefix.Add_Dot();
+        if (fi.Find(prefix))
+            if (fi.IsDir()) {
+                parentDirItem.Copy_From_FileInfoBase(fi);
+                parentDirItem_Ptr = &parentDirItem;
+                int secureIndex = -1;
+                #if defined(_WIN32) && !defined(UNDER_CE)
+                if (options.NtSecurity.Val)
+                    dirItems.AddSecurityItem(prefix, secureIndex);
+                #endif
+                parentDirItem.SecureIndex = secureIndex;
+            }
+    }
+
+    CObjectVector<CArcItem> arcItems;
+    CRecordVector<CUpdatePair> updatePairs;
+    GetUpdatePairInfoList(dirItems, arcItems, fileTimeType, updatePairs);
+    CRecordVector<CUpdatePair2> updatePairs2;
+    UpdateProduce(updatePairs, options.Commands[0].ActionSet, updatePairs2, NULL);
+
+    CArchiveUpdateCallback *updateCallbackSpec = new CArchiveUpdateCallback;
+    CMyComPtr<IArchiveUpdateCallback> updateCallback(updateCallbackSpec);
+    updateCallbackSpec->PreserveATime = options.PreserveATime;
+    updateCallbackSpec->ShareForWrite = options.OpenShareForWrite;
+    updateCallbackSpec->StopAfterOpenError = options.StopAfterOpenError;
+    updateCallbackSpec->StdInMode = options.StdInMode;
+    updateCallbackSpec->Callback = callback;
+    updateCallbackSpec->DirItems = &dirItems;
+    updateCallbackSpec->ParentDirItem = parentDirItem_Ptr;
+    updateCallbackSpec->StoreNtSecurity = options.NtSecurity.Val;
+    updateCallbackSpec->StoreHardLinks = options.HardLinks.Val;
+    updateCallbackSpec->StoreSymLinks = options.SymLinks.Val;
+    updateCallbackSpec->StoreOwnerName = options.StoreOwnerName.Val;
+    updateCallbackSpec->StoreOwnerId = options.StoreOwnerId.Val;
+    updateCallbackSpec->Arc = NULL;
+    updateCallbackSpec->ArcItems = &arcItems;
+    updateCallbackSpec->UpdatePairs = &updatePairs2;
+    updateCallbackSpec->ProcessedItemsStatuses = NULL;
+    updateCallbackSpec->ArcFileName = archiveName;
+    if (options.SetArcMTime)
+        updateCallbackSpec->Need_LatestMTime = true;
+
+    const HRESULT result = outArchive->UpdateItems(outStream, updatePairs2.Size(), updateCallback);
+    if (!updateCallbackSpec->AreAllFilesClosed()) {
+        errorInfo.Message = "There are unclosed input files:";
+        errorInfo.FileNames = updateCallbackSpec->_openFiles_Paths;
+        return E_FAIL;
+    }
+    return result;
+}
+
+}
+
+NZResult nz_create_to_output(const char *archiveName, const char *format,
+                             const char *const *inputs, uint32_t inputCount,
+                             const NZCreateOptions *options, const NZCallbacks *callbacks,
+                             const NZOutputCallbacks *output)
+{
+    NZResult result = NZResult();
+    const char *displayName = archiveName && *archiveName ? archiveName : "archive";
+    auto fail = [&](NZStatus status, const char *message) {
+        result.status = status;
+        result.failureCount = 1;
+        if (callbacks && callbacks->failure)
+            callbacks->failure(callbacks->context, displayName, message);
+        return result;
+    };
+    if (!OutputCallbacksHeaderValid(output) || !output->begin_item
+        || !output->write_item || !output->end_item || !output->abort_item
+        || !output->seek_item || !output->truncate_item)
+        return fail(NZStatusUnsupported, "output callbacks are missing or cannot seek");
+    if (!options || !format || !inputs || inputCount == 0)
+        return fail(NZStatusFailed, "missing create options or inputs");
+
+    const int formatIndex = g_Codecs->FindFormatForArchiveType(FromUTF8(format));
+    if (formatIndex < 0 || !g_Codecs->Formats[(unsigned)formatIndex].UpdateEnabled)
+        return fail(NZStatusUnsupported, NZ_TEXT("NanaZip can't create archives of this format"));
+
+    NWildcard::CCensor censor;
+    NWildcard::CCensorPathProps props;
+    props.WildcardMatching = false;
+    for (uint32_t i = 0; i < inputCount; i++)
+        censor.AddPreItem(true, FromUTF8(inputs[i]), props);
+
+    CUpdateOptions uo;
+    uo.SetActionCommand_Add();
+    uo.ArcNameMode = k_ArcNameMode_Exact;
+    uo.PathMode = NWildcard::k_RelatPath;
+    for (uint32_t i = 0; i < options->propertyCount; i++) {
+        CProperty &property = uo.MethodMode.Properties.AddNew();
+        property.Name = FromUTF8(options->properties[i].name);
+        property.Value = FromUTF8(options->properties[i].value);
+    }
+
+    char error[512] = {};
+    if (output->begin_item(output->context, 0, NZItemKindFile, nullptr,
+                           error, (uint32_t)sizeof(error)) != 0)
+        return fail(NZStatusFailed, error[0] ? error : "Can't open the staged archive output");
+
+    ApprovedArchiveStream *stream = new ApprovedArchiveStream(output);
+    CMyComPtr<ISequentialOutStream> streamRef(stream);
+    PasswordSource noPassword;
+    OpenUI openUI(noPassword, nullptr);
+    UpdateUI ui(callbacks, options->password);
+    CUpdateErrorInfo errorInfo;
+    const HRESULT res = UpdateArchiveToOutput(g_Codecs, formatIndex, FromUTF8(displayName),
+                                              censor, uo, errorInfo, &ui, stream);
+    ui.Finish();
+
+    result.fileCount = ui.FileCount;
+    result.folderCount = ui.FolderCount;
+    result.failureCount = ui.FailureCount;
+    if (res == E_ABORT) {
+        output->abort_item(output->context, 0);
+        result.status = NZStatusCancelled;
+        return result;
+    }
+    if (res != S_OK || errorInfo.ThereIsError()) {
+        output->abort_item(output->context, 0);
+        AString message(stream->Error);
+        if (message.IsEmpty())
+            message = errorInfo.Message;
+        if (message.IsEmpty())
+            message = ToUTF8(NError::MyFormatMessage(res != S_OK ? res : errorInfo.Get_HRESULT_Error()));
+        if (callbacks && callbacks->failure)
+            callbacks->failure(callbacks->context, displayName, message.Ptr());
+        result.failureCount++;
+        result.status = StatusFromHRESULT(res) == NZStatusOK || res == S_FALSE
+            ? NZStatusFailed : StatusFromHRESULT(res);
+        return result;
+    }
+    if (ui.FailureCount) {
+        output->abort_item(output->context, 0);
+        result.status = NZStatusFailed;
+        return result;
+    }
+    if (output->end_item(output->context, 0, error, (uint32_t)sizeof(error)) != 0) {
+        output->abort_item(output->context, 0);
+        return fail(NZStatusFailed, error[0] ? error : "Can't finish the staged archive");
+    }
+    result.status = NZStatusOK;
+    return result;
+}
+
 NZResult nz_create(const char *archivePath, const char *const *inputs, uint32_t inputCount,
                    const NZCreateOptions *options, const NZCallbacks *callbacks)
 {
@@ -931,4 +1567,85 @@ const NZCapabilities *nz_capabilities(void)
         return nullptr;
     BuildCapabilities();
     return &g_Capabilities.caps;
+}
+
+NZResult nz_extract_to_output(NZArchive *archive, const uint32_t *indices, uint32_t count,
+                              uint32_t flags, const NZCallbacks *callbacks,
+                              const NZOutputCallbacks *output)
+{
+    NZResult result = NZResult();
+    if (!archive || !OutputCallbacksHeaderValid(output) || !output->begin_item
+        || !output->write_item || !output->end_item || !output->abort_item) {
+        result.status = NZStatusUnsupported;
+        result.failureCount = 1;
+        return result;
+    }
+    if (flags != 0) {
+        result.status = NZStatusUnsupported;
+        result.failureCount = 1;
+        return result;
+    }
+    const CArc &arc = archive->Arc();
+    IInArchive *in = arc.Archive;
+
+    if (count > 0 && !indices) {
+        result.status = NZStatusFailed;
+        result.failureCount = 1;
+        if (callbacks && callbacks->failure)
+            callbacks->failure(callbacks->context, nullptr, "archive item indices are missing");
+        return result;
+    }
+    CRecordVector<UInt32> realIndices;
+    if (indices && count > 0) {
+        std::vector<UInt32> sorted(indices, indices + count);
+        std::sort(sorted.begin(), sorted.end());
+        sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+        UInt32 numItems = 0;
+        if (in == nullptr || in->GetNumberOfItems(&numItems) != S_OK) {
+            result.status = NZStatusFailed;
+            result.failureCount = 1;
+            if (callbacks && callbacks->failure)
+                callbacks->failure(callbacks->context, nullptr, "Can't read the archive item count");
+            return result;
+        }
+        for (UInt32 i : sorted) {
+            if (i >= numItems) {
+                result.status = NZStatusFailed;
+                result.failureCount = 1;
+                if (callbacks && callbacks->failure)
+                    callbacks->failure(callbacks->context, nullptr, "approved archive item index is out of range");
+                return result;
+            }
+            realIndices.Add(i);
+        }
+    }
+    if (realIndices.Size() == 0) {
+        result.status = NZStatusOK;
+        return result;
+    }
+
+    archive->Password.callbacks = callbacks;
+    ApprovedExtractCallback *cb = new ApprovedExtractCallback(arc, callbacks, output, archive->Password);
+    CMyComPtr<IArchiveExtractCallback> cbRef(cb);
+    const HRESULT res = in->Extract(realIndices.ConstData(), realIndices.Size(), 0, cbRef);
+    cb->Finalize(res);
+    archive->Password.callbacks = nullptr;
+    if (cb->SawWrongPassword)
+        archive->Password.Forget();
+
+    result.fileCount = cb->FileCount;
+    result.folderCount = cb->FolderCount;
+    result.failureCount = cb->FailureCount;
+    if (res == E_ABORT)
+        result.status = NZStatusCancelled;
+    else if (res == S_FALSE)
+        result.status = NZStatusFailed;
+    else if (res != S_OK) {
+        const NZStatus mapped = StatusFromHRESULT(res);
+        result.status = (mapped == NZStatusNotAnArchive || mapped == NZStatusOK) ? NZStatusFailed : mapped;
+    } else if (cb->SawWrongPassword)
+        result.status = NZStatusWrongPassword;
+    else if (cb->FailureCount)
+        result.status = NZStatusFailed;
+    return result;
 }

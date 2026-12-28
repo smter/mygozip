@@ -5,9 +5,12 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+
+	"mygozip/internal/safefs"
 )
 
 var (
@@ -29,16 +32,21 @@ type server struct {
 	fatalOnce    sync.Once
 	writeFailed  atomic.Bool
 	caps         Capabilities
+	// allowLegacyPathWrite enables the path-based extract/create requests for
+	// probes only. Production workers reject them; product writes use the
+	// approved output callbacks and an inherited stage handle.
+	allowLegacyPathWrite bool
 }
 
 func newServer(out *frameWriter, in *bufio.Reader, caps Capabilities) *server {
 	return &server{
-		in:       in,
-		out:      out,
-		reqs:     make(chan request, 8),
-		shutdown: make(chan struct{}),
-		fatalCh:  make(chan struct{}),
-		caps:     caps,
+		in:                   in,
+		out:                  out,
+		reqs:                 make(chan request, 8),
+		shutdown:             make(chan struct{}),
+		fatalCh:              make(chan struct{}),
+		caps:                 caps,
+		allowLegacyPathWrite: os.Getenv("MYGOZIP_WORKER_ALLOW_LEGACY_PATH_WRITE") == "1",
 	}
 }
 
@@ -182,6 +190,10 @@ func (s *server) handle(req request) {
 		s.handleTest(se, m)
 	case *extractMsg:
 		s.handleExtract(se, m)
+	case *extractApprovedMsg:
+		s.handleExtractApproved(se, m)
+	case *createToStageMsg:
+		s.handleCreateToStage(se, m)
 	case *createMsg:
 		s.handleCreate(se, m)
 	case *capabilitiesMsg:
@@ -282,6 +294,10 @@ func (s *server) handleTest(se *session, m *testMsg) {
 }
 
 func (s *server) handleExtract(se *session, m *extractMsg) {
+	if !s.allowLegacyPathWrite {
+		s.reject(m.ID, "unsupported", "path-based extract is a probe-only request; use extractApproved")
+		return
+	}
 	if msg := absolutePathError("path", m.Path); msg != "" {
 		s.reject(m.ID, "invalidRequest", msg)
 		return
@@ -319,6 +335,10 @@ func (s *server) handleExtract(se *session, m *extractMsg) {
 }
 
 func (s *server) handleCreate(se *session, m *createMsg) {
+	if !s.allowLegacyPathWrite {
+		s.reject(m.ID, "unsupported", "path-based create is a probe-only request; use createToStage")
+		return
+	}
 	if msg := absolutePathError("archive", m.Archive); msg != "" {
 		s.reject(m.ID, "invalidRequest", msg)
 		return
@@ -379,6 +399,154 @@ func (s *server) handleCreate(se *session, m *createMsg) {
 		// above. Product creation will use an exclusive temp file and host-side
 		// atomic publish instead of a path passed by the caller.
 		_ = os.Remove(m.Archive)
+	}
+	s.finishResult(se, m.ID, res, "", "")
+}
+
+func (s *server) handleExtractApproved(se *session, m *extractApprovedMsg) {
+	if msg := absolutePathError("path", m.Path); msg != "" {
+		s.reject(m.ID, "invalidRequest", msg)
+		return
+	}
+	if !validInheritedStageHandle(m.StageFD) {
+		s.reject(m.ID, "invalidRequest", "stageFd must be an inherited descriptor >= 3")
+		return
+	}
+	if m.StageIdentity == "" {
+		s.reject(m.ID, "invalidRequest", "stageIdentity is required")
+		return
+	}
+	entries, indices, err := parseApprovedEntries(m.Entries)
+	if err != nil {
+		s.reject(m.ID, "invalidApprovedMap", err.Error())
+		return
+	}
+	if se.cancelled() {
+		s.respond(se, doneMsg{Type: "done", ID: m.ID, Status: "cancelled"})
+		return
+	}
+	stage, err := openInheritedStage(m.StageFD, m.StageIdentity)
+	if err != nil {
+		s.reject(m.ID, "stageUnavailable", err.Error())
+		return
+	}
+	defer stage.Close()
+
+	out := newStageOutput(stage, entries)
+	res, oerr := ExtractApproved(m.Path, indices, se, out)
+	if oerr != nil {
+		out.Finish()
+		var oe *OpenError
+		if errors.As(oerr, &oe) {
+			s.respond(se, doneMsg{Type: "done", ID: m.ID, Status: oe.Status.Name(), Message: oe.Message})
+		} else {
+			s.respond(se, doneMsg{Type: "done", ID: m.ID, Status: "failed", Message: oerr.Error()})
+		}
+		return
+	}
+	completedAll, activeAborted := out.Finish()
+	if res.Status == StatusOK && !completedAll {
+		res.Status = StatusFailed
+		res.FailureCount++
+		message := "not every approved entry was extracted to staging"
+		if activeAborted {
+			message = "an approved item was left incomplete"
+		}
+		se.Failure("", message)
+	}
+	s.finishResult(se, m.ID, res, "", "")
+}
+
+func (s *server) handleCreateToStage(se *session, m *createToStageMsg) {
+	if !validInheritedStageHandle(m.StageFD) {
+		s.reject(m.ID, "invalidRequest", "stageFd must be an inherited descriptor >= 3")
+		return
+	}
+	reject := func(code, message string) {
+		s.reject(m.ID, code, message)
+	}
+	if m.StageIdentity == "" {
+		reject("invalidRequest", "stageIdentity is required")
+		return
+	}
+	rel, err := safefs.ParseRelativePath(m.Archive)
+	if err != nil {
+		reject("invalidRequest", "archive: "+err.Error())
+		return
+	}
+	if m.Format == "" {
+		reject("invalidRequest", "format is required")
+		return
+	}
+	if len(m.Inputs) == 0 {
+		reject("invalidRequest", "at least one input is required")
+		return
+	}
+	for _, in := range m.Inputs {
+		if msg := absolutePathError("inputs", in); msg != "" {
+			reject("invalidRequest", msg)
+			return
+		}
+	}
+	for _, p := range m.Properties {
+		if p.Name == "" {
+			reject("invalidRequest", "property name is required")
+			return
+		}
+	}
+	if se.cancelled() {
+		s.respond(se, doneMsg{Type: "done", ID: m.ID, Status: "cancelled"})
+		return
+	}
+	var password *string
+	if m.NeedsPassword {
+		pw, ok := se.askPassword("A password is required to create this archive.")
+		if !ok {
+			s.respond(se, doneMsg{Type: "done", ID: m.ID, Status: "cancelled"})
+			return
+		}
+		password = &pw
+	}
+	stage, err := openInheritedStage(m.StageFD, m.StageIdentity)
+	if err != nil {
+		s.reject(m.ID, "stageUnavailable", err.Error())
+		return
+	}
+	defer stage.Close()
+
+	props := make([]Property, len(m.Properties))
+	for i, p := range m.Properties {
+		props[i] = Property{Name: p.Name, Value: p.Value}
+	}
+	out := newStageArchiveOutput(stage, rel)
+	opts := CreateOptions{
+		Archive:  rel.String(),
+		Format:   m.Format,
+		Inputs:   m.Inputs,
+		Props:    props,
+		Password: password,
+	}
+	res, oerr := CreateToStage(path.Base(rel.String()), opts, se, out)
+	if oerr != nil {
+		out.Abort()
+		var oe *OpenError
+		if errors.As(oerr, &oe) {
+			s.respond(se, doneMsg{Type: "done", ID: m.ID, Status: oe.Status.Name(), Message: oe.Message})
+		} else {
+			s.respond(se, doneMsg{Type: "done", ID: m.ID, Status: "failed", Message: oerr.Error()})
+		}
+		return
+	}
+	if res.Status != StatusOK {
+		out.Abort()
+		s.finishResult(se, m.ID, res, "", "")
+		return
+	}
+	if !out.Finish() {
+		out.Abort()
+		res.Status = StatusFailed
+		res.FailureCount++
+		se.Failure(rel.String(), "the staged archive was not closed")
 	}
 	s.finishResult(se, m.ID, res, "", "")
 }

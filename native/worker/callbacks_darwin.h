@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 void mygo_fill_callbacks(NZCallbacks *callbacks, void *context);
+void mygo_fill_output_callbacks(NZOutputCallbacks *callbacks, void *context);
 
 #ifdef __cplusplus
 }

@@ -239,6 +239,8 @@ func (c *Controller) execute(p *Pane, inv command.Invocation) {
 		c.applySort(p, inv.Params.SortField, inv.Params.SortDirection)
 	case command.IDViewRefresh:
 		c.refresh(p)
+	case command.IDViewAutoRefresh:
+		c.toggleAutoRefresh()
 	case command.IDViewMode:
 		c.setViewMode(p, inv.Params.ViewMode)
 	case command.IDGoBack:
@@ -449,6 +451,7 @@ func (c *Controller) startDirectExtract(p *Pane, id command.ID, layout archive.E
 		jobs = append(jobs, extractJob{archivePath: archivePath, targetDir: targetDir})
 	}
 	c.startExtractJobs(extractRun{
+		p:         p,
 		commandID: id,
 		jobs:      jobs,
 		layout:    layout,

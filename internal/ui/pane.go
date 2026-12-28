@@ -25,6 +25,10 @@ const (
 	loadForward
 	loadReplace
 	loadInitial
+	// loadAuto is the silent in-place auto refresh: it keeps the last good
+	// listing visible while reloading, keeps the selection, focus and the
+	// history position, and never pushes a history entry.
+	loadAuto
 )
 
 // Pane is one file/archive panel with its own location, history, selection,
@@ -54,6 +58,21 @@ type Pane struct {
 	colsRev    *ui.Signal[int]
 
 	wantFormat archive.Format // explicit legacy "Open with type" check; reset per load
+
+	// watchFP is the baseline metadata fingerprint of the displayed location
+	// that the auto-refresh probe compares against; set on the UI thread when a
+	// load succeeds (or when a changed location is acknowledged).
+	watchFP string
+	// stale marks that the archive shown here changed on disk and could not be
+	// reloaded automatically; the listing on screen is the last good one until
+	// the user explicitly refreshes. See auto_refresh.go.
+	stale *ui.Signal[staleState]
+
+	// autoLoadRun is the watcher generation that started the in-flight silent
+	// load, and loadAuto reports whether the in-flight load is that silent one;
+	// both keep a cancelled or superseded auto refresh from applying its result.
+	autoLoadRun int
+	loadAuto    bool
 }
 
 func newPane(c *Controller, idx int, loc location) *Pane {
@@ -69,6 +88,7 @@ func newPane(c *Controller, idx int, loc location) *Pane {
 		colsRev:    ui.NewSignal(0),
 		mode:       ui.NewSignal("details"),
 		histRev:    ui.NewSignal(0),
+		stale:      ui.NewSignal(staleState{}),
 		histIdx:    -1,
 		selMemory:  make(map[string][]string),
 	}
@@ -264,10 +284,17 @@ func (c *Controller) startLoad(p *Pane, loc location, mode loadMode, cred *app.B
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	p.cancel = cancel
 	prev := p.snap.Peek()
-	if mode == loadPush {
+	// Auto refresh and navigation both remember the selection so it comes
+	// back when the listing is replaced; loads that go through the normal
+	// Loading state keep that state visible.
+	auto := mode == loadAuto
+	p.loadAuto = auto
+	if mode == loadPush || auto {
 		p.saveSelection()
 	}
-	p.snap.Set(paneSnap{Loc: loc, Loading: true})
+	if !auto {
+		p.snap.Set(paneSnap{Loc: loc, Loading: true})
+	}
 	flat := p.flat.Peek()
 
 	if loc.kind == locFS {
@@ -305,15 +332,24 @@ func (c *Controller) startLoad(p *Pane, loc location, mode loadMode, cred *app.B
 					parentOK = listing.Parent != ""
 				}
 			}
+			var fp string
+			if err == nil {
+				fp = fsWatchFingerprint(loc.fsPath, items)
+			}
 			c.post(func() {
 				defer cancel()
 				if c.closed || p.token != token {
+					return
+				}
+				if auto && p.autoLoadRun != c.autoRun {
+					p.loadAuto = false
 					return
 				}
 				if err != nil {
 					c.failLoad(p, loc, mode, prev, err, token)
 					return
 				}
+				p.watchFP = fp
 				snap := paneSnap{
 					Loc:      loc,
 					Entries:  items,
@@ -326,19 +362,31 @@ func (c *Controller) startLoad(p *Pane, loc location, mode loadMode, cred *app.B
 		return
 	}
 
-	// Archive location: use the session cache when the listing is present.
+	// Archive location: use the session cache only while the archive file still
+	// matches the metadata it was read from; a changed archive is never served
+	// from a stale cache entry (its contents must be read again, or a password
+	// asked for).
+	arcFP := archiveWatchFingerprint(loc.archivePath)
 	if cached := c.archives[loc.archivePath]; cached != nil && cached.format != "" && loc.archiveFormat == "" {
 		loc.archiveFormat = cached.format
 	}
-	if cached := c.archives[loc.archivePath]; cached != nil && cred == nil {
+	if cached := c.archives[loc.archivePath]; cached != nil && cred == nil && cached.fp != "" && cached.fp == arcFP {
 		defer cancel()
+		p.watchFP = arcFP
 		c.applyArchive(p, loc, mode, prev, cached.listing, token)
 		return
+	}
+	if cached := c.archives[loc.archivePath]; cached != nil && cred == nil {
+		delete(c.archives, loc.archivePath)
 	}
 
 	ref, rerr := archive.NewArchiveRef(loc.archivePath)
 	if rerr != nil {
 		cancel()
+		if auto {
+			c.autoArchiveStale(p, prev, token, staleArchiveChanged, arcFP)
+			return
+		}
 		c.failLoad(p, loc, mode, prev, rerr, token)
 		return
 	}
@@ -350,6 +398,7 @@ func (c *Controller) startLoad(p *Pane, loc location, mode loadMode, cred *app.B
 		} else {
 			listing, err = c.inspect(ctx, ref, archive.InspectOptions{})
 		}
+		fp := archiveWatchFingerprint(loc.archivePath)
 		c.post(func() {
 			defer cancel()
 			if cred != nil {
@@ -358,7 +407,23 @@ func (c *Controller) startLoad(p *Pane, loc location, mode loadMode, cred *app.B
 			if c.closed || p.token != token {
 				return
 			}
+			if auto && p.autoLoadRun != c.autoRun {
+				p.loadAuto = false
+				return
+			}
 			if err != nil {
+				if auto {
+					// Auto refresh never prompts for a password and never reuses
+					// one: a changed encrypted archive stays on its last good
+					// listing with a visible stale mark until the user chooses
+					// Refresh (or the archive changes back to a readable one).
+					key := staleArchiveChanged
+					if isPasswordRequired(err) {
+						key = staleArchivePassword
+					}
+					c.autoArchiveStale(p, prev, token, key, fp)
+					return
+				}
 				if isPasswordRequired(err) {
 					// Ask for the password without discarding the current view.
 					c.promptArchivePassword(p, loc, mode, prev, cred != nil)
@@ -370,7 +435,8 @@ func (c *Controller) startLoad(p *Pane, loc location, mode loadMode, cred *app.B
 				c.failLoad(p, loc, mode, prev, err, token)
 				return
 			}
-			c.archives[loc.archivePath] = &cachedArchive{format: listing.Format, listing: listing}
+			p.watchFP = fp
+			c.archives[loc.archivePath] = &cachedArchive{format: listing.Format, listing: listing, fp: fp}
 			loc.archiveFormat = listing.Format
 			c.applyArchive(p, loc, mode, prev, listing, token)
 		})
@@ -384,6 +450,8 @@ func (c *Controller) failLoad(p *Pane, loc location, mode loadMode, prev paneSna
 		return
 	}
 	p.wantFormat = ""
+	p.cancel = nil
+	p.loadAuto = false
 	key, detail := errorInfo(err)
 	if prev.Loaded || prev.Loading {
 		// Keep the last good view and report the failure without changing it.
@@ -429,6 +497,25 @@ func (c *Controller) completeLoad(p *Pane, loc location, mode loadMode, snap pan
 		p.pushHistory(loc)
 	}
 	p.restoreSelection(loc, snap.Entries)
+	// Keep the focused row while it still exists; a row that disappeared must
+	// not leave a stale focus key behind. Selection itself was restored above
+	// from what saveSelection remembered for this location.
+	if key := p.focusKey.Peek(); key != "" {
+		found := false
+		for _, it := range snap.Entries {
+			if it.Key == key {
+				found = true
+				break
+			}
+		}
+		if !found {
+			p.focusKey.Set("")
+		}
+	}
+	// A successful load (manual Refresh, navigation, auto or task refresh)
+	// proves the listing matches what is on disk now; a stale mark is cleared.
+	p.stale.Set(staleState{})
+	p.loadAuto = false
 	p.snap.Set(snap)
 	if p.pendingSel != "" {
 		if !p.selectKey(p.pendingSel) {
@@ -782,6 +869,9 @@ func (c *Controller) refresh(p *Pane) {
 	if snap.Loc.kind == locArchive {
 		delete(c.archives, snap.Loc.archivePath)
 	}
+	// Manual Refresh always runs (even when Auto Refresh is off) and keeps the
+	// selection it had, like the automatic in-place refresh.
+	p.saveSelection()
 	c.beginLoad(p, snap.Loc, loadReplace)
 }
 

@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -117,10 +118,34 @@ type Controller struct {
 	started        bool
 	startScheduled bool
 	closed         bool
-	approvedQuit   bool
-	pendingOpen    []string
-	nextBat        int
-	nextTok        int
+	// closedFlag mirrors closed for reads from other goroutines (post is
+	// called by load/probe/subscription goroutines while Close runs on the UI
+	// thread); it keeps the race detector clean.
+	closedFlag   atomic.Bool
+	approvedQuit bool
+	pendingOpen  []string
+	nextBat      int
+	nextTok      int
+
+	// Auto Refresh state (view.autoRefresh), all touched on the UI thread.
+	// autoRefresh drives the menu check and whether auto refresh runs; the
+	// rest is the poll loop: a UI timer (autoTimer), its generation (autoRun),
+	// the probe context, and one in-flight probe at a time. See auto_refresh.go.
+	autoRefresh *ui.Signal[bool]
+	autoStarted bool
+	autoRun     int
+	autoBusy    bool
+	autoKick    bool
+	autoForce   bool
+	autoTimer   func()
+	autoCtx     context.Context
+	autoCancel  context.CancelFunc
+	autoWG      sync.WaitGroup
+	autoSeen    map[string]bool
+	// autoInterval overrides the poll period; zero uses autoRefreshInterval.
+	// Tests set it to a long value when they want the timer not to fire, or to
+	// shorten it when they drive the poll explicitly.
+	autoInterval time.Duration
 
 	inspect func(ctx context.Context, ref archive.ArchiveRef, opts archive.InspectOptions, creds ...*app.BatchCredential) (archive.ArchiveListing, error)
 
@@ -135,6 +160,9 @@ type Controller struct {
 type cachedArchive struct {
 	format  archive.Format
 	listing archive.ArchiveListing
+	// fp is the archive file's metadata fingerprint when the listing was read;
+	// a cache entry is only served while the file still matches it.
+	fp string
 }
 
 type alertState struct {
@@ -218,6 +246,8 @@ func New(opts Options) (*Controller, error) {
 		patternOpen:    ui.NewSignal(false),
 		passwordOpen:   ui.NewSignal(false),
 		quitOpen:       ui.NewSignal(false),
+		autoRefresh:    ui.NewSignal(true),
+		autoSeen:       make(map[string]bool),
 	}
 	c.inspect = c.svc.Inspect
 
@@ -349,6 +379,11 @@ func (c *Controller) startWork() {
 			c.beginLoad(p, snap.Loc, loadPush)
 		}
 	}
+	// Auto Refresh is on by default; start its poll loop once the first loads
+	// are under way, on the UI thread where the timer may be armed.
+	if c.autoRefresh.Peek() {
+		c.startAutoRefresh(false)
+	}
 	pending := c.pendingOpen
 	c.pendingOpen = nil
 	if len(pending) > 0 {
@@ -396,6 +431,12 @@ func (c *Controller) handleTaskEvent(ev app.TaskEvent) {
 		}
 	}
 	c.pruneBatchPasswords(list)
+	if !ev.Cleared && ev.State.IsTerminal() {
+		// A finished task may have written into a folder or changed an open
+		// archive; probe at once so the listing shows the result without a
+		// manual Refresh (only while Auto Refresh is on).
+		c.autoRefreshAfterTask(ev.TaskID)
+	}
 }
 
 // lookupBatchPassword returns the explicitly remembered password for the
@@ -475,6 +516,9 @@ func (c *Controller) Close() {
 		return
 	}
 	c.closed = true
+	c.closedFlag.Store(true)
+	c.stopAutoRefresh()
+	c.autoWG.Wait()
 	if c.taskSub != nil {
 		c.taskSub.Close()
 		c.taskSub = nil
@@ -566,7 +610,7 @@ func (c *Controller) PromptQuit() {
 
 func (c *Controller) post(fn func()) {
 	u := c.ui
-	if u == nil || c.closed {
+	if u == nil || c.closedFlag.Load() {
 		return
 	}
 	u.Post(fn)

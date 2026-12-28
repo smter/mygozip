@@ -598,10 +598,25 @@ func TestRealCreateEncrypted7zAndOverwriteGuard(t *testing.T) {
 	}
 	run7zExpectFail(t, zz, src, "t", "-pWrongPassword9", target)
 
-	// Existing-target guard: the selection persists; reopening the dialog for
-	// the same target shows the explicit overwrite confirmation.
-	if !h.tt.HasText("2 items, 2 selected") {
-		t.Errorf("selection lost after create; texts=%q", h.tt.Texts())
+	// Existing-target guard: create completing auto-refreshes the folder, so
+	// the new archive row is listed (3 items, 2 selected) while both source
+	// files stay selected; reopening the dialog for the same target shows the
+	// explicit overwrite confirmation.
+	h.waitFor("auto refresh lists the created archive", func() bool {
+		p := h.ctrl.activePane()
+		found := false
+		for _, it := range p.snapPeek().Entries {
+			if it.Name == "001.7z" {
+				found = true
+				break
+			}
+		}
+		return found && h.tt.HasText("3 items, 2 selected")
+	})
+	for _, name := range []string{"note1.txt", "note2.txt"} {
+		if !h.ctrl.activePane().sel.PeekHas("f:" + filepath.Join(src, name)) {
+			t.Errorf("selection lost after create: %s is no longer selected; texts=%q", name, h.tt.Texts())
+		}
 	}
 	h.openAddDialog()
 	h.waitText("Overwrite the existing archive")

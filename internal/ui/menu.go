@@ -397,7 +397,7 @@ func (c *Controller) viewMenu(p *Pane) menuNode {
 		menuSep(),
 		c.menuToggle(p, command.IDViewFlat, command.Params{}, p.flat.Peek(), ""),
 		c.menuToggle(p, command.IDViewDualPane, command.Params{}, c.dual.Peek(), ""),
-		c.menuToggle(p, command.IDViewAutoRefresh, command.Params{}, true, ""),
+		c.menuToggle(p, command.IDViewAutoRefresh, command.Params{}, c.autoRefresh.Peek(), ""),
 		menuSep(),
 		c.menuCmd(p, command.IDViewRefresh, command.Params{}, "CmdOrCtrl+R"),
 		menuSep(),
@@ -783,6 +783,10 @@ func (c *Controller) menuSignature() string {
 	b.WriteString(itoa(c.active.Get()))
 	b.WriteString("|d=")
 	if c.dual.Get() {
+		b.WriteString("1")
+	}
+	b.WriteString("|ar=")
+	if c.autoRefresh.Get() {
 		b.WriteString("1")
 	}
 	b.WriteString("|s=")

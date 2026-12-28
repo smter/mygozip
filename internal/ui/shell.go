@@ -552,6 +552,19 @@ func (c *Controller) paneView(p *Pane) {
 	}).Children(func() {
 		c.panePathBar(p)
 		ui.Box().Style(s.Height(1), s.Background(s.Palette.Border))
+		// A changed archive that could not be reloaded automatically keeps its
+		// last good listing and says so; only an explicit Refresh (which may ask
+		// for the password again) replaces it. Successful refreshes clear it.
+		ui.Show(func() bool { return p.stale.Get().Key != "" }, func() {
+			ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Padding(5, 8), s.Align(s.Center), s.Background(s.Palette.Warning.Alpha(0.16))).Children(func() {
+				ui.Icon(appIcons.Warning).Style(s.TextColor(s.Palette.Warning))
+				ui.Text(func() string { return c.tr(p.stale.Get().Key) }).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Grow(1))
+				ui.Button(c.tf("path.refresh")).Key("stale-refresh-" + itoa(p.idx)).OnClick(func() {
+					c.setActive(p.idx)
+					c.refresh(p)
+				}).Style(s.Padding(2, 6))
+			})
+		})
 		ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
 			ui.DynamicOn(p.bodyKey, func(_ string) { c.paneBody(p) })
 		})

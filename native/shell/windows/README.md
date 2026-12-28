@@ -80,19 +80,31 @@ packaged, signed, or verified in real Explorer.** See "Unverified" below.
 
 ## Build & test
 
-Requirements: x86_64-w64-mingw32-g++ / -windres (MinGW-w64), node, Wine (for
-tests). Current host: mingw 16.2.0, wine 11.0; **no** aarch64-w64-mingw32-g++,
-NSIS, MakeAppx/SignTool, makemsix or signing certificate.
+Requirements: x86_64-w64-mingw32-g++ / -windres (MinGW-w64) for the default
+x64 path, node, Wine (for x64 tests). Current host x64: mingw 16.2.0, wine 11.0;
+**no** aarch64-w64-mingw32 compiler on PATH, NSIS, MakeAppx/SignTool, makemsix or
+signing certificate. ARM64 builds require an explicitly supplied isolated
+toolchain via `--toolchain-bin DIR` or `MYGOZIP_SHELL_TOOLCHAIN_BIN=DIR`
+(an unpacked official llvm-mingw release staged under
+`tmp/windows-arm64-cross-build/toolchain/`, not committed and not hardcoded
+to a home directory). A missing ARM64 compiler still exits 3 with no artifact.
 
 ```
 bash native/shell/windows/scripts/build-windows-shell.sh           # production DLL (needs generated header)
 bash native/shell/windows/scripts/build-windows-shell.sh --test    # test DLL + harness (tx hooks)
-bash native/shell/windows/scripts/build-windows-shell.sh --arch arm64   # fails honestly if compiler missing
+bash native/shell/windows/scripts/build-windows-shell.sh --arch arm64 --toolchain-bin <unpacked>/bin  # real ARM64 build; missing compiler exits 3 with no artifact
 bash native/shell/windows/scripts/test-windows-shell-materials.sh  # manifest + installer static checks
-bash native/shell/windows/scripts/test-windows-shell-wine.sh       # complete suite under private Wine prefix
+bash native/shell/windows/scripts/test-windows-shell-wine.sh       # x64 complete suite under private Wine prefix
+node native/shell/windows/scripts/test-cross-toolchain.mjs --toolchain-bin <unpacked>/bin  # ARM64 build + PE/objdump audit only; never runs ARM64
 ```
 
 Outputs work under `tmp/windows-native-shell/{build,logs,materials,fixture,wine}`.
+The cross-toolchain verifier writes to
+`tmp/windows-arm64-cross-build/test-cross/{logs,provenance.json}` and builds
+the ARM64 production DLL + smoke EXE and the ARM64 test DLL + test harness with
+a real `aarch64-w64-mingw32-clang++`/`-windres`, checking PE32+ machine
+`0xAA64`, exports/imports and source audit against an independent PE parser
+and `llvm-objdump`. ARM64 artifacts are never executed (no Wine ARM64).
 The test harness (301 checks) links the pure logic directly and drives the
 test DLL through `LoadLibrary` + `DllGetClassObject` with fake
 `IDataObject`/`IShellItemArray` selections; Invoke is captured by a
@@ -107,7 +119,8 @@ Materials: `AppxManifest.xml.in` + `scripts/generate-appx-manifest.mjs`
 publisher`CN=`, version, neutral arch, external content, capabilities,
 AppListEntry none, COM class path/STA, ItemTypes `*` + `Directory` only,
 no legacy CLSID, no associations/schemes/background/unknown elements, no
-leftover placeholders, identity/CLSID match). 51 material checks pass.
+leftover placeholders, identity/CLSID match). 83 material checks pass (the
+task-101 baseline was 51; task-127 added 32 installer-token/negative checks).
 
 `installer.nsh` defines only `customUnInstallBefore`: fixed
 `"$INSTDIR\MyGoZip.exe" --mygozip-uninstall-integration`, checks the exit
@@ -121,9 +134,16 @@ registry/defaults/user data itself. **It is not wired into mygo.config.ts**
 - No real Windows 10/11 x64 or ARM64 machine/VM; no real File Explorer
   loading, rendering, menu positions, DPI/theming, or Invoke through Explorer.
   All COM evidence is Wine 11 x64 in-process with fake shell objects.
-- No x64 native Windows build/machine; no ARM64 compiler → **no ARM64 DLL
-  artifact built or run**. Sources are architecture-neutral; `--arch arm64`
-  fails with exit 3 and an explicit message; do not present x64 as ARM64.
+- ARM64 is compile/PE-audit only: artifacts are built with an isolated,
+  hash-verified official llvm-mingw 20261215 UCRT macOS-universal toolchain
+  staged under `tmp/windows-arm64-cross-build/` (not committed; see
+  `.scratch/mygozip-implementation/issues/145-windows-arm64-cross-build.md`).
+  The production DLL, smoke EXE, test DLL and test harness are PE32+ AArch64
+  (machine `0xAA64`), with exports/imports audited. **ARM64 binaries are
+  never executed**: no Wine ARM64 run and no Windows ARM64 run. Without an
+  explicit aarch64 toolchain, `--arch arm64` still fails with exit 3 and no
+  artifact; an x64 compiler behind an aarch64 name is rejected with exit 5 and
+  leaves no artifact; x64 is never relabelled as ARM64.
 - No signed sparse MSIX: no MakeAppx/SignTool/Windows SDK/certificate, no
   `Add-AppxPackage`; the manifest is only generated/static-validated. No
   Win11 modern menu was ever registered or observed. Real Win11 modern

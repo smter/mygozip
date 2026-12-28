@@ -15,16 +15,19 @@ and the host publishes with `Root.Commit`. Legacy path-writing `extract` and
 `create` requests remain only in an explicit probe mode. A Windows x64
 **feasibility probe** also compiled the same engine with MinGW-w64 and ran it
 under Wine; that is a probe, not a supported Windows build yet. On macOS
-arm64 the optional `NanaZip.ZS.Codecs.so` extension built from the same tag
-raises the live snapshot to 67 formats, 36 codecs and 17 hashers (base Core
-63/26/17); its independent verification (task-95) is still in progress (an
-interim must-fix remains for host canonical aliases of `.br/.liz/.zst`),
-and `GateNativeExtension` remains closed. Passing task-95 alone would not open
-the gate: the host still needs an extension write bridge and actual-profile
-verification, and the current host write profile is only 7z/ZIP/TAR.
-`NanaZip.Codecs` (18 read-only formats and 30 hashers) is not ported; see
-issue 47 and task-100. See [What is verified](#what-is-verified) and [Not
-implemented or not verified](#not-implemented-or-not-verified).
+arm64 the optional `NanaZip.ZS.Codecs.so` and `NanaZip.Codecs.so` extensions
+built from the same tag are loaded beside `NanaZip.Core.so`; production
+capabilities are 82 formats, 36 codecs and 47 hashers (base Core 63/26/17),
+with `NanaZip.Codecs` providing 15 fixture-verified read-only handlers and 30
+hashers. WOF and Windows Storage Spaces remain unregistered and SxS is
+excluded; only macOS arm64 is runtime-verified (Windows and Intel are not).
+Independent tasks 103, 107 and 119 passed for host format canonicalization and
+native/extended read/write gates, but `GateNativeExtension` remains off in the
+product composition (`main.go`), and the actual App write profile stays
+7z/ZIP/TAR; the engine/host's additional verified format support does not mean
+a new App write profile is deployed. Issues 47, 54, 57, 61 and 73 cover these;
+see [What is verified](#what-is-verified) and [Not implemented or not
+verified](#not-implemented-or-not-verified).
 
 ## Layout
 
@@ -395,20 +398,28 @@ Wine 11.0 on this Mac:
   overwrite confirmation). The probe-only path extract still requires a fresh,
   non-existing destination, and duplicate entries there cause a controlled
   failure.
-- **No archive modification, split volumes, SFX or hash commands;
-  `NanaZip.Codecs` and the console front end are not built.** The C ABI has no
-  modify/delete/rename/hash functions. `NanaZip.ZS.Codecs` is built on macOS
-  arm64 (task-92); `NanaZip.Codecs` (18 read-only archivers and 30 hashers)
-  is not ported (task-100), so the codec extension is not a full Codecs port
-  and `GateNativeExtension` stays closed. Passing independent task-95 is
-  necessary but not sufficient: the host still needs an extension write
-  bridge and actual-profile verification, and its current write profile is
-  only 7z/ZIP/TAR.
+- **No archive modification, split volumes or SFX; the console front end is
+  not built.** The C ABI still has no modify/delete/rename functions. Native
+  hash/checksum support (C ABI `nz_hash_*`, worker and Host core) is
+  implemented and independent task-127 passed, but `GateHash` remains false in
+  the product composition (`main.go`), so hash commands are not exposed by the
+  App. `NanaZip.ZS.Codecs` and `NanaZip.Codecs` are built on macOS arm64
+  (tasks 92 and 100; issues 47 and 54): production capabilities are 82 formats
+  / 36 codecs / 47 hashers, with 15 fixture-verified read-only handlers and 30
+  hashers in `NanaZip.Codecs`; WOF and Windows Storage Spaces remain
+  unregistered and SxS is excluded. Only macOS arm64 is runtime-verified
+  (Windows and Intel are not); `GateNativeExtension` remains off in the
+  product composition, and the actual App write profile stays 7z/ZIP/TAR
+  rather than a deployed new profile.
 - **No OS sandbox.** The worker is a separate process for crash isolation and
   secret separation, not a privilege boundary; it runs with the user's rights.
-- **No benchmark, floor/ceiling measurements, signing, notarization, installer
-  or release packaging.** Performance numbers from `engine-probe` are smoke
-  timings only.
+- **No benchmark, floor/ceiling measurements, formal release signing,
+  notarization, installer or release package.** A macOS arm64 ad-hoc-signed
+  developer package exists (exact
+  `dd9c98be40c9b346727f8635f247f3462aed2519`, issue 71 / task-117 PASS), but
+  there is no formal signed/notarized release, installer, Windows package or
+  published release; performance numbers from `engine-probe` are smoke timings
+  only.
 - **Password memory caveat.** Passwords are kept out of argv/env/logs/Plan and
   attempts are made to zero temporary C strings, but Go/C++ runtime copies
   cannot be mathematically erased; no claim of forensic non-recoverability.

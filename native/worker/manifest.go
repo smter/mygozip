@@ -97,6 +97,14 @@ func loadManifest(moduleDir string) (json.RawMessage, error) {
 	}
 	merged["build"] = buildRaw
 
+	if features := protocolFeatures(); len(features) > 0 {
+		raw, err := json.Marshal(features)
+		if err != nil {
+			return nil, fmt.Errorf("protocol features: %w", err)
+		}
+		merged["protocolFeatures"] = raw
+	}
+
 	out, err := json.Marshal(merged)
 	if err != nil {
 		return nil, fmt.Errorf("merge manifest: %w", err)

@@ -49,6 +49,7 @@ type fakeScenario struct {
 	Stderr       string           `json:"stderr"`
 	ExitCode     int              `json:"exitCode"`
 	Variant      string           `json:"variant"`
+	Paged        *pagedScenario   `json:"paged"`
 	TouchSource  bool             `json:"touchSource"`
 	CapsReply    *RawCapabilities `json:"capsReply"`
 	Status       string           `json:"status"`
@@ -139,6 +140,8 @@ func fakeWorkerMain(moduleDir string) int {
 		}
 	case "serve":
 		return fakeServe(br, &sc)
+	case "paged":
+		return fakePagedServe(br, &sc)
 	case "malformed":
 		return fakeMalformed(br, &sc)
 	case "hang":

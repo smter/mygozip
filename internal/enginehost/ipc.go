@@ -90,6 +90,7 @@ const (
 	framePrompt
 	frameProgress
 	frameItemFailure
+	frameInspectPage
 )
 
 type inboundFrame struct {
@@ -100,6 +101,7 @@ type inboundFrame struct {
 	prompt    *promptWire
 	progress  *progressWire
 	failure   *itemFailureWire
+	page      *inspectPageWire
 }
 
 type limitsWire struct {
@@ -203,6 +205,7 @@ var frameFields = map[string]map[string]bool{
 	"prompt":      {"type": true, "id": true, "promptId": true, "kind": true, "message": true},
 	"progress":    {"type": true, "id": true, "completed": true, "total": true, "path": true},
 	"itemFailure": {"type": true, "id": true, "path": true, "message": true},
+	"inspectPage": {"type": true, "id": true, "seq": true, "count": true, "terminal": true, "items": true},
 }
 
 // decodeFrame validates one worker frame without echoing rejected types,
@@ -303,6 +306,19 @@ func decodeFrame(payload []byte) (*inboundFrame, *Error) {
 			return bad("itemFailure frame is missing a required field")
 		}
 		return &inboundFrame{kind: frameItemFailure, failure: w}, nil
+	case "inspectPage":
+		w := &inspectPageWire{}
+		if e := strict(w); e != nil {
+			return nil, e
+		}
+		if w.ID == nil || *w.ID == 0 || w.Seq == nil || w.Count == nil || *w.Count < 0 || w.Terminal == nil {
+			return bad("inspectPage frame is missing a required field")
+		}
+		rawItems, ok := raw["items"]
+		if !ok || len(bytes.TrimSpace(rawItems)) == 0 || bytes.TrimSpace(rawItems)[0] != '[' {
+			return bad("inspectPage frame is missing its items array")
+		}
+		return &inboundFrame{kind: frameInspectPage, page: w}, nil
 	}
 	return bad("frame type is not supported by protocol 1")
 }

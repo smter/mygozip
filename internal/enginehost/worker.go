@@ -105,6 +105,7 @@ type exchange struct {
 	failures []ItemFailure
 	progress *Progress
 	term     *terminal
+	pages    *inspectPages
 
 	answered atomic.Bool
 }
@@ -194,6 +195,7 @@ type roundResult struct {
 	term     *terminal
 	failures []ItemFailure
 	answered bool
+	pages    *inspectPages
 }
 
 // boundedBuffer keeps a bounded, consumer-safe tail of worker stderr. The
@@ -279,7 +281,11 @@ type Client struct {
 
 	opMu     sync.Mutex
 	manifest *EngineManifest
-	nextSeq  uint64
+	// inspectPaged comes from the verified manifest protocolFeatures and is
+	// fixed after Hello. It gates whether InspectIndexed may send the additive
+	// inspectPaged request instead of the legacy single-frame inspect request.
+	inspectPaged bool
+	nextSeq      uint64
 
 	closeOnce   sync.Once
 	closed      atomic.Bool
@@ -468,11 +474,14 @@ func (c *Client) newID() uint64 {
 	return c.nextSeq
 }
 
-func (c *Client) roundTrip(ctx context.Context, kind string, id uint64, allowPrompts bool, path string, onProgress func(Progress), send func() error) (*roundResult, *Error) {
+func (c *Client) roundTrip(ctx context.Context, kind string, id uint64, allowPrompts bool, path string, onProgress func(Progress), send func() error, opts ...exchangeOption) (*roundResult, *Error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	ex := newExchange(kind, id, allowPrompts, path)
+	for _, opt := range opts {
+		opt(ex)
+	}
 	c.ex.Store(ex)
 	defer c.ex.Store(nil)
 	if err := send(); err != nil {
@@ -543,7 +552,7 @@ func (c *Client) roundTrip(ctx context.Context, kind string, id uint64, allowPro
 			if cancelRequested {
 				return nil, c.cancelOutcome(cancelKind, kind, path, t, false)
 			}
-			return &roundResult{term: t, failures: ex.failureSnapshot(), answered: ex.answered.Load()}, nil
+			return &roundResult{term: t, failures: ex.failureSnapshot(), answered: ex.answered.Load(), pages: ex.pages}, nil
 		}
 		if abort != nil || cancelRequested {
 			if kind == "hello" {
@@ -744,6 +753,10 @@ func (c *Client) route(fr *inboundFrame) {
 			c.protocolFailure(ex.kind, ex.path, "worker progress frame does not match the active request")
 			return
 		}
+		if ex.pages != nil {
+			c.protocolFailure(ex.kind, ex.path, "worker sent progress during a paged inspect request")
+			return
+		}
 		ex.setProgress(Progress{Completed: *fr.progress.Completed, Total: *fr.progress.Total, Path: fr.progress.Path})
 	case frameItemFailure:
 		if *fr.failure.ID != ex.id {
@@ -751,6 +764,19 @@ func (c *Client) route(fr *inboundFrame) {
 			return
 		}
 		ex.addFailure(ItemFailure{Path: fr.failure.Path, Message: fr.failure.Message})
+	case frameInspectPage:
+		if ex.kind != "inspect" || ex.pages == nil {
+			c.protocolFailure(ex.kind, ex.path, "worker sent an inspect page outside a paged inspect request")
+			return
+		}
+		if fr.page.ID == nil || *fr.page.ID != ex.id {
+			c.protocolFailure(ex.kind, ex.path, "worker inspect page does not match the active request")
+			return
+		}
+		if err := ex.pages.add(fr.page); err != nil {
+			c.protocolFailure(ex.kind, ex.path, err.Error())
+			return
+		}
 	default:
 		c.protocolFailure(ex.kind, ex.path, "worker sent an unsupported frame")
 	}
@@ -1038,8 +1064,10 @@ func (c *Client) CapabilitiesRaw(ctx context.Context) (RawCapabilities, error) {
 // InspectIndexed reads an archive in read-only mode. hint is the ordinary
 // format hint used by "Open with type"; protocol 1 has no hint field, so a
 // non-empty hint is rejected as Unsupported rather than silently ignored or
-// turned into a handler index. Protocol 1 returns the entire item list in one
-// done frame; the 8 MiB frame limit is a hard limit, not a paging mechanism.
+// turned into a handler index. A worker that advertises the additive
+// inspectPaged protocol feature streams bounded pages that are validated and
+// assembled completely; an older worker without the feature keeps the legacy
+// single done frame, which still fails honestly above the frame limit.
 func (c *Client) InspectIndexed(ctx context.Context, src FileSource, hint archive.Format) (IndexedListing, error) {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
@@ -1056,15 +1084,26 @@ func (c *Client) InspectIndexed(ctx context.Context, src FileSource, hint archiv
 		return IndexedListing{}, err
 	}
 	id := c.newID()
+	paged := c.inspectPaged
+	reqType := "inspect"
+	if paged {
+		reqType = "inspectPaged"
+	}
 	res, rerr := c.roundTrip(ctx, "inspect", id, true, src.path, nil, func() error {
-		return c.writeJSON(struct {
-			Type string `json:"type"`
-			ID   uint64 `json:"id"`
-			Path string `json:"path"`
-		}{"inspect", id, src.path})
-	})
+		return c.writeJSON(inspectPagedRequest{Type: reqType, ID: id, Path: src.path})
+	}, pagedInspectMode(paged))
 	if rerr != nil {
 		return IndexedListing{}, rerr
+	}
+	if paged {
+		_, _, listing, perr := c.finishPagedInspect(src, "inspect", res)
+		if perr != nil {
+			return IndexedListing{}, perr
+		}
+		if err := src.verify(); err != nil {
+			return IndexedListing{}, err
+		}
+		return listing, nil
 	}
 	t := res.term
 	if t.kind != termDone {
@@ -1218,12 +1257,13 @@ func collectListing(meta *archiveWire) (IndexedListing, error) {
 }
 
 type manifestWire struct {
-	Name            string          `json:"name"`
-	ProtocolVersion *int            `json:"protocolVersion"`
-	ABIVersion      *uint32         `json:"abiVersion"`
-	Upstream        upstreamWire    `json:"upstream"`
-	Patches         []patchWire     `json:"patches"`
-	Build           json.RawMessage `json:"build"`
+	Name             string          `json:"name"`
+	ProtocolVersion  *int            `json:"protocolVersion"`
+	ABIVersion       *uint32         `json:"abiVersion"`
+	Upstream         upstreamWire    `json:"upstream"`
+	Patches          []patchWire     `json:"patches"`
+	ProtocolFeatures []string        `json:"protocolFeatures"`
+	Build            json.RawMessage `json:"build"`
 }
 
 type upstreamWire struct {
@@ -1507,6 +1547,7 @@ func (c *Client) validateHandshake(ack *helloAckWire) (EngineManifest, *Error) {
 	for rel, art := range b.Artifacts {
 		artifacts[rel] = ArtifactInfo{SHA256: art.SHA256, Bytes: art.Bytes}
 	}
+	c.inspectPaged = supportsInspectPaged(m.ProtocolFeatures)
 	return EngineManifest{
 		Protocol:   *ack.Protocol,
 		ABIVersion: *ack.ABIVersion,

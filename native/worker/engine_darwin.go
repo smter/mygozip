@@ -145,12 +145,33 @@ func openArchive(path string, cbs *C.NZCallbacks) (*C.NZArchive, *OpenError) {
 }
 
 func (cgoBackend) inspect(path string, bridge Bridge) (*ArchiveInfo, error) {
+	var info *ArchiveInfo
+	var items []ArchiveItem
+	err := cgoBackend{}.inspectStream(path, bridge, func(m *ArchiveInfo) error {
+		info = m
+		items = make([]ArchiveItem, 0, int(m.ItemCount))
+		return nil
+	}, func(it ArchiveItem) error {
+		items = append(items, it)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	info.Items = items
+	return info, nil
+}
+
+// inspectStream iterates entries through the existing nz_get_item ABI without
+// materializing the whole listing. It backs protocol 1 paged inspection while
+// leaving the legacy single-frame inspect response above unchanged.
+func (cgoBackend) inspectStream(path string, bridge Bridge, meta func(*ArchiveInfo) error, item func(ArchiveItem) error) error {
 	setActiveBridge(bridge)
 	defer setActiveBridge(nil)
 	cbs := fillCallbacks()
 	archive, oerr := openArchive(path, &cbs)
 	if oerr != nil {
-		return nil, oerr
+		return oerr
 	}
 	defer C.nz_close(archive)
 
@@ -164,18 +185,20 @@ func (cgoBackend) inspect(path string, bridge Bridge) (*ArchiveInfo, error) {
 		BlockCount:   uint64(cinfo.blockCount),
 		ItemCount:    uint32(cinfo.itemCount),
 		IsSolid:      bool(cinfo.isSolid),
-		Items:        make([]ArchiveItem, 0, int(cinfo.itemCount)),
+	}
+	if err := meta(info); err != nil {
+		return err
 	}
 	for i := 0; i < int(cinfo.itemCount); i++ {
 		var ci C.NZItem
 		if !bool(C.nz_get_item(archive, C.uint32_t(i), &ci)) {
-			return nil, &OpenError{Status: StatusFailed, Message: fmt.Sprintf("can't read item %d", i)}
+			return &OpenError{Status: StatusFailed, Message: fmt.Sprintf("can't read item %d", i)}
 		}
 		symlink := ""
 		if ci.symlinkTarget != nil {
 			symlink = C.GoString(ci.symlinkTarget)
 		}
-		info.Items = append(info.Items, ArchiveItem{
+		entry := ArchiveItem{
 			Index:         uint32(i),
 			Path:          goStringOrEmpty(ci.path),
 			Method:        goStringOrEmpty(ci.method),
@@ -191,9 +214,12 @@ func (cgoBackend) inspect(path string, bridge Bridge) (*ArchiveInfo, error) {
 			HasPackedSize: bool(ci.hasPackedSize),
 			HasModified:   bool(ci.hasModified),
 			HasCRC:        bool(ci.hasCRC),
-		})
+		}
+		if err := item(entry); err != nil {
+			return err
+		}
 	}
-	return info, nil
+	return nil
 }
 
 func (cgoBackend) test(path string, bridge Bridge) (Result, error) {

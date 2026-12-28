@@ -1,9 +1,9 @@
 // Package enginehost is the host-side client for the isolated archive worker.
 // It starts the worker as a child process with private stdin/stdout pipes,
-// validates the worker build manifest before use, and speaks protocol 1 of the
-// framed JSON protocol. This unit is read-only: it has no API that extracts or
-// creates files, and it does not advertise streamed inspect chunks from a
-// future protocol version.
+// validates the worker build manifest before use, and speaks the framed JSON
+// protocol 1. Protocol 1 is additive: a worker may advertise bounded
+// inspectPage streaming for inspectPaged; older workers keep the single-frame
+// inspect response and are never sent messages they cannot decode.
 package enginehost
 
 import (
@@ -18,9 +18,10 @@ const (
 	ProtocolVersion = 1
 	// SupportedABIVersion is the C ABI the pinned engine build reports.
 	SupportedABIVersion = 2
-	// MaxFrameBytes is the frame limit in both directions. Protocol 1 has no
-	// inspect paging: a listing whose done frame exceeds this limit fails
-	// instead of being silently truncated or treated as a valid result.
+	// MaxFrameBytes is the hard frame limit in both directions. Bounded
+	// inspectPage frames keep each inspect frame far below it; a legacy worker
+	// without paged inspection still fails honestly when its single done frame
+	// exceeds this limit.
 	MaxFrameBytes = 8 << 20
 	// DefaultCancelGrace is how long a cancelled operation waits for the
 	// worker to report cancellation before the worker is killed.
@@ -271,9 +272,10 @@ type IndexedItem struct {
 	Entry archive.Entry
 }
 
-// IndexedListing is the read-only inspect result. Protocol 1 has no streamed
-// item chunks; the internal collector seam exists for a future version, but
-// this client neither requests nor accepts such frames.
+// IndexedListing is the read-only inspect result. A worker advertising the
+// additive inspectPaged feature streams bounded pages that this client
+// validates and assembles into the complete listing; the legacy single-frame
+// path stays for older workers.
 type IndexedListing struct {
 	Format archive.Format
 	Meta   ArchiveMeta

@@ -189,6 +189,7 @@ var allowedKeys = map[string]map[string]bool{
 	"capabilities":    {"type": true, "id": true},
 	"answer":          {"type": true, "promptId": true, "value": true},
 	"cancel":          {"type": true, "id": true},
+	"inspectPaged":    {"type": true, "id": true, "path": true},
 }
 
 // decodeInbound rejects unknown message types, unknown fields, wrong JSON
@@ -248,6 +249,8 @@ func decodeInbound(payload []byte) (any, *protoError) {
 		target = &answerMsg{}
 	case "cancel":
 		target = &cancelMsg{}
+	case "inspectPaged":
+		target = &inspectPagedMsg{}
 	}
 	strict := json.NewDecoder(bytes.NewReader(payload))
 	strict.DisallowUnknownFields()
@@ -292,6 +295,8 @@ func requestID(m any) uint64 {
 	case *hashMsg:
 		return v.ID
 	case *capabilitiesMsg:
+		return v.ID
+	case *inspectPagedMsg:
 		return v.ID
 	}
 	return 0
@@ -365,6 +370,10 @@ func (fw *frameWriter) writeJSON(v any) error {
 	if err != nil {
 		return err
 	}
+	return fw.writePayload(payload)
+}
+
+func (fw *frameWriter) writePayload(payload []byte) error {
 	if err := WriteFrame(fw.w, payload); err != nil {
 		return err
 	}

@@ -78,15 +78,38 @@ func (c *Client) inspectRaw(ctx context.Context, src FileSource) (rawListing, er
 		return rawListing{}, err
 	}
 	id := c.newID()
+	paged := c.inspectPaged
+	reqType := "inspect"
+	if paged {
+		reqType = "inspectPaged"
+	}
 	res, rerr := c.roundTrip(ctx, "inspect", id, true, src.path, nil, func() error {
-		return c.writeJSON(struct {
-			Type string `json:"type"`
-			ID   uint64 `json:"id"`
-			Path string `json:"path"`
-		}{"inspect", id, src.path})
-	})
+		return c.writeJSON(inspectPagedRequest{Type: reqType, ID: id, Path: src.path})
+	}, pagedInspectMode(paged))
 	if rerr != nil {
 		return rawListing{}, rerr
+	}
+	if paged {
+		_, wireItems, listing, perr := c.finishPagedInspect(src, "inspect", res)
+		if perr != nil {
+			return rawListing{}, perr
+		}
+		items := make([]rawItem, 0, len(wireItems))
+		for i, it := range wireItems {
+			items = append(items, rawItem{
+				Index: it.Index, Path: it.Path, Method: it.Method, LinkTarget: it.SymlinkTarget,
+				Size: it.Size, PackedSize: it.PackedSize, CRC: it.CRC,
+				IsDirectory: it.IsDirectory, IsEncrypted: it.IsEncrypted,
+				HasSize: it.HasSize, HasCRC: it.HasCRC,
+			})
+			if it.Index != uint32(i) || it.Index != listing.Items[i].Index {
+				return rawListing{}, c.protocolFailure("inspect", src.path, "inspect items have a non-sequential index")
+			}
+		}
+		if err := src.verify(); err != nil {
+			return rawListing{}, err
+		}
+		return rawListing{Listing: listing, Items: items}, nil
 	}
 	t := res.term
 	if t.kind != termDone {

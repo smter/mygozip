@@ -141,11 +141,28 @@ host with stdin/stdout pipes and no secrets in argv or the environment.
   `capabilities`, and `limits`. Protocol mismatch or any other first message
   fails before touching an archive. A missing/mismatched build manifest is
   refused at startup.
-- **Requests.** `inspect`, `test`, `extractApproved`, `createToStage`,
-  `capabilities`, plus probe-only `extract`/`create`; each has a non-zero
-  `id` and a strict schema with unknown fields rejected. Request objects never
-  contain a password field; such a field is rejected as `unknownField` before
-  any handler runs.
+- **Requests.** `inspect`, `inspectPaged`, `test`, `extractApproved`,
+  `createToStage`, `capabilities`, plus probe-only `extract`/`create`; each
+  has a non-zero `id` and a strict schema with unknown fields rejected. Request
+  objects never contain a password field; such a field is rejected as
+  `unknownField` before any handler runs.
+  - `inspectPaged` is the additive protocol 1 streaming form: it takes
+    `path` and answers with one or more `inspectPage` frames followed by a
+    normal `done` frame that carries archive metadata with no inline items.
+    Each page has `id`, `seq` (from 0, strictly increasing), `count` equal
+    to `len(items)`, `terminal` (true only on the last page) and `items`.
+    The encoded page target is 1 MiB; a single entry larger than the target is
+    sent alone only when its whole page still fits the 8 MiB frame limit,
+    otherwise paging fails without truncation. The worker iterates entries
+    through the backend's per-entry seam (macOS `nz_get_item`; Windows COM
+    `winReadItem`) instead of materializing the whole listing. A worker
+    advertises support in the `helloAck` manifest top-level
+    `protocolFeatures:["inspectPaged"]` only when its backend streams; the
+    legacy `inspect` request and its single `done{archive, items}` frame are
+    unchanged, so old hosts ignore the extra manifest key and new hosts use the
+    legacy request for workers without the feature. A failure, cancel or
+    missing terminal page after pages were sent ends with a non-ok `done` or a
+    protocol error, never a partial successful listing.
   - `createToStage` takes `stageFd`, `stageIdentity`, `archive` (a path
     relative to the inherited staging directory), `format`, `inputs`,
     `properties` (raw engine property pairs such as `{"name":"x","value":"7"}`,
@@ -395,9 +412,14 @@ Wine 11.0 on this Mac:
 - **Password memory caveat.** Passwords are kept out of argv/env/logs/Plan and
   attempts are made to zero temporary C strings, but Go/C++ runtime copies
   cannot be mathematically erased; no claim of forensic non-recoverability.
-- **Inspected item list frame.** `inspect` returns all items in one frame,
-  capped at 8 MiB; larger archives will hit the frame limit until paging is
-  added. This affects only very large listings.
+- **Inspected item list frame.** The legacy `inspect` request still returns
+  all items in one `done` frame capped at 8 MiB, and an old host paired with a
+  new worker keeps that honest limit. Workers advertising `inspectPaged`
+  stream bounded `inspectPage` frames (1 MiB target, 8 MiB frame cap) so a
+  large archive lists without a single oversized frame; the host still
+  assembles the complete listing in memory because `Engine.Inspect` returns
+  every entry, so UI-level listing memory is a separate, unbounded-by-this-unit
+  limit.
 - **Windows x64/ARM64 product support.** Only the Wine simulation above
   exists; real Windows, MSVC, ARM64, worker.exe and signed PE artifacts remain
   unverified and must not be shown as available.

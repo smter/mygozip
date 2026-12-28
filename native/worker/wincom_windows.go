@@ -543,6 +543,22 @@ func winReadItem(archive uintptr, index uint32) (ArchiveItem, error) {
 }
 
 func (b *winComBackend) readArchiveInfo(sess *winOpenSession) (*ArchiveInfo, error) {
+	info, err := b.readArchiveMeta(sess)
+	if err != nil {
+		return nil, err
+	}
+	info.Items = make([]ArchiveItem, 0, info.ItemCount)
+	for i := uint32(0); i < info.ItemCount; i++ {
+		entry, rerr := winReadItem(sess.archive, i)
+		if rerr != nil {
+			return nil, &OpenError{Status: StatusFailed, Message: rerr.Error()}
+		}
+		info.Items = append(info.Items, entry)
+	}
+	return info, nil
+}
+
+func (b *winComBackend) readArchiveMeta(sess *winOpenSession) (*ArchiveInfo, error) {
 	archive := sess.archive
 	info := &ArchiveInfo{
 		Format:       sess.format.name,
@@ -574,14 +590,6 @@ func (b *winComBackend) readArchiveInfo(sess *winOpenSession) (*ArchiveInfo, err
 	}
 	if v, ok := winArchiveProp(archive, winKpidSolid); ok && v.vt == 11 {
 		info.IsSolid = v.b
-	}
-	info.Items = make([]ArchiveItem, 0, n)
-	for i := uint32(0); i < n; i++ {
-		item, err := winReadItem(archive, i)
-		if err != nil {
-			return nil, &OpenError{Status: StatusFailed, Message: err.Error()}
-		}
-		info.Items = append(info.Items, item)
 	}
 	return info, nil
 }
@@ -762,15 +770,52 @@ func (b *winComBackend) tryOpen(format *winFormat, f *os.File, size int64, bridg
 // ---- public nativeBackend methods ---------------------------------------
 
 func (b *winComBackend) inspect(path string, bridge Bridge) (*ArchiveInfo, error) {
-	if err := b.ready(); err != nil {
-		return nil, err
-	}
-	sess, err := b.openBest(path, bridge)
+	var info *ArchiveInfo
+	var items []ArchiveItem
+	err := b.inspectStream(path, bridge, func(m *ArchiveInfo) error {
+		info = m
+		items = make([]ArchiveItem, 0, m.ItemCount)
+		return nil
+	}, func(it ArchiveItem) error {
+		items = append(items, it)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
+	info.Items = items
+	return info, nil
+}
+
+// inspectStream iterates entries through winReadItem without materializing the
+// whole listing. It backs protocol 1 paged inspection on the Windows COM read
+// backend while the legacy inspect response above stays unchanged.
+func (b *winComBackend) inspectStream(path string, bridge Bridge, meta func(*ArchiveInfo) error, item func(ArchiveItem) error) error {
+	if err := b.ready(); err != nil {
+		return err
+	}
+	sess, err := b.openBest(path, bridge)
+	if err != nil {
+		return err
+	}
 	defer sess.close()
-	return b.readArchiveInfo(sess)
+	info, err := b.readArchiveMeta(sess)
+	if err != nil {
+		return err
+	}
+	if err := meta(info); err != nil {
+		return err
+	}
+	for i := uint32(0); i < info.ItemCount; i++ {
+		entry, rerr := winReadItem(sess.archive, i)
+		if rerr != nil {
+			return &OpenError{Status: StatusFailed, Message: rerr.Error()}
+		}
+		if err := item(entry); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func winReadItemNames(archive uintptr) ([]string, []bool, error) {

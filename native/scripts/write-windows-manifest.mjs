@@ -59,7 +59,26 @@ function checkPinnedFile(dir, rel, sha, bytes, what) {
 
 const args = parseArgs(process.argv.slice(2));
 if (!args.module || !args.origin) {
-  throw new Error('usage: write-windows-manifest.mjs --module <dir> --origin <origin-key>');
+  throw new Error('usage: write-windows-manifest.mjs --module <dir> --origin <origin-key> [--adapter-mode readOnly|readWrite]');
+}
+const adapterModes = {
+  readOnly: {
+    readOnly: true,
+    implementedOps: ['init', 'capabilities', 'inspect', 'test'],
+    writeOps: [],
+    notes: 'Read-only adapter: inspect/test only. extractApproved/createToStage are rejected at runtime even though the Core may report compiled write flags.',
+  },
+  readWrite: {
+    readOnly: false,
+    implementedOps: ['init', 'capabilities', 'inspect', 'test', 'extractApproved', 'createToStage'],
+    writeOps: ['extractApproved', 'createToStage'],
+    notes: 'Staged safe-output adapter: new 7z/zip creation and approved extraction through the inherited SafeFS stage; no path-based legacy writes and no archive modification/incremental update/SFX/split.',
+  },
+};
+const adapterMode = args['adapter-mode'] || 'readOnly';
+const adapter = adapterModes[adapterMode];
+if (!adapter) {
+  throw new Error('unknown adapter mode: ' + adapterMode + ' (expected readOnly or readWrite)');
 }
 const moduleDir = path.resolve(args.module);
 const originKey = args.origin;
@@ -140,10 +159,10 @@ const build = {
   licenses: licenses,
   adapter: {
     name: 'wincom',
-    readOnly: true,
-    implementedOps: ['init', 'capabilities', 'inspect', 'test'],
-    writeOps: [],
-    notes: 'Raw Core capabilities may report compiled write flags (canUpdate/canEncode); this adapter implements read operations only. extract/create are fail-closed with zero write operations.',
+    readOnly: adapter.readOnly,
+    implementedOps: adapter.implementedOps,
+    writeOps: adapter.writeOps,
+    notes: adapter.notes,
   },
 };
 

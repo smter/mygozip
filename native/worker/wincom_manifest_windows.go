@@ -35,7 +35,10 @@ const (
 	winSourceBuiltBuildSHA = "124cb9882eeef2b58b5ef460de83720463277c0eaf0faf3802c1500922e15dd1"
 	winPEFileVersionSource = "pe-fileversion"
 	winNoFileVersionSource = "none"
-	winImplementedOpsCSV   = "init,capabilities,inspect,test"
+
+	winReadOnlyOpsCSV  = "init,capabilities,inspect,test"
+	winWriteOpsCSV     = "extractApproved,createToStage"
+	winReadWriteOpsCSV = "init,capabilities,inspect,test,extractApproved,createToStage"
 )
 
 type winPinnedFile struct {
@@ -197,11 +200,12 @@ type winModuleFile struct {
 
 // winModule is a validated private resource directory.
 type winModule struct {
-	dir        string
-	originKind string
-	arch       string
-	files      []winModuleFile
-	licenses   []string
+	dir          string
+	originKind   string
+	arch         string
+	files        []winModuleFile
+	licenses     []string
+	writeEnabled bool
 }
 
 func winSHA256Hex(data []byte) string {
@@ -251,6 +255,28 @@ func winSameStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// winSameStringSet compares two operation lists as exact sets, rejecting
+// duplicates and unknown extras.
+func winSameStringSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	seen := make(map[string]bool, len(a))
+	for _, s := range a {
+		if seen[s] {
+			return false
+		}
+		seen[s] = true
+	}
+	for _, s := range b {
+		if !seen[s] {
+			return false
+		}
+		delete(seen, s)
+	}
+	return len(seen) == 0
 }
 
 // validateWindowsModule checks engine-build.json, the pinned origin, the DLL
@@ -421,21 +447,33 @@ func validateWindowsModule(moduleDir string) (*winModule, error) {
 		}
 		licenses = append(licenses, pl.path)
 	}
-	// The adapter must declare itself read-only; a manifest that claims write
-	// operations is rejected rather than trusted.
+	// The adapter declares one of two exact profiles: legacy read-only or
+	// explicit read-write. A read-only manifest never enables writes at
+	// runtime; a write manifest must name the two safe output operations.
 	if doc.Adapter.Name != winAdapterName {
 		return nil, fmt.Errorf("engine-build.json: adapter %q is not %q", doc.Adapter.Name, winAdapterName)
 	}
-	if !doc.Adapter.ReadOnly {
-		return nil, fmt.Errorf("engine-build.json: adapter must declare readOnly")
+	readOnlyOps := strings.Split(winReadOnlyOpsCSV, ",")
+	writeOps := strings.Split(winWriteOpsCSV, ",")
+	readWriteOps := strings.Split(winReadWriteOpsCSV, ",")
+	writeEnabled := false
+	if doc.Adapter.ReadOnly {
+		if len(doc.Adapter.WriteOps) != 0 {
+			return nil, fmt.Errorf("engine-build.json: read-only adapter must not declare writeOps")
+		}
+		if !winSameStringSet(doc.Adapter.ImplementedOps, readOnlyOps) {
+			return nil, fmt.Errorf("engine-build.json: read-only adapter implementedOps must be %s", winReadOnlyOpsCSV)
+		}
+	} else {
+		if !winSameStringSet(doc.Adapter.WriteOps, writeOps) {
+			return nil, fmt.Errorf("engine-build.json: write adapter writeOps must be %s", winWriteOpsCSV)
+		}
+		if !winSameStringSet(doc.Adapter.ImplementedOps, readWriteOps) {
+			return nil, fmt.Errorf("engine-build.json: write adapter implementedOps must be %s", winReadWriteOpsCSV)
+		}
+		writeEnabled = true
 	}
-	if len(doc.Adapter.WriteOps) != 0 {
-		return nil, fmt.Errorf("engine-build.json: read-only adapter must not declare writeOps")
-	}
-	if !winSameStrings(doc.Adapter.ImplementedOps, strings.Split(winImplementedOpsCSV, ",")) {
-		return nil, fmt.Errorf("engine-build.json: adapter implementedOps must be %s", winImplementedOpsCSV)
-	}
-	m := &winModule{dir: abs, originKind: pin.kind, arch: pin.arch, licenses: licenses}
+	m := &winModule{dir: abs, originKind: pin.kind, arch: pin.arch, licenses: licenses, writeEnabled: writeEnabled}
 	for _, pf := range pin.files {
 		m.files = append(m.files, winModuleFile{name: pf.name, role: pf.role, sha256: pf.sha256, version: pf.version, versionSource: pf.versionSource})
 	}

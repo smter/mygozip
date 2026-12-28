@@ -2,11 +2,11 @@
 
 package main
 
-// winComBackend is the Windows read adapter. It talks to the pinned NanaZip
-// Core DLL through hand-written COM vtables (no cgo, no CLI, no third-party
-// proxy). It implements the existing seven-method nativeBackend seam but only
-// read operations: inspect and test. extract/create fail closed and never
-// touch the filesystem.
+// winComBackend is the Windows adapter. It talks to the pinned NanaZip Core
+// DLL through hand-written COM vtables (no cgo, no CLI, no third-party proxy).
+// It implements the existing seven-method nativeBackend seam for read
+// operations and the optional approvedExtractor/stagedCreator seams for safe
+// staged output. The legacy path-based extract/create methods stay fail-closed.
 
 import (
 	"bytes"
@@ -46,14 +46,15 @@ type winFormat struct {
 }
 
 type winComBackend struct {
-	mu        sync.Mutex
-	inited    bool
-	moduleDir string
-	module    *winModule
-	core      uintptr
-	exports   winCoreExports
-	formats   []winFormat
-	caps      Capabilities
+	mu           sync.Mutex
+	inited       bool
+	writeEnabled bool
+	moduleDir    string
+	module       *winModule
+	core         uintptr
+	exports      winCoreExports
+	formats      []winFormat
+	caps         Capabilities
 }
 
 func (b *winComBackend) ready() error {
@@ -114,6 +115,7 @@ func (b *winComBackend) init(moduleDir string) error {
 	b.exports = exports
 	b.formats = formats
 	b.caps = caps
+	b.writeEnabled = mod.writeEnabled
 	b.inited = true
 	return nil
 }
@@ -862,12 +864,17 @@ const (
 	winKindStream winObjKind = iota + 1
 	winKindOpen
 	winKindExtract
+	winKindApprovedExtract
+	winKindExtractOut
+	winKindCreateOut
+	winKindUpdate
 )
 
 type winStreamState struct {
-	mu   sync.Mutex
-	file *os.File
-	size int64
+	mu             sync.Mutex
+	file           *os.File
+	size           int64
+	closeOnRelease bool
 }
 
 type winOpenState struct {
@@ -898,24 +905,33 @@ type winExtractState struct {
 }
 
 type winComObject struct {
-	kind    winObjKind
-	refs    int32
-	primary uintptr
-	headers []uintptr
-	stream  *winStreamState
-	open    *winOpenState
-	extract *winExtractState
+	kind        winObjKind
+	refs        int32
+	primary     uintptr
+	headers     []uintptr
+	stream      *winStreamState
+	open        *winOpenState
+	extract     *winExtractState
+	approved    *winApprovedExtractState
+	streamIndex uint32
+	createOut   *winUpdateState
+	update      *winUpdateState
 }
 
 var (
-	winObjMu       sync.Mutex
-	winObjects     = map[uintptr]*winComObject{}
-	winBridgeMu    sync.Mutex
-	winVtablesOK   bool
-	winStreamVtbl  uintptr
-	winOpenVtbl    uintptr
-	winExtractVtbl uintptr
-	winCryptoVtbl  uintptr
+	winObjMu               sync.Mutex
+	winObjects             = map[uintptr]*winComObject{}
+	winBridgeMu            sync.Mutex
+	winVtablesOK           bool
+	winStreamVtbl          uintptr
+	winOpenVtbl            uintptr
+	winExtractVtbl         uintptr
+	winCryptoVtbl          uintptr
+	winApprovedExtractVtbl uintptr
+	winExtractOutVtbl      uintptr
+	winCreateOutVtbl       uintptr
+	winUpdateVtbl          uintptr
+	winCrypto2Vtbl         uintptr
 )
 
 type winPasswordCache struct {
@@ -989,6 +1005,11 @@ func winInitVtables() {
 	// not SetTotal. Returning the primary pointer for this IID would call the
 	// wrong method through a vtable that is not layout-compatible.
 	winCryptoVtbl = winMakeVtable(cbCryptoQI, cbCommonAddRef, cbCommonRelease, cbCryptoGetPassword)
+	winApprovedExtractVtbl = winMakeVtable(cbExtractQI, cbCommonAddRef, cbCommonRelease, cbApprovedSetTotal, cbApprovedSetCompleted, cbApprovedGetStream, cbApprovedPrepareOperation, cbApprovedSetOperationResult)
+	winExtractOutVtbl = winMakeVtable(cbStreamQI, cbCommonAddRef, cbCommonRelease, cbExtractOutWrite)
+	winCreateOutVtbl = winMakeVtable(cbStreamQI, cbCommonAddRef, cbCommonRelease, cbCreateOutWrite, cbCreateOutSeek, cbCreateOutSetSize)
+	winUpdateVtbl = winMakeVtable(cbStreamQI, cbCommonAddRef, cbCommonRelease, cbUpdateSetTotal, cbUpdateSetCompleted, cbUpdateGetUpdateItemInfo, cbUpdateGetProperty, cbUpdateGetStream, cbUpdateSetOperationResult)
+	winCrypto2Vtbl = winMakeVtable(cbCryptoQI, cbCommonAddRef, cbCommonRelease, cbCryptoGetPassword2)
 	winVtablesOK = true
 }
 
@@ -1022,6 +1043,16 @@ func winNewStreamObj(f *os.File, size int64) uintptr {
 	winInitVtables()
 	p, obj := winNewObject(winKindStream, winStreamVtbl, 0)
 	obj.stream = &winStreamState{file: f, size: size}
+	return p
+}
+
+// winNewOwnedStreamObj is the update-callback source stream: releasing the
+// last COM reference closes the source file. Archive-open streams stay owned
+// by winOpenSession and never set closeOnRelease.
+func winNewOwnedStreamObj(f *os.File, size int64) uintptr {
+	winInitVtables()
+	p, obj := winNewObject(winKindStream, winStreamVtbl, 0)
+	obj.stream = &winStreamState{file: f, size: size, closeOnRelease: true}
 	return p
 }
 
@@ -1072,6 +1103,31 @@ func winIIDTarget(obj *winComObject, g winGUID) (uintptr, bool) {
 		}
 		if g == winIIDICryptoGetTextPassword && len(obj.headers) > 1 {
 			return obj.headers[1], true
+		}
+	case winKindApprovedExtract:
+		if g == winIIDIArchiveExtractCallback || g == winIIDIProgress {
+			return obj.primary, true
+		}
+		if g == winIIDICryptoGetTextPassword && len(obj.headers) > 1 {
+			return obj.headers[1], true
+		}
+	case winKindExtractOut:
+		if g == winIIDISequentialOutStream {
+			return obj.primary, true
+		}
+	case winKindCreateOut:
+		if g == winIIDISequentialOutStream || g == winIIDIOutStream {
+			return obj.primary, true
+		}
+	case winKindUpdate:
+		if g == winIIDIArchiveUpdateCallback || g == winIIDIProgress {
+			return obj.primary, true
+		}
+		if g == winIIDICryptoGetTextPassword && len(obj.headers) > 1 {
+			return obj.headers[1], true
+		}
+		if g == winIIDICryptoGetTextPassword2 && len(obj.headers) > 2 {
+			return obj.headers[2], true
 		}
 	}
 	return 0, false
@@ -1126,9 +1182,19 @@ func commonRelease(this uintptr) uintptr {
 	for _, h := range headers {
 		delete(winObjects, h)
 	}
+	stream := obj.stream
 	winObjMu.Unlock()
 	for _, h := range headers {
 		winHeapFree(h)
+	}
+	if stream != nil && stream.closeOnRelease {
+		stream.mu.Lock()
+		f := stream.file
+		stream.file = nil
+		stream.mu.Unlock()
+		if f != nil {
+			_ = f.Close()
+		}
 	}
 	return 0
 }
@@ -1302,6 +1368,16 @@ func cryptoGetPassword(this, out uintptr) uintptr {
 			return winEAbort
 		}
 		return winFillPasswordBSTR(out, obj.extract.password)
+	case winKindApprovedExtract:
+		if obj.approved == nil {
+			return winEFail
+		}
+		return obj.approved.fillPasswordBSTR(out)
+	case winKindUpdate:
+		if obj.update == nil {
+			return winEFail
+		}
+		return updateCryptoGetTextPassword(this, out)
 	}
 	return winEFail
 }

@@ -2,7 +2,9 @@
 # Builds the pure-Go Windows worker and verifies the pinned Core adapters under
 # a private Wine 11 prefix. It exercises hello/capabilities/inspect/test, compares
 # 7z/zip items with the 7zz oracle, answers and cancels password prompts, checks
-# read-only fail-closed extract/create, rejects tampered manifests, and compiles
+# read-only fail-closed extract/create, validates approved staged extraction and
+# new 7z/zip creation through an inherited stage handle, tests cancellation and
+# kill cleanup, rejects tampered read-only/read-write manifests, and compiles
 # ARM64 without executing it. It never installs the MSIX or touches ~/.wine.
 set -euo pipefail
 
@@ -14,7 +16,7 @@ WORK="$MYGOZIP_WINCOM_WORK"
 ORACLE="$MYGOZIP_ORACLE_7ZZ"
 WINE_BIN="$WINE_BIN"
 set -u
-if [ -z "$WORK" ]; then WORK="$ROOT/tmp/windows-com-read"; fi
+if [ -z "$WORK" ]; then WORK="$ROOT/tmp/windows-safe-write"; fi
 if [ -z "$ORACLE" ]; then ORACLE=/opt/homebrew/bin/7zz; fi
 if [ -z "$WINE_BIN" ]; then WINE_BIN=wine; fi
 if ! command -v "$WINE_BIN" >/dev/null 2>&1; then
@@ -38,6 +40,8 @@ export WINE_BIN
 
 PASS=win-pass-123
 WRONG=wrong-pass-456
+UNI_PASS='7z-密碼-🔐-Q"uote\Back'
+ZIP_PASS=winzip-pass-123
 
 echo "== fetch fixed Windows assets =="
 if ! bash "$NATIVE/scripts/fetch-windows-core.sh" > "$LOGS/fetch.log" 2>&1; then
@@ -47,11 +51,21 @@ if ! bash "$NATIVE/scripts/fetch-windows-core.sh" > "$LOGS/fetch.log" 2>&1; then
 fi
 tail -4 "$LOGS/fetch.log"
 
-echo "== write pinned build manifests =="
-node "$NATIVE/scripts/write-windows-manifest.mjs" --module "$WORK/source-built" --origin source-built-amd64 > "$LOGS/manifest-source.log" 2>&1
-node "$NATIVE/scripts/write-windows-manifest.mjs" --module "$WORK/official/x64" --origin official-msix-amd64 > "$LOGS/manifest-official-amd64.log" 2>&1
-node "$NATIVE/scripts/write-windows-manifest.mjs" --module "$WORK/official/arm64" --origin official-msix-arm64 > "$LOGS/manifest-official-arm64.log" 2>&1
+echo "== write pinned build manifests (read-only regression + read-write builds) =="
+node "$NATIVE/scripts/write-windows-manifest.mjs" --module "$WORK/source-built" --origin source-built-amd64 --adapter-mode readOnly > "$LOGS/manifest-source.log" 2>&1
+node "$NATIVE/scripts/write-windows-manifest.mjs" --module "$WORK/official/x64" --origin official-msix-amd64 --adapter-mode readOnly > "$LOGS/manifest-official-amd64.log" 2>&1
+# ARM64 is compile/static only; keep its manifest conservative read-only.
+node "$NATIVE/scripts/write-windows-manifest.mjs" --module "$WORK/official/arm64" --origin official-msix-arm64 --adapter-mode readOnly > "$LOGS/manifest-official-arm64.log" 2>&1
 cat "$LOGS/manifest-source.log" "$LOGS/manifest-official-amd64.log" "$LOGS/manifest-official-arm64.log"
+
+WRITE_MODULES="$WORK/write-modules"
+rm -rf "$WRITE_MODULES"
+mkdir -p "$WRITE_MODULES"
+cp -R "$WORK/source-built" "$WRITE_MODULES/source-built"
+cp -R "$WORK/official/x64" "$WRITE_MODULES/official-amd64"
+node "$NATIVE/scripts/write-windows-manifest.mjs" --module "$WRITE_MODULES/source-built" --origin source-built-amd64 --adapter-mode readWrite > "$LOGS/manifest-write-source.log" 2>&1
+node "$NATIVE/scripts/write-windows-manifest.mjs" --module "$WRITE_MODULES/official-amd64" --origin official-msix-amd64 --adapter-mode readWrite > "$LOGS/manifest-write-official-amd64.log" 2>&1
+cat "$LOGS/manifest-write-source.log" "$LOGS/manifest-write-official-amd64.log"
 
 echo "== build Windows worker (CGO_ENABLED=0) =="
 if ! (cd "$NATIVE/worker" && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o "$BUILD/engine-worker-amd64.exe" .) > "$LOGS/build-amd64.log" 2>&1; then
@@ -96,18 +110,34 @@ printf "nested file with more text\n" > "$FIX/in/sub/nested.txt"
 printf "space name file\n" > "$FIX/in/space name.txt"
 : > "$FIX/in/empty.txt"
 FIX="$FIX" python3 - <<'PY'
-import os, pathlib
-p = pathlib.Path(os.environ['FIX']) / 'in' / 'blob.bin'
-p.write_bytes(bytes((i * 37 + 11) & 0xff for i in range(8192)))
+import os, pathlib, random
+fix = pathlib.Path(os.environ['FIX'])
+(fix / 'in' / 'blob.bin').write_bytes(bytes((i * 37 + 11) & 0xff for i in range(8192)))
+cance = fix / 'cancel-src' / 'in'
+cance.mkdir(parents=True, exist_ok=True)
+r = random.Random(20261228)
+left = 64 * 1024 * 1024
+with open(cance / 'big.bin', 'wb') as f:
+    while left:
+        n = min(left, 1 << 20)
+        f.write(r.randbytes(n)); left -= n
+sym = fix / 'symlink-src' / 'in'
+sym.mkdir(parents=True, exist_ok=True)
+(sym / 'hello.txt').write_text('hello symlink target\n')
+(sym / 'link.txt').unlink(missing_ok=True)
+(sym / 'link.txt').symlink_to('hello.txt')
 PY
 TZ=UTC touch -t 202612280000.00 "$FIX/in/hello.txt" "$FIX/in/unicode_中文.txt" "$FIX/in/sub/nested.txt" "$FIX/in/space name.txt" "$FIX/in/empty.txt" "$FIX/in/blob.bin"
-ORACLE="$ORACLE" FIX="$FIX" PASS="$PASS" bash -c '
+ORACLE="$ORACLE" FIX="$FIX" PASS="$PASS" UNI_PASS="$UNI_PASS" bash -c '
   set -euo pipefail
   cd "$FIX"
   "$ORACLE" a -bso0 -m0=LZMA2 -mx=7 sample.7z in
   "$ORACLE" a -bso0 -tzip -mx=5 sample.zip in
   "$ORACLE" a -bso0 -m0=LZMA2 -mx=7 -p"$PASS" -mhe=on enc.7z in
   "$ORACLE" a -bso0 -tzip -mem=AES256 -mx=5 -p"$PASS" enc.zip in
+  "$ORACLE" a -bso0 -m0=LZMA2 -mx=7 -p"$UNI_PASS" -mhe=on enc-unicode.7z in
+  "$ORACLE" a -bso0 -ttar -snl symlink.tar symlink-src/in
+  (cd cancel-src && "$ORACLE" a -bso0 -m0=LZMA2 -mx=1 "$FIX/cancel-copy.7z" in)
   "$ORACLE" l -slt sample.7z > sample.7z.list.txt
   "$ORACLE" l -slt sample.zip > sample.zip.list.txt
   "$ORACLE" l -slt -p"$PASS" enc.7z > enc.7z.list.txt 2>&1
@@ -118,7 +148,7 @@ ORACLE="$ORACLE" FIX="$FIX" PASS="$PASS" bash -c '
   tail -30 "$LOGS/fixtures.log" >&2
   exit 1
 }
-ls -l "$FIX/sample.7z" "$FIX/sample.zip" "$FIX/enc.7z" "$FIX/enc.zip" "$FIX/garbage.7z"
+ls -l "$FIX/sample.7z" "$FIX/sample.zip" "$FIX/enc.7z" "$FIX/enc.zip" "$FIX/enc-unicode.7z" "$FIX/garbage.7z" "$FIX/symlink.tar" "$FIX/cancel-copy.7z"
 
 echo "== private Wine prefix =="
 if [ ! -d "$PREFIX/drive_c" ]; then
@@ -130,24 +160,34 @@ if [ ! -d "$PREFIX/drive_c" ]; then
 fi
 
 run_go_tests() {
-  local label=$1 module=$2
-  local modw fixw
+  local label=$1 module=$2 filter=$3 logname=$4 write_work=$5
+  local modw fixw writew workerw
   modw=$(winepath -w "$module")
   fixw=$(winepath -w "$FIX")
+  if [ -z "$write_work" ]; then write_work="$WORK/write-e2e/$label"; fi
+  writew=$(winepath -w "$write_work")
+  workerw=$(winepath -w "$BUILD/engine-worker-amd64.exe")
+  mkdir -p "$write_work"
   if ! MYGOZIP_WINCOM_TEST_MODULE="$modw" MYGOZIP_WINCOM_TEST_FIXTURES="$fixw" \
-      "$WINE_BIN" "$BUILD/wincom-tests-amd64.exe" -test.v -test.run "TestWinCom" -test.timeout 300s \
-      > "$LOGS/go-tests-$label.out" 2> "$LOGS/go-tests-$label.err"; then
-    echo "FAILED: Go tests $label" >&2
-    tail -60 "$LOGS/go-tests-$label.out" >&2
-    tail -20 "$LOGS/go-tests-$label.err" >&2
+      MYGOZIP_WINCOM_TEST_WRITE_WORK="$writew" MYGOZIP_WINCOM_TEST_WORKER="$workerw" \
+      MYGOZIP_WINCOM_TEST_WINE_ZIP_BLOCKED=1 \
+      "$WINE_BIN" "$BUILD/wincom-tests-amd64.exe" -test.v -test.run "$filter" -test.timeout 420s \
+      > "$LOGS/$logname.out" 2> "$LOGS/$logname.err"; then
+    echo "FAILED: Go tests $label ($logname)" >&2
+    tail -80 "$LOGS/$logname.out" >&2
+    tail -20 "$LOGS/$logname.err" >&2
     exit 1
   fi
-  tail -3 "$LOGS/go-tests-$label.out" | sed "s/^/  [$label] /"
+  tail -3 "$LOGS/$logname.out" | sed "s/^/  [$label] /"
 }
 
-echo "== Go tests: layout, manifest tamper, read backend, COM refcounts =="
-run_go_tests source-built "$WORK/source-built"
-run_go_tests official-amd64 "$WORK/official/x64"
+echo "== Go read regression: layout, manifest tamper, read backend, read-only write denial =="
+run_go_tests source-built "$WORK/source-built" "TestWinCom(Layout|ManifestValidation|ReadBackend|ReadOnlyWritesDenied)" "go-tests-source-built" ""
+run_go_tests official-amd64 "$WORK/official/x64" "TestWinCom(Layout|ManifestValidation|ReadBackend|ReadOnlyWritesDenied)" "go-tests-official-amd64" ""
+
+echo "== Go write tests: approved output, new 7z/zip creation, unicode secret, cancel/kill, negatives =="
+run_go_tests source-built "$WRITE_MODULES/source-built" "TestWinComWrite" "go-write-tests-source-built" "$WORK/write-e2e/source-built"
+run_go_tests official-amd64 "$WRITE_MODULES/official-amd64" "TestWinComWrite" "go-write-tests-official-amd64" "$WORK/write-e2e/official-amd64"
 
 echo "== protocol e2e and manifest rejection under Wine =="
 if ! python3 - "$WORK" "$PASS" "$WRONG" > "$LOGS/e2e.out" 2> "$LOGS/e2e.err" <<'PY'
@@ -319,8 +359,8 @@ def raw_frames(stdout):
             out.append({"type": "<bad json>"})
     return out
 
-def check_origin(name, kind, module, expect_files):
-    print("== origin %s ==" % name)
+def check_origin(name, kind, module, expect_files, write_mode=False):
+    print("== origin %s (%s) ==" % (name, "read-write manifest" if write_mode else "read-only manifest"))
     problems = []
     def add(cond, msg):
         if not cond:
@@ -347,9 +387,14 @@ def check_origin(name, kind, module, expect_files):
     for key in ("manifestSha256", "releasePin", "version", "versionSource"):
         add(key in origin, "manifest origin missing " + key)
     adapter = build.get("adapter", {})
-    add(adapter.get("readOnly") is True, "adapter readOnly not true")
-    add(adapter.get("writeOps") == [], "adapter writeOps not empty")
-    add(adapter.get("implementedOps") == ["init", "capabilities", "inspect", "test"], "adapter implementedOps %r" % adapter.get("implementedOps"))
+    if write_mode:
+        add(adapter.get("readOnly") is False, "write adapter readOnly not false")
+        add(adapter.get("writeOps") == ["extractApproved", "createToStage"], "write adapter writeOps %r" % adapter.get("writeOps"))
+        add(adapter.get("implementedOps") == ["init", "capabilities", "inspect", "test", "extractApproved", "createToStage"], "write adapter implementedOps %r" % adapter.get("implementedOps"))
+    else:
+        add(adapter.get("readOnly") is True, "adapter readOnly not true")
+        add(adapter.get("writeOps") == [], "adapter writeOps not empty")
+        add(adapter.get("implementedOps") == ["init", "capabilities", "inspect", "test"], "adapter implementedOps %r" % adapter.get("implementedOps"))
     add(ack.get("limits", {}).get("maxFrameBytes") == 8 * 1024 * 1024, "frame limit mismatch")
     r, _ = w.request({"type": "capabilities", "id": 100})
     add(r.get("status") == "ok" and len((r.get("capabilities") or {}).get("formats", [])) == 63, "capabilities request failed")
@@ -420,16 +465,43 @@ def check_origin(name, kind, module, expect_files):
     add(r.get("status") == "ok", "worker unusable after prompt cancel")
     print("  prompt cancel: cancelled, worker still usable")
 
+    samplew = wpath(os.path.join(FIX, "sample.7z"))
+    negid = 30
+    bad_maps = [
+        ("duplicate index", [{"index": 0, "path": "in/a.txt", "kind": "file"}, {"index": 0, "path": "in/a.txt", "kind": "file"}]),
+        ("duplicate path", [{"index": 0, "path": "in/a.txt", "kind": "file"}, {"index": 1, "path": "in/a.txt", "kind": "file"}]),
+        ("escape path", [{"index": 0, "path": "../escape.txt", "kind": "file"}]),
+        ("file link target", [{"index": 0, "path": "in/a.txt", "kind": "file", "linkTarget": "x"}]),
+        ("unsafe symlink target", [{"index": 0, "path": "in/link", "kind": "symlink", "linkTarget": "../../outside"}]),
+    ]
+    for desc, entries in bad_maps:
+        negid += 1
+        r, _ = w.request({"type": "extractApproved", "id": negid, "path": samplew, "stageFd": 3,
+                          "stageIdentity": "v1:0000000000000001:00000000000000000000000000000001", "entries": entries})
+        add(r.get("type") == "error" and r.get("code") == "invalidApprovedMap", "negative map %s: %r" % (desc, r))
+    negid += 1
+    r, _ = w.request({"type": "extractApproved", "id": negid, "path": samplew, "stageFd": 3,
+                      "stageIdentity": "v1:0000000000000001:00000000000000000000000000000001",
+                      "entries": [{"index": 0, "path": "in/a.txt", "kind": "file"}]})
+    add(r.get("type") == "error" and r.get("code") == "stageUnavailable", "uninherited stage handle: %r" % r)
+    negid += 1
+    r, _ = w.request({"type": "extractApproved", "id": negid, "path": samplew, "stageFd": 0,
+                      "stageIdentity": "v1:0000000000000001:00000000000000000000000000000001", "entries": []})
+    add(r.get("type") == "error" and r.get("code") == "invalidRequest", "zero stage handle: %r" % r)
+    r, _ = w.request({"type": "capabilities", "id": 39})
+    add(r.get("status") == "ok", "worker unusable after negative map/handle requests")
+    print("  negative map/handle requests rejected, worker still usable")
+
     ops = os.path.join(WORK, "tmp-ops")
     shutil.rmtree(ops, ignore_errors=True)
     os.makedirs(ops)
     dest = os.path.join(ops, "extract-out")
     created = os.path.join(ops, "created.7z")
     r, _ = w.request({"type": "extract", "id": 20, "path": wpath(os.path.join(FIX, "sample.7z")), "destination": wpath(dest)})
-    add(r.get("type") == "done" and r.get("status") == "unsupported", "extract not fail-closed: %r" % r)
+    add((r.get("type") == "error" and r.get("code") == "unsupported") or (r.get("type") == "done" and r.get("status") == "unsupported"), "extract not fail-closed: %r" % r)
     add(not os.path.exists(dest), "extract created output")
     r, _ = w.request({"type": "create", "id": 21, "archive": wpath(created), "format": "7z", "inputs": [wpath(os.path.join(FIX, "sample.7z"))]})
-    add(r.get("type") == "done" and r.get("status") == "unsupported", "create not fail-closed: %r" % r)
+    add((r.get("type") == "error" and r.get("code") == "unsupported") or (r.get("type") == "done" and r.get("status") == "unsupported"), "create not fail-closed: %r" % r)
     add(not os.path.exists(created), "create wrote an archive")
     shutil.rmtree(ops, ignore_errors=True)
     print("  extract/create: unsupported, zero files written")
@@ -511,6 +583,22 @@ def check_rejects():
     m["origin"]["versionSource"] = "none"
     open(p, "w").write(json.dumps(m, indent=2) + "\n")
     cases.append(("official-version-dropped", d, "frame"))
+    # Read-write profile tampering must also be rejected, never silently
+    # downgraded to a read-only or a widened write set.
+    wsrc = os.path.join(WORK, "write-modules/source-built")
+    for name, mutate in [
+        ("write-illegal-op", lambda a: a.__setitem__("writeOps", ["extractApproved", "extract"])),
+        ("write-missing-op", lambda a: a.__setitem__("writeOps", ["extractApproved"])),
+        ("write-readonly-true", lambda a: a.__setitem__("readOnly", True)),
+        ("write-impl-missing", lambda a: a.__setitem__("implementedOps", ["init", "capabilities", "inspect", "test", "extractApproved"])),
+        ("write-impl-widened", lambda a: a.__setitem__("implementedOps", ["init", "capabilities", "inspect", "test", "extractApproved", "createToStage", "extract"])),
+    ]:
+        d = copy(wsrc, name)
+        p = os.path.join(d, "engine-build.json")
+        m = json.load(open(p))
+        mutate(m["adapter"])
+        open(p, "w").write(json.dumps(m, indent=2) + "\n")
+        cases.append((name, d, "frame"))
 
     for name, d, want in cases:
         rc, out, err = run_worker_raw(d)
@@ -536,8 +624,10 @@ def check_rejects():
 
 def main():
     fails = 0
-    fails += check_origin("source-built-amd64", "source-built", os.path.join(WORK, "source-built"), 1)
-    fails += check_origin("official-msix-amd64", "official-msix", os.path.join(WORK, "official/x64"), 3)
+    fails += check_origin("source-built-amd64-read", "source-built", os.path.join(WORK, "source-built"), 1, False)
+    fails += check_origin("official-msix-amd64-read", "official-msix", os.path.join(WORK, "official/x64"), 3, False)
+    fails += check_origin("source-built-amd64-write", "source-built", os.path.join(WORK, "write-modules/source-built"), 1, True)
+    fails += check_origin("official-msix-amd64-write", "official-msix", os.path.join(WORK, "write-modules/official-amd64"), 3, True)
     fails += check_rejects()
     print("TOTAL FAILURES:", fails)
     return 1 if fails else 0
@@ -557,6 +647,137 @@ if [ -s "$LOGS/e2e.err" ]; then
   tail -5 "$LOGS/e2e.err" >&2
 fi
 
+echo "== independent 7zz oracle check: staged-created archives and committed trees =="
+if ! UNI_PASS="$UNI_PASS" ZIP_PASS="$ZIP_PASS" python3 - "$WORK" "$FIX" "$ORACLE" > "$LOGS/oracle-write-verify.out" 2>&1 <<'PY'
+import hashlib, os, shutil, subprocess, sys, tempfile
+
+WORK, FIX, ORACLE = sys.argv[1:4]
+UNI_PASS = os.environ.get("UNI_PASS", "")
+ZIP_PASS = os.environ.get("ZIP_PASS", "")
+problems = []
+
+def add(cond, msg):
+    if not cond:
+        problems.append(msg)
+
+def run(args, expect_ok=True):
+    p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if (p.returncode == 0) != expect_ok:
+        problems.append("%s -> rc=%d (want ok=%r): %s" % (" ".join(args[:4]), p.returncode, expect_ok, p.stdout.decode("utf-8", "replace")[:300]))
+    return p
+
+def tree(root):
+    out = {}
+    for base, dirs, files in os.walk(root):
+        for d in dirs:
+            rel = os.path.relpath(os.path.join(base, d), root).replace(os.sep, "/")
+            out[rel] = ("dir", "")
+        for f in files:
+            full = os.path.join(base, f)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            out[rel] = ("file", hashlib.sha256(open(full, "rb").read()).hexdigest())
+    return out
+
+def compare_trees(tag, actual, expected):
+    ta, te = tree(actual), tree(expected)
+    add(ta == te, "%s tree mismatch: actual-only=%r expected-only=%r" % (
+        tag, sorted(set(ta) - set(te))[:8], sorted(set(te) - set(ta))[:8]))
+    if ta != te:
+        for k in sorted(set(ta) & set(te)):
+            if ta[k] != te[k]:
+                problems.append("%s tree entry differs: %s" % (tag, k))
+                break
+
+def verify_created(label, folder, archive, passwd, markers, header_only=False):
+    arc = os.path.join(WORK, "write-e2e", label, folder, archive)
+    tag = label + "/" + archive
+    if not os.path.isfile(arc):
+        problems.append("missing created archive: " + arc)
+        return
+    if passwd is not None:
+        run([ORACLE, "t", arc], expect_ok=False)
+        if header_only:
+            run([ORACLE, "l", arc], expect_ok=False)
+        listing = run([ORACLE, "l", "-slt", "-p" + passwd, arc])
+    else:
+        run([ORACLE, "t", arc])
+        listing = run([ORACLE, "l", "-slt", arc])
+    text = listing.stdout.decode("utf-8", "replace")
+    for marker in markers:
+        add(marker in text, "%s listing missing %r" % (tag, marker))
+    out = tempfile.mkdtemp(prefix="oracle-create-", dir=WORK)
+    try:
+        args = [ORACLE, "x", "-y"]
+        if passwd is not None:
+            args.append("-p" + passwd)
+        args += ["-o" + out, arc]
+        run(args)
+        compare_trees(tag + " oracle-extract", os.path.join(out, "in"), os.path.join(FIX, "in"))
+    finally:
+        shutil.rmtree(out, ignore_errors=True)
+
+def verify_extracted(label, folder):
+    target = os.path.join(WORK, "write-e2e", label, folder, "in")
+    compare_trees(label + "/" + folder, target, os.path.join(FIX, "in"))
+
+for label in ("source-built", "official-amd64"):
+    verify_created(label, "proto-create-7z-maximum-x7", "proto-7z-max.7z", None, ["LZMA2"])
+    verify_created(label, "proto-create-7z-header-aes-x7", "proto-7z-header.7z", UNI_PASS, ["LZMA2"], header_only=True)
+    verify_created(label, "direct-create-7z-maximum-x7", "created-7z-max.7z", None, ["LZMA2"])
+    verify_created(label, "direct-create-7z-header-aes-x7", "created-7z-header.7z", UNI_PASS, ["LZMA2"], header_only=True)
+    if label == "source-built":
+        verify_created(label, "proto-create-zip-aes256-x5", "proto-zip-aes.zip", ZIP_PASS, ["AES-256"])
+        verify_created(label, "proto-create-zip-zipcrypto-x5", "proto-zip-zc.zip", ZIP_PASS, ["ZipCrypto"])
+        verify_created(label, "proto-create-zip-plain-x5", "proto-zip-plain.zip", None, ["Deflate"])
+        verify_created(label, "direct-create-zip-aes256-x5", "created-zip-aes.zip", ZIP_PASS, ["AES-256"])
+        verify_created(label, "direct-create-zip-zipcrypto-x5", "created-zip-zc.zip", ZIP_PASS, ["ZipCrypto"])
+        verify_created(label, "direct-create-zip-plain-x5", "created-zip-plain.zip", None, ["Deflate"])
+    else:
+        print("official x64 ZIP creation is BLOCKED-by-Wine-11 (K7Base imports unimplemented SystemTimeToTzSpecificLocalTimeEx/TzSpecificLocalTimeToSystemTimeEx); 7z creation and all extraction trees checked")
+    for folder in ("proto-extract-sample.7z", "proto-extract-sample.zip", "proto-extract-enc.7z",
+                   "proto-extract-enc.zip", "proto-extract-enc-unicode.7z",
+                   "direct-extract-sample.7z", "direct-extract-sample.zip",
+                   "direct-extract-enc.7z", "direct-extract-enc.zip", "direct-extract-enc-unicode.7z"):
+        verify_extracted(label, folder)
+
+if problems:
+    print("ORACLE FAILURES:")
+    for p in problems:
+        print(" - " + p)
+    sys.exit(1)
+print("oracle write verification ok: 2 origins x 7z creation + 2 origins x read/extract trees; ZIP creation verified on source-built only (official Wine limitation recorded)")
+PY
+then
+  echo "FAILED: oracle verification of staged write outputs" >&2
+  cat "$LOGS/oracle-write-verify.out" >&2
+  exit 1
+fi
+cat "$LOGS/oracle-write-verify.out"
+
+echo "== official x64 ZIP creation Wine probe (expected limitation, recorded not hidden) =="
+MODW=$(winepath -w "$WRITE_MODULES/official-amd64")
+FIXW=$(winepath -w "$FIX")
+WORKERW=$(winepath -w "$BUILD/engine-worker-amd64.exe")
+mkdir -p "$WORK/write-e2e/official-wine-zip-probe"
+set +e
+MYGOZIP_WINCOM_TEST_MODULE="$MODW" MYGOZIP_WINCOM_TEST_FIXTURES="$FIXW" \
+MYGOZIP_WINCOM_TEST_WRITE_WORK="$(winepath -w "$WORK/write-e2e/official-wine-zip-probe")" \
+MYGOZIP_WINCOM_TEST_WORKER="$WORKERW" MYGOZIP_WINCOM_TEST_WINE_ZIP_BLOCKED=1 MYGOZIP_WINCOM_TEST_WINE_ZIP_PROBE=1 \
+  timeout 40 "$WINE_BIN" "$BUILD/wincom-tests-amd64.exe" -test.v -test.run "TestWinComWriteDirectCreate/zip-aes256-x5$" -test.timeout 30s \
+  > "$LOGS/official-zip-wine-probe.out" 2> "$LOGS/official-zip-wine-probe.err"
+probe_rc=$?
+set -e
+if [ "$probe_rc" -eq 0 ]; then
+  echo "FAILED: official x64 ZIP creation unexpectedly passed; update the documented Wine limitation and skip/probe policy" >&2
+  exit 1
+fi
+if ! grep -qE "SystemTimeToTzSpecificLocalTimeEx|TzSpecificLocalTimeToSystemTimeEx" "$LOGS/official-zip-wine-probe.err"; then
+  echo "FAILED: official x64 ZIP probe failed for an unexpected reason (rc=$probe_rc)" >&2
+  cat "$LOGS/official-zip-wine-probe.err" >&2
+  exit 1
+fi
+echo "official x64 ZIP creation remains BLOCKED-by-Wine-11 (unimplemented K7Base timezone API; rc=$probe_rc); source-built ZIP creation verified by oracle"
+
 echo "== ARM64 compile-only checks (never executed) =="
 {
   file "$BUILD/engine-worker-arm64.exe"
@@ -570,5 +791,5 @@ if ! grep -q "PE32+ executable (console) Aarch64" "$LOGS/arm64-check.txt"; then
   exit 1
 fi
 
-echo "windows read adapter checks ok"
+echo "windows read adapter and approved staged-write checks ok"
 echo "logs: $LOGS"

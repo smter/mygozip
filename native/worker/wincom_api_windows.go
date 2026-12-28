@@ -98,12 +98,18 @@ func sevenZipIID(group, sub byte) winGUID {
 var (
 	winIIDUnknown                 = winGUID{0, 0, 0, [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
 	winIIDISequentialInStream     = sevenZipIID(3, 0x01)
+	winIIDISequentialOutStream    = sevenZipIID(3, 0x02)
 	winIIDIInStream               = sevenZipIID(3, 0x03)
+	winIIDIOutStream              = sevenZipIID(3, 0x04)
 	winIIDIProgress               = sevenZipIID(0, 0x05)
 	winIIDIArchiveOpenCallback    = sevenZipIID(6, 0x10)
 	winIIDIArchiveExtractCallback = sevenZipIID(6, 0x20)
 	winIIDIInArchive              = sevenZipIID(6, 0x60)
 	winIIDICryptoGetTextPassword  = sevenZipIID(5, 0x10)
+	winIIDICryptoGetTextPassword2 = sevenZipIID(5, 0x11)
+	winIIDISetProperties          = sevenZipIID(6, 0x03)
+	winIIDIOutArchive             = sevenZipIID(6, 0xA0)
+	winIIDIArchiveUpdateCallback  = sevenZipIID(6, 0x80)
 	winIIDIHashers                = sevenZipIID(4, 0xC1)
 )
 
@@ -132,16 +138,24 @@ const (
 	winKpidIsDir       = 6
 	winKpidSize        = 7
 	winKpidPackSize    = 8
+	winKpidAttrib      = 9
+	winKpidCTime       = 10
+	winKpidATime       = 11
 	winKpidMTime       = 12
 	winKpidSolid       = 13
 	winKpidEncrypted   = 15
 	winKpidCRC         = 19
+	winKpidIsAnti      = 21
 	winKpidMethod      = 22
+	winKpidComment     = 28
 	winKpidNumBlocks   = 38
+	winKpidTimeType    = 40
 	winKpidPhySize     = 44
 	winKpidHeadersSize = 45
 	winKpidPosixAttrib = 53
 	winKpidSymLink     = 54
+	winKpidIsAltStream = 63
+	winKpidHardLink    = 90
 
 	winAskExtract = 0
 	winAskTest    = 1
@@ -172,6 +186,18 @@ const (
 	vtblInArchiveGetArcProperty   = 8
 	vtblHashersGetNumHashers      = 3
 	vtblHashersGetHasherProp      = 4
+	vtblISetProperties            = 3
+	vtblOutArchiveUpdateItems     = 3
+	vtblOutArchiveGetFileTimeType = 4
+	vtblUpdateSetTotal            = 3
+	vtblUpdateSetCompleted        = 4
+	vtblUpdateGetUpdateItemInfo   = 5
+	vtblUpdateGetProperty         = 6
+	vtblUpdateGetStream           = 7
+	vtblUpdateSetOperationResult  = 8
+	vtblOutStreamWrite            = 3
+	vtblOutStreamSeek             = 4
+	vtblOutStreamSetSize          = 5
 )
 
 func winCallProc(proc *syscall.LazyProc, args ...uintptr) (uintptr, error) {
@@ -407,6 +433,37 @@ func winReadProp(pv *propVariant) winProp {
 func winClearProp(pv *propVariant) {
 	procVariantClear.Call(uintptr(unsafe.Pointer(pv)))
 	runtime.KeepAlive(pv)
+}
+
+// winResetProp clears a callback-owned PROPVARIANT before its values are set.
+func winResetProp(pv *propVariant) { *pv = propVariant{} }
+
+func winSetPropBOOL(pv *propVariant, value bool) {
+	*pv = propVariant{VT: 11}
+	if value {
+		pv.U0 = 0xFFFF
+	}
+}
+
+func winSetPropUI4(pv *propVariant, value uint32) {
+	*pv = propVariant{VT: 19, U0: uint64(value)}
+}
+
+func winSetPropUI8(pv *propVariant, value uint64) {
+	*pv = propVariant{VT: 21, U0: value}
+}
+
+func winSetPropFILETIME(pv *propVariant, value uint64) {
+	*pv = propVariant{VT: 64, U0: value}
+}
+
+func winSetPropBSTR(pv *propVariant, value string) error {
+	p, err := winSysAllocBSTR(value)
+	if err != nil {
+		return err
+	}
+	*pv = propVariant{VT: 8, U0: uint64(p)}
+	return nil
 }
 
 // winUint64Prop mirrors the C ABI UInt64Prop: only unsigned widths count.

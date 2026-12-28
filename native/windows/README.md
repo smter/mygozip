@@ -1,106 +1,181 @@
-# Windows Core read adapter (pure Go COM)
+# Windows Core adapter (pure Go COM read + approved staged write)
 
 This directory pins the Windows NanaZip Core assets and records how the
-worker's read-only Windows backend is built and verified. It is the shipped
-implementation behind
-[task-61 / issue 18](../../.scratch/mygozip-implementation/issues/18-windows-com-read.md).
+worker's Windows adapter is built and verified. It covers the read backend
+from [issue 18](../../.scratch/mygozip-implementation/issues/18-windows-com-read.md)
+and the approved staged output unit in
+[issue 35](../../.scratch/mygozip-implementation/issues/35-windows-safe-write.md).
 
 **Status (2026-12-28).** The Windows worker (`CGO_ENABLED=0`, `GOOS=windows`)
-now reads archives through the pinned `NanaZip.Core.dll` with hand-written Go
-COM objects. Verified under **Wine 11 x64 in a private `WINEPREFIX`** for the
+reads archives through the pinned `NanaZip.Core.dll` and optionally extracts or
+creates new 7z/zip archives through approved output callbacks and an inherited
+SafeFS stage. Verified under **Wine 11 x64 in a private `WINEPREFIX`** for the
 source-built x64 Core (preferred x64 origin) and the official x64 MSIX Core
-(control/fallback). ARM64 is cross-compiled and statically inspected only and
-is never executed. **No real Windows host has run this adapter.** It does not
-install the MSIX, run the bundled UI, sign anything, or make the product
-Windows-supported; real Windows plus the safe output unit remain gates.
+(control/fallback). Official ARM64 is cross-compiled and statically inspected
+only and is never executed. **No real Windows host has run this adapter.** The
+adapter does not install the MSIX, run the bundled UI, sign anything, or make
+the product Windows-supported; real Windows, host write activation and
+platform acceptance remain gates.
+
+Official x64 **ZIP creation** currently crashes inside the pinned
+`K7Base.dll` because Wine 11 lacks
+`KERNEL32.SystemTimeToTzSpecificLocalTimeEx` and
+`KERNEL32.TzSpecificLocalTimeToSystemTimeEx` (the same probe with mtime
+disabled reaches the second API). Source-built x64 ZIP creation works, source
+and official x64 7z creation work, and extraction of 7z/ZIP works on both x64
+origins. The script records the official ZIP crash as a Wine limitation; it is
+not counted as a pass and no stub DLL is injected. The Go tests skip those
+official ZIP creation subtests only when the script sets
+`MYGOZIP_WINCOM_TEST_WINE_ZIP_BLOCKED=1`; without that explicit Wine marker they
+attempt the real creation, so a real Windows host is not auto-skipped. A
+separate probe runs the crashing case on purpose and requires the missing-API
+signature.
 
 ## What the adapter does
 
 - Implements the existing seven-method `nativeBackend` seam in pure Go:
   `init`, `abiVersion`, `capabilities`, `inspect`, `test`, `extract`, `create`.
-- `inspect` and `test` open the archive through the pinned Core, read live
-  handler/method/hasher tables, list items and run the engine's Test mode.
-- `extract` and `create` are intentionally fail-closed: `extract` returns
-  `StatusUnsupported` without creating a destination, `create` returns
-  `StatusUnsupported` without touching the archive path. No output stream is
-  accepted. The worker protocol, model and SafeFS are unchanged in this unit.
-- The manifest at startup declares the adapter read-only (`adapter.readOnly`,
-  `adapter.writeOps: []`, `adapter.implementedOps: [init, capabilities,
-  inspect, test]`); a manifest that claims a write operation is rejected.
-- `capabilities()` is the live Core snapshot: 63 formats / 26 methods /
-  17 hashers on both pinned x64 origins. Raw compiled flags are preserved
-  (for example `canUpdate=true` for 7z/zip and `canEncode=true` for encoders).
-  Those flags are **not** an implemented-operation claim: the host/catalog
-  still has to intersect them with catalog and platform/stage gates, and the
-  adapter's `extract`/`create` are unavailable.
+- Implements the optional `approvedExtractor` and `stagedCreator` seams used
+  by `extractApproved` and `createToStage`:
+  - extraction streams approved item bytes through a custom COM
+    `ISequentialOutStream` into the worker's approved map and inherited SafeFS
+    stage;
+  - creation scans the requested source tree, supplies metadata to the real
+    Core via `IArchiveUpdateCallback`, configures `ISetProperties` and streams
+    the archive through a custom COM `IOutStream` into the stage.
+- Keeps the legacy path-based `extract`/`create` methods fail-closed. The
+  production worker rejects those requests before the backend is called; only
+  the explicit probe environment can reach the legacy macOS C ABI path on macOS,
+  and Windows still returns `Unsupported`.
+- Does not open a final destination or archive path. The only output handle is
+  the inherited stage handle owned by `safefs.Stage`; the host publishes with
+  `Root.Commit` only after a closed success result.
 
-## Pinned origins and provenance
+### Manifest adapter modes
 
-`release-pin.json` is the public provenance record. The Go pin table in
-`../worker/wincom_manifest_windows.go` mirrors it and is the startup trust
-anchor; `engine-build.json` must echo the pin's release-manifest digest, file
-hashes/sizes/versions and license hashes.
+`engine-build.json` declares exactly one adapter profile:
 
-| Origin | Role | Core files | Notes |
-| --- | --- | --- | --- |
-| `source-built-amd64` | preferred x64 origin | `NanaZip.Core.dll` SHA-256 `0af77d6b...dfd4`, 6,448,209 B | MinGW-w64 GCC 16.2.0 self-build from the pinned tag and native patches (task-44 `win-probe`); single DLL; **no PE version resource**, so its manifest version is empty (`versionSource: none`) and no version is invented. |
-| `official-msix-amd64` | x64 control / fallback | `NanaZip.Core.dll` `2db267f3...fa25`; `NanaZip.Codecs.dll` `37f976db...e19f`; `K7Base.dll` `e6a7f231...84e7` | Official NanaZip 7.0.1935.0 MSIX x64 package (`NanaZipPackage_7.0.1935.0_x64.msix` SHA-256 `629389ae...ffe6`); all three files are PE fileVersion `7.0.1935.0`, checked at startup through `version.dll`. |
-| `official-msix-arm64` | ARM64 origin, compile/static only | `NanaZip.Core.dll` `34e7c0d6...4e53`; `NanaZip.Codecs.dll` `9ac8a82f...03e2`; `K7Base.dll` `45424682...97bcc` | Official MSIX arm64 package SHA-256 `6a0f9800...a813`; never executed here. |
+| Mode | `readOnly` | `writeOps` | `implementedOps` | Runtime writes |
+| --- | --- | --- | --- | --- |
+| `readOnly` | `true` | `[]` | `init, capabilities, inspect, test` | refused as `Unsupported` |
+| `readWrite` | `false` | `extractApproved, createToStage` | `init, capabilities, inspect, test, extractApproved, createToStage` | enabled |
 
-Upstream: <https://github.com/M2Team/NanaZip>, stable tag `7.0.1935.0`, tag
-object `5a02ab42a74cd9feb9fd25f23f0bf4d8b449447b`, commit
-`b41904d1c7d5ea8401af91b107f8f6c9411d3df5`; release bundle
-`NanaZip_7.0.1935.0.msixbundle` SHA-256
-`7b1944649655e0d1ca908d5793410afd56755ff702718b8f87142f1fad839ca1`.
-Source-built provenance is `tmp/native-engine-worker/win-experiment/win-build.json`
-(SHA-256 `124cb988...5dd1`); the manifest records its digest but not a new
-PE version. The original probe evidence remains in `tmp/windows-core-probe`.
+Any other combination, duplicate op, partial write set, widened op or
+inconsistent `readOnly` flag is rejected before any DLL is loaded. A legacy
+read-only manifest is accepted conservatively and can never enable writes: the
+backend stores the manifest mode and both approved write methods return
+`Unsupported` under a read-only manifest. `write-windows-manifest.mjs` takes
+`--adapter-mode readOnly|readWrite` (default `readOnly`) and emits the matching
+profile. ARM64 compile-only modules use the read-only profile.
 
-Licenses: `licenses/NanaZip-License.md` (SHA-256 `4123a8c6...0dbe`),
-`licenses/NanaZip-ReadMe.md` (`2448c7e1...a50f`) and
-`licenses/Mile.Mobility-License.md` (`64fe7c76...af7c`). The first is the
-upstream `License.md` from the stable commit; NanaZip's own source is MIT,
-the `SevenZip` folders follow the 7-Zip License, and third-party code keeps
-its own terms. Binary redistribution must reproduce the notices; final BOM
-and redistribution review is still required before shipping and is not
-claimed here.
+Raw Core capabilities still expose compiled flags such as `canUpdate` and
+`canEncode`; those flags are not an implemented-operation claim. This unit
+supports only new 7z/zip creation plus approved extraction; archive modification,
+incremental updates, split volumes, SFX and extra codec modules remain
+unavailable.
 
-## Build, stage and verify
+## Approved extraction
 
-The worker stays a standard-library-only nested module; `native/worker/go.mod`
-needs no new dependency.
+- The worker validates the request map first: duplicate index/path, invalid or
+  escaping path, unknown kind, non-symlink with link target, unsafe or absolute
+  symlink target, bad stage identity and missing/inherited stage handles fail
+  before any output starts. Requested indices are range-checked against the
+  live item count before `IInArchive::Extract`.
+- `IArchiveExtractCallback::GetStream` reads actual item metadata from the Core
+  and calls `OutputBridge.BeginItem(index, kind, linkTarget)`. The worker's
+  `stageOutput` checks index, path, kind and link target against the approved
+  map before opening a staged file.
+- Files receive a custom `ISequentialOutStream`; every `Write` forwards bytes
+  to `OutputBridge.WriteItem`. `SetOperationResult` closes the staged file
+  through `OutputBridge.EndItem` only on a successful item result; failures and
+  cancellation abort and remove the partial file.
+- Directories are begun in `GetStream` and finished by `SetOperationResult`,
+  with a fallback finish when a format moves on without reporting the item. A
+  symlink is finished inside `GetStream` when the format never calls
+  `SetOperationResult`. On Windows `safefs.Stage.Symlink` returns
+  `ErrUnsupported`, so approved symlinks and hard links fail closed and no link
+  is created anywhere. Unsafe link targets are rejected while parsing the map.
+- Counts match the closed item set: files and successfully created symlinks in
+  `fileCount`, directories in `folderCount`, failed items in
+  `failureCount`. The host's success receipt still requires every approved map
+  entry to be closed by `stageOutput.Finish`.
+- Passwords use the worker's private prompt/answer frames through the existing
+  password cache. One operation asks at most once; a cancelled prompt or data
+  failure aborts without automatic retry. Passwords are never put in argv, the
+  environment, progress, errors, normal requests or logs.
 
-```sh
-# 1. Fetch the pinned official MSIX and stage source-built + official x64/arm64
-bash native/scripts/fetch-windows-core.sh
+## New archive creation
 
-# 2. Write engine-build.json into each staged module directory
-node native/scripts/write-windows-manifest.mjs --module tmp/windows-com-read/source-built --origin source-built-amd64
-node native/scripts/write-windows-manifest.mjs --module tmp/windows-com-read/official/x64 --origin official-msix-amd64
-node native/scripts/write-windows-manifest.mjs --module tmp/windows-com-read/official/arm64 --origin official-msix-arm64
+- Creation is new-archive-only. The adapter looks up the live handler by
+  `kName` and uses its runtime `kClassID`; handler indices are never
+  hard-coded. Only `7z` and `zip` are enabled for creation in this unit,
+  matching the validated product profile; other formats return
+  `Unsupported`.
+- The source tree is scanned in Go before any output starts. Regular files and
+  directories are accepted; symbolic links, junctions/reparse points and special
+  files are rejected. Archive paths are derived from the base name of each
+  input path plus relative child names, using forward slashes, with duplicate
+  paths rejected. Directories are ordered before files for deterministic output.
+- `IArchiveUpdateCallback` supplies metadata from the real file info:
+  UTF-16 BSTR paths, `kpidIsDir`, `kpidSize` (VT_UI8), Windows attributes
+  (VT_UI4), creation/access/write FILETIMEs, and optional POSIX mode bits. The
+  client-reported bytes arrive in native-heap PROPVARIANTs. Source files are
+  opened only when the handler asks for a stream; the returned stream closes
+  its file when the last COM reference is released.
+- `ISetProperties` receives the catalog-resolved engine properties exactly as
+  sent by the parent protocol. The adapter mirrors 7-Zip's string-to-typed
+  conversion: numeric decimals become VT_UI4/VT_UI8, empty `name-`/`name+`
+  values become booleans, other values become BSTRs. The adapter does not copy
+  the catalog or turn unknown methods/formats into supported ones.
+- The archive bytes go through a custom `IOutStream`: `Write` maps to
+  `OutputBridge.WriteItem`, `Seek` to `OutputSeeker.SeekItem`, and `SetSize` to
+  `OutputTruncater.TruncateItem`, all backed by the staged `StageFile`. The
+  stream never sees a destination path. On success `OutputBridge.EndItem`
+  closes the archive for host commit; on error, cancellation or timeout the
+  partial archive is aborted and removed.
+- Passwords reach the Core only through the update callback's crypto
+  interfaces (`ICryptoGetTextPassword2` and `ICryptoGetTextPassword`), using the
+  already-prompted session password. The 7z header
+  encryption property `he=on` and Zip encryption mode properties `em=AES256`
+  and `em=ZipCrypto` are applied by the real Core handlers. No password is
+  accepted in request JSON (an unknown `password` field is rejected fatally
+  without echo).
+- `IArchiveUpdateCallback::SetOperationResult` records item failures; the
+  result is `OK` only when `UpdateItems` returns success with zero failures and
+  the staged archive closes. File/folder counts are the scanned input counts.
+- Cancellation is cooperative through `IProgress`: progress reports go through
+  the worker bridge, and a cancelled bridge call aborts the update. A worker
+  killed during creation leaves a partial staged archive and no target output;
+  the host must `Root.Cleanup` the stage.
+- Not implemented in this unit: incremental update, modifying an existing
+  archive, split volumes, SFX, hash creation, extra codecs/native formats, and
+  per-file or total byte quotas.
 
-# 3. Build worker/test, fixtures, Go tests and protocol e2e under a private Wine prefix
-bash native/scripts/test-windows-wine.sh
-```
+## Windows implementation notes
 
-`test-windows-wine.sh` owns `tmp/windows-com-read/wine` as its private prefix;
-it never runs `wineserver -k` against a default prefix, never installs the
-MSIX and never runs the UI. Logs are written under `tmp/windows-com-read/logs/`
-(build metadata, Go test output, protocol harness, rejection cases, ARM64
-checks). The 7zz oracle (`MYGOZIP_ORACLE_7ZZ`, default `/opt/homebrew/bin/7zz`)
-creates every fixture and its `l -slt` listings. This is not the old 145-check
-probe report: `test-windows-wine.sh` re-runs the shipping adapter through the
-real worker protocol.
-
-Passing this script establishes: hello/capabilities on both x64 origins;
-inspect/test of 7z/zip with item parity against 7zz (paths, dirs, sizes, CRC,
-methods, encryption flags); header-encrypted 7z and AES-256 zip prompt/answer;
-wrong passwords (7z header `wrongPassword`; AES zip data failure, never `ok`);
-prompt cancel with worker reuse; zero live COM objects after each operation;
-extract/create fail-closed with zero files created; rejection of malformed
-manifest, same-size Core tamper, missing license, write-op claim and version
-spoofs; `go vet` clean for amd64/arm64; AArch64 PE compile. It does not
-establish real Windows behaviour.
+- No cgo, no `go:linkname`, no CLI parsing. `syscall.NewLazyDLL`/`NewProc`,
+  `syscall.SyscallN`, `syscall.NewCallback` and `oleaut32`/`version.dll` are
+  used; `CoInitializeEx(COINIT_MULTITHREADED)` runs in `init`.
+- `PROPVARIANT` is asserted to be 24 bytes with its union at offset 8. IIDs and
+  vtable indices come from the stable SDK headers (`IArchive.h`, `IStream.h`,
+  `IPassword.h`, `ICoder.h`, `IDecl.h`) and the task-51 probe. The update
+  callback has separate `ICryptoGetTextPassword` and
+  `ICryptoGetTextPassword2` headers sharing one refcount so vtable slot 3 is
+  never confused with `SetTotal`.
+- All COM object headers and vtables live on the process heap; Go state is keyed
+  by object address in a map. No Go pointer is visible to C++. `QueryInterface`,
+  `AddRef` and `Release` are implemented; refcounts return to zero after read,
+  extract and create operations, including rejected/cancelled paths. Update
+  source streams are closed when their last COM reference is released.
+- The loader is unchanged from the read unit: `SetDefaultDllDirectories` plus
+  `LoadLibraryExW` with the private directory and System32, then loaded-module
+  path verification and rejection of implicit `NanaZip.ZS.Codecs.dll` or
+  `K7User.dll`. Handler selection is by live `kName` and runtime `kClassID`.
+- `wincom_windows.go` holds the read backend and COM object registry;
+  `wincom_extract_windows.go` and `wincom_create_windows.go` add the approved
+  callbacks and update pipeline; `wincom_api_windows.go` holds Win32/COM
+  primitives; `wincom_manifest_windows.go` holds pin and adapter-mode
+  validation.
 
 ## Startup validation
 
@@ -116,111 +191,123 @@ Before any DLL is loaded, `validateWindowsModule` checks:
   manifest version must stay empty.
 - Every pinned license file exists as a regular file with pinned bytes; extra
   or missing licenses fail.
-- The `adapter` fields declare the read-only operation set and no write
-  operations.
+- The adapter profile is exactly `readOnly` or `readWrite` as shown above.
+  `readOnly` gives `writeEnabled=false`; `readWrite` gives
+  `writeEnabled=true`; all other op sets and modes fail closed.
 
 After loading, the adapter verifies each expected module is loaded from the
-private resource directory (not the current directory, PATH or a user plugin
-path), and rejects an implicit `NanaZip.ZS.Codecs.dll` or `K7User.dll`. The
-loader prefers `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` plus
-`LoadLibraryExW(<absolute private Core>, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
-LOAD_LIBRARY_SEARCH_SYSTEM32)`, with a `SetDllDirectory` + altered-search-path
-fallback if the loader lacks the modern flags.
+private resource directory and rejects implicit auxiliary modules.
 
-## COM implementation notes
+## Build, stage and verify
 
-- No cgo, no `go:linkname`, no CLI parsing. `syscall.NewLazyDLL`/`NewProc`,
-  `syscall.SyscallN`, `syscall.NewCallback` and `oleaut32`/`version.dll` are
-  used; `CoInitializeEx(COINIT_MULTITHREADED)` runs in `init`.
-- `PROPVARIANT` is asserted to be 24 bytes with its union at offset 8; IIDs
-  and vtable indices come from the stable SDK headers and were exercised by
-  the task-51 probe.
-- COM object headers and vtables live on the process heap; Go state is keyed
-  by object address in a map. No Go pointer is visible to C++. `QueryInterface`,
-  `AddRef` and `Release` are implemented; stream/callback refcounts were
-  checked to return to zero after every inspect/test (including failures).
-- `ICryptoGetTextPassword` has its own vtable and separate interface pointer
-  sharing the object's refcount. Returning the primary callback pointer would
-  call `SetTotal` where the engine expects `CryptoGetTextPassword`; the
-  two-header layout is deliberate.
-- Callbacks implemented: `IInStream` (Read/Seek), `IArchiveOpenCallback`
-  (SetTotal/SetCompleted/`ICryptoGetTextPassword`), and
-  `IArchiveExtractCallback` (IProgress SetTotal/SetCompleted, GetStream,
-  PrepareOperation, SetOperationResult, `ICryptoGetTextPassword`). `GetStream`
-  always returns a null output stream and refuses `askMode=kExtract`; this is
-  a read-only adapter.
-- The password is requested only through `Bridge.Password()` (the worker's
-  private prompt/answer frame) and cached per operation so one operation asks
-  once even for multiple encrypted items. It is never placed in argv, the
-  environment, stderr, errors, progress or a regular request; the adapter
-  emits no debug logging. Memory-wipe caveats match the existing worker
-  README (Go/C++ copies cannot be guaranteed erased).
-- Cancellation is cooperative through the same callbacks: progress returns
-  false, and `CryptoGetTextPassword` failures abort. There is no automatic
-  retry. A cancelled prompt/test returns `cancelled` and the worker can serve
-  the next request.
-- Failure mapping follows the C ABI: `Open` `S_FALSE` without a password
-  prompt -> `notAnArchive`; `S_FALSE` after asking -> `wrongPassword` (7z
-  header encryption); `E_ABORT` -> `cancelled`; `E_NOTIMPL` -> `unsupported`.
-  A wrong password for AES zip data is a per-item operation failure and is
-  reported as `failed`; this adapter does not strongly classify password vs
-  corrupt for data-stage failures.
+The worker stays a standard-library-only nested module; `native/worker/go.mod`
+needs no new dependency.
 
-## Handler selection and read semantics
+```sh
+# 1. Fetch the pinned official MSIX and stage source-built + official x64/arm64
+bash native/scripts/fetch-windows-core.sh
 
-- Handler selection is by the live table's formats: extension match first
-  (handler `kExtension` tokens), then single-signature prefix match for a
-  renamed archive. The runtime `kClassID` from `GetHandlerProperty2` is passed
-  to `CreateObject`; handler indices are never hard-coded (official 7z is
-  index 2 and zip 62; the source-built table has 7z at 60 and zip at 0).
-- `inspect` reports the selected handler name as `format`; item paths are
-  normalized from the Windows handler separator to archive-relative forward
-  slashes, matching the shared model and the macOS backend. Literal backslashes
-  in stored names were already replaced by 7-Zip before returning the path.
-- Items expose path, directory, size/packed size, method, CRC, encryption,
-  modification time, POSIX mode and symlink target. Raw archive properties
-  map to `physicalSize` (file size, then `kpidPhySize` when defined),
-  `headersSize`, `blockCount`, `method` and `isSolid`.
-- `test` calls `IInArchive::Extract(NULL, 0xFFFFFFFF, testMode=1, ...)` and
-  counts successful files/folders plus per-item failures, mirroring the C ABI.
-  Progress is forwarded with the same ~30 ms throttle as the C ABI; bridge
-  calls are serialized because 7-Zip may invoke IProgress from another thread.
+# 2. Write read-only manifests (default mode) and, for write testing, the
+#    explicit read-write profiles on private copies
+node native/scripts/write-windows-manifest.mjs --module tmp/windows-safe-write/source-built --origin source-built-amd64 --adapter-mode readOnly
+node native/scripts/write-windows-manifest.mjs --module tmp/windows-safe-write/official/x64 --origin official-msix-amd64 --adapter-mode readOnly
+node native/scripts/write-windows-manifest.mjs --module tmp/windows-safe-write/official/arm64 --origin official-msix-arm64 --adapter-mode readOnly
+node native/scripts/write-windows-manifest.mjs --module tmp/windows-safe-write/write-modules/source-built --origin source-built-amd64 --adapter-mode readWrite
+node native/scripts/write-windows-manifest.mjs --module tmp/windows-safe-write/write-modules/official-amd64 --origin official-msix-amd64 --adapter-mode readWrite
+
+# 3. Build worker/test, fixtures, Go tests, protocol e2e, oracle checks
+bash native/scripts/test-windows-wine.sh
+```
+
+`test-windows-wine.sh` owns `tmp/windows-safe-write/wine` as its private
+prefix; it never runs `wineserver -k` against a default prefix, never installs
+the MSIX and never runs the UI. Logs are written under
+`tmp/windows-safe-write/logs/`. The 7zz oracle
+(`MYGOZIP_ORACLE_7ZZ`, default `/opt/homebrew/bin/7zz`) creates the fixtures,
+its listings, and independently verifies created archives and committed trees.
+This is not the old probe report; the script runs the shipping adapter through
+the real worker protocol.
+
+The script covers:
+
+- read regression on both x64 origins with read-only manifests: layout,
+  manifest tamper rejection, inspect/test parity, encrypted prompt/wrong
+  password/cancel, legacy path rejection, zero COM objects, plus runtime denial
+  of approved writes under read-only mode;
+- write tests with read-write manifests for both x64 origins: direct and protocol
+  `extractApproved` for plain/encrypted 7z and ZIP; direct and protocol new
+  7z Maximum x7, header-encrypted 7z x7 and Zip AES-256/ZipCrypto/plain,
+  including catalog-style `d=8388608b` and `memuse=80%` string properties; Unicode
+  7z secret and ASCII Zip secrets with no echo; inherited Windows HANDLE stage;
+  cancellation and retry for create and extract; worker kill and host cleanup;
+  negative map/handle/kind/link-target/out-of-range cases; hardlink/symlink
+  refusal; create rejection of a real Windows source symlink (created through
+  CreateSymbolicLink because Wine flattens host Unix symlinks), duplicate or
+  missing inputs, empty inputs and unsupported formats; parser unknown-field
+  no-echo fatals; manifest read/write mode tamper rejection;
+- independent 7zz oracle checks for both x64 origins on created archives and
+  committed extraction trees. Source-built covers all 7z and ZIP creation
+  cases; official x64 covers 7z creation and all extraction cases, with the
+  official ZIP creation Wine limitation recorded by an explicit crash probe;
+- ARM64 `CGO_ENABLED=0` compile/static checks only, never executed.
+
+Passing this script establishes the evidence above under Wine 11 x64
+simulation on macOS arm64. It does not establish real Windows behaviour, host
+Windows write activation, Codecs/Zs extras, archive modification, split/SFX,
+signed distribution or platform acceptance.
 
 ## Not implemented or not verified
 
 - **Real Windows** x64 or ARM64 execution. All runtime evidence is Wine 11 x64
   simulation on macOS arm64. ARM64 is compile/static only.
-- **Write operations** on Windows: `extract`/`create` are fail-closed. The
-  approved-output/staging callback unit and Windows handle staging are separate
-  work; nothing here is a SafeFS output path.
-- `NanaZip.ZS.Codecs.dll`, Brotli/LZ4/LZ5/Lizard and extra hashers/codecs; the
-  adapter does not load ZS codecs and must not be read as enabling them. The
-  live snapshot comes only from the loaded Core and its built-in tables.
-- Nested archives (`CArchiveLink` chains such as `.tar.gz` inner contents),
-  multi-volume archives, handlers with a non-zero signature offset, and archive
-  modification/SFX/split/hash commands. Only a single handler open is
-  implemented; single and length-prefixed multi-signature blobs at offset 0
-  are used for renamed-archive detection.
-- `IArchiveOpenCallback` does not implement `IArchiveOpenVolumeCallback` or
-  `IArchiveExtractCallbackMessage2`; 7z/zip read paths do not require them.
-- The single-frame inspect limit is inherited from the worker protocol (8 MiB);
-  large listings are not paged here.
-- MSIX install, bundled UI, signing/Authenticode, store/identity, installer,
-  network, EDR/AppLocker, Windows 10 minimum build, and license/BOM clearance
-  are not covered.
-- `native/README.md` and `native/scripts/test-macos.sh` are shared files owned
-  by the native worker unit; their Windows notes are updated there, not here.
+- **Official x64 ZIP creation under Wine 11**: blocked by the missing K7Base
+  timezone APIs described above; 7z creation and all extraction paths are
+  verified. Real Windows is expected to provide these APIs but has not run; the
+  Wine-only skip marker is not set there, so those subtests would attempt real
+  creation instead of skipping.
+- **Host Windows write activation**: `internal/enginehost` still reports
+  staged writes unsupported on Windows; that switch is a separate root unit.
+  This unit only changes the Windows worker adapter, its manifest contract and
+  its Windows-owned tests/scripts.
+- **Approved output on read-only manifest**: intentionally refused at runtime.
+  A read-only manifest cannot be used to write; no automatic upgrade exists.
+- **Archive modification/incremental update, split volumes, SFX, hash creation,
+  archive formats other than new 7z/zip creation**.
+- **Symlink creation and hard links on Windows**: SafeFS returns
+  `ErrUnsupported` for symlinks; approved symlink extraction and hardlink
+  items fail closed. Creation rejects source symlinks/reparse points.
+- **Nested archives, multi-volume archives, non-zero signature offsets, extra
+  `IArchiveExtractCallbackMessage2` / volume callbacks**: not implemented.
+- **`NanaZip.ZS.Codecs.dll`, Brotli/LZ4/LZ5/Lizard and extra hashers/codecs**:
+  not loaded or enabled; extra codec gates remain false.
+- **Byte quotas / disk exhaustion limits**: none in this unit.
+- **Password memory wipe**: Go strings and COM/engine BSTR copies cannot be
+  guaranteed zeroed; the adapter avoids argv/env/log/error/progress copies and
+  requests each password at most once per operation.
+- **MSIX install, bundled UI, signing/Authenticode, store/identity, installer,
+  network, EDR/AppLocker, Windows 10 minimum build, license/BOM clearance**.
+- **`native/README.md`**: shared file owned by the native worker unit; Windows
+  notes stay here.
 
 ## Files
 
 - `release-pin.json`: public origin, hash, version, source and license pins.
 - `licenses/`: pinned upstream license and notice texts.
 - `../worker/engine_windows.go`: selects `winComBackend`.
-- `../worker/wincom_windows.go`: read backend, COM callbacks, handler selection.
+- `../worker/wincom_windows.go`: read backend, COM registry, shared callbacks.
+- `../worker/wincom_extract_windows.go`: approved extraction callback and stage
+  output stream.
+- `../worker/wincom_create_windows.go`: source scanning, update callback,
+  `ISetProperties` conversion, new-archive creation and staged output stream.
 - `../worker/wincom_api_windows.go`: Win32/COM primitives, GUID/PROPVARIANT,
-  BSTR and version-resource helpers.
-- `../worker/wincom_manifest_windows.go`: startup pin and manifest validation.
-- `../worker/wincom_windows_test.go`: layout, 15 tamper cases, read backend
-  parity/prompt/cancel/refcounts/fail-closed tests.
-- `../scripts/fetch-windows-core.sh`, `write-windows-manifest.mjs`,
-  `test-windows-wine.sh`: fetch, manifest and private-Wine verification.
+  BSTR, version-resource and filetime helpers.
+- `../worker/wincom_manifest_windows.go`: startup pin and adapter-mode
+  validation.
+- `../worker/wincom_windows_test.go`: read backend parity/prompt/cancel/refcounts
+  and read-only fail-closed tests.
+- `../worker/wincom_e2e_windows_test.go`: direct and real worker-protocol
+  approved write, creation, secret, cancel/kill, negative map/handle, parser
+  no-echo and write-manifest tests.
+- `../scripts/write-windows-manifest.mjs`, `../scripts/fetch-windows-core.sh`,
+  `../scripts/test-windows-wine.sh`: manifest generation with adapter modes,
+  fetch and private-Wine verification.

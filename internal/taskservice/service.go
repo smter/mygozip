@@ -1183,6 +1183,10 @@ func cloneOperationPlan(plan archive.OperationPlan) archive.OperationPlan {
 		hash := plan.Hash.Clone()
 		out.Hash = &hash
 	}
+	if plan.Update != nil {
+		update := plan.Update.Clone()
+		out.Update = &update
+	}
 	out.Warnings = append([]archive.Warning(nil), plan.Warnings...)
 	return out
 }

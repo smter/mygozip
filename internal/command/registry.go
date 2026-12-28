@@ -546,7 +546,9 @@ func requestFor(id ID, params Params) (*archive.Request, archive.Operation) {
 		return &archive.Request{Operation: archive.OperationCreate, Format: archive.FormatZip}, archive.OperationCreate
 	case IDArchiveCreateAndShare:
 		return &archive.Request{Operation: archive.OperationCreate}, archive.OperationCreate
-	case IDArchiveModifyAdd, IDArchiveModifyDelete, IDArchiveModifyRename, IDArchiveModifyCopy, IDArchiveModifyMove, IDArchiveModifyComment:
+	case IDArchiveModifyAdd:
+		return &archive.Request{Operation: archive.OperationModify, Update: &archive.UpdateRequest{Mode: params.UpdateMode}}, archive.OperationModify
+	case IDArchiveModifyDelete, IDArchiveModifyRename, IDArchiveModifyCopy, IDArchiveModifyMove, IDArchiveModifyComment:
 		return &archive.Request{Operation: archive.OperationModify}, archive.OperationModify
 	}
 	return nil, ""

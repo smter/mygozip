@@ -91,6 +91,7 @@ const (
 	frameProgress
 	frameItemFailure
 	frameInspectPage
+	frameItemMetadataPage
 )
 
 type inboundFrame struct {
@@ -102,6 +103,7 @@ type inboundFrame struct {
 	progress  *progressWire
 	failure   *itemFailureWire
 	page      *inspectPageWire
+	metaPage  *itemMetadataPageWire
 }
 
 type limitsWire struct {
@@ -118,17 +120,19 @@ type helloAckWire struct {
 }
 
 type doneWire struct {
-	Type         string            `json:"type"`
-	ID           *uint64           `json:"id"`
-	Status       *string           `json:"status"`
-	Message      string            `json:"message"`
-	FileCount    *uint64           `json:"fileCount"`
-	FolderCount  *uint64           `json:"folderCount"`
-	FailureCount *uint64           `json:"failureCount"`
-	Archive      *archiveWire      `json:"archive"`
-	Capabilities *RawCapabilities  `json:"capabilities"`
-	Hashes       []hashFileWire    `json:"hashes"`
-	HashFailures []hashFailureWire `json:"hashFailures"`
+	Type          string               `json:"type"`
+	ID            *uint64              `json:"id"`
+	Status        *string              `json:"status"`
+	Message       string               `json:"message"`
+	FileCount     *uint64              `json:"fileCount"`
+	FolderCount   *uint64              `json:"folderCount"`
+	FailureCount  *uint64              `json:"failureCount"`
+	Archive       *archiveWire         `json:"archive"`
+	Capabilities  *RawCapabilities     `json:"capabilities"`
+	Hashes        []hashFileWire       `json:"hashes"`
+	HashFailures  []hashFailureWire    `json:"hashFailures"`
+	UpdateReceipt *updateReceiptWire   `json:"updateReceipt"`
+	Metadata      *metadataSummaryWire `json:"metadata"`
 }
 
 type errorWire struct {
@@ -199,13 +203,14 @@ func validRawStatus(s RawStatus) bool {
 }
 
 var frameFields = map[string]map[string]bool{
-	"helloAck":    {"type": true, "protocol": true, "abiVersion": true, "manifest": true, "capabilities": true, "limits": true},
-	"done":        {"type": true, "id": true, "status": true, "message": true, "fileCount": true, "folderCount": true, "failureCount": true, "archive": true, "capabilities": true, "hashes": true, "hashFailures": true},
-	"error":       {"type": true, "id": true, "code": true, "message": true},
-	"prompt":      {"type": true, "id": true, "promptId": true, "kind": true, "message": true},
-	"progress":    {"type": true, "id": true, "completed": true, "total": true, "path": true},
-	"itemFailure": {"type": true, "id": true, "path": true, "message": true},
-	"inspectPage": {"type": true, "id": true, "seq": true, "count": true, "terminal": true, "items": true},
+	"helloAck":         {"type": true, "protocol": true, "abiVersion": true, "manifest": true, "capabilities": true, "limits": true},
+	"done":             {"type": true, "id": true, "status": true, "message": true, "fileCount": true, "folderCount": true, "failureCount": true, "archive": true, "capabilities": true, "hashes": true, "hashFailures": true, "updateReceipt": true, "metadata": true},
+	"error":            {"type": true, "id": true, "code": true, "message": true},
+	"prompt":           {"type": true, "id": true, "promptId": true, "kind": true, "message": true},
+	"progress":         {"type": true, "id": true, "completed": true, "total": true, "path": true},
+	"itemFailure":      {"type": true, "id": true, "path": true, "message": true},
+	"inspectPage":      {"type": true, "id": true, "seq": true, "count": true, "terminal": true, "items": true},
+	"itemMetadataPage": {"type": true, "id": true, "seq": true, "count": true, "total": true, "terminal": true, "items": true},
 }
 
 // decodeFrame validates one worker frame without echoing rejected types,
@@ -319,6 +324,19 @@ func decodeFrame(payload []byte) (*inboundFrame, *Error) {
 			return bad("inspectPage frame is missing its items array")
 		}
 		return &inboundFrame{kind: frameInspectPage, page: w}, nil
+	case "itemMetadataPage":
+		w := &itemMetadataPageWire{}
+		if e := strict(w); e != nil {
+			return nil, e
+		}
+		if w.ID == nil || *w.ID == 0 || w.Seq == nil || w.Count == nil || *w.Count < 0 || w.Total == nil || w.Terminal == nil {
+			return bad("itemMetadataPage frame is missing a required field")
+		}
+		rawItems, ok := raw["items"]
+		if !ok || len(bytes.TrimSpace(rawItems)) == 0 || bytes.TrimSpace(rawItems)[0] != '[' {
+			return bad("itemMetadataPage frame is missing its items array")
+		}
+		return &inboundFrame{kind: frameItemMetadataPage, metaPage: w}, nil
 	}
 	return bad("frame type is not supported by protocol 1")
 }

@@ -1228,7 +1228,7 @@ func TestEngineCreatePlanInvalidAndCredentials(t *testing.T) {
 		{"unknown format", archive.Request{Operation: archive.OperationCreate, Inputs: []string{inDir}, TargetDir: out, Format: archive.Format("bogus")}, CodeUnsupported},
 		{"read-only rar", archive.Request{Operation: archive.OperationCreate, Inputs: []string{inDir}, TargetDir: out, Format: archive.FormatRar}, CodeUnsupported},
 		{"hash unsupported", archive.Request{Operation: archive.OperationHash, Archive: &ref}, CodeUnsupported},
-		{"modify unsupported", archive.Request{Operation: archive.OperationModify, Archive: &ref}, CodeUnsupported},
+		{"modify without update request", archive.Request{Operation: archive.OperationModify, Archive: &ref}, CodeInvalidRequest},
 		{"unknown overwrite", archive.Request{Operation: archive.OperationCreate, Inputs: []string{inDir}, TargetDir: out, Overwrite: archive.OverwritePolicy("bogus")}, CodeInvalidRequest},
 		{"store with parameter", archive.Request{Operation: archive.OperationCreate, Inputs: []string{inDir}, TargetDir: out, Format: archive.Format7z, Level: plannerLevel(t, archive.LevelStore), CustomParameters: []archive.Property{{Key: "d", Value: "1m"}}}, CodeInvalidRequest},
 		{"credential password key", archive.Request{Operation: archive.OperationCreate, Inputs: []string{inDir}, TargetDir: out, CustomParameters: []archive.Property{{Key: "password", Value: secret}}}, CodeInvalidRequest},

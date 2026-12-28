@@ -101,12 +101,13 @@ type exchange struct {
 	allowPrompts bool
 	notify       chan struct{}
 
-	mu       sync.Mutex
-	prompts  []promptEvent
-	failures []ItemFailure
-	progress *Progress
-	term     *terminal
-	pages    *inspectPages
+	mu        sync.Mutex
+	prompts   []promptEvent
+	failures  []ItemFailure
+	progress  *Progress
+	term      *terminal
+	pages     *inspectPages
+	metaPages *updateMetadataPages
 	// quota is set by the resident reader when an incremental inspect listing
 	// meter refuses an entry. The request keeps consuming frames until its
 	// terminal result (or the cancel grace kills the worker), but roundTrip
@@ -213,10 +214,11 @@ func (e *exchange) quotaError() *Error {
 }
 
 type roundResult struct {
-	term     *terminal
-	failures []ItemFailure
-	answered bool
-	pages    *inspectPages
+	term      *terminal
+	failures  []ItemFailure
+	answered  bool
+	pages     *inspectPages
+	metaPages *updateMetadataPages
 }
 
 // boundedBuffer keeps a bounded, consumer-safe tail of worker stderr. The
@@ -310,7 +312,11 @@ type Client struct {
 	// fixed after Hello. It is required before any staged write request may
 	// carry a limits field; inspectPaged or updateToStage never imply it.
 	stageLimits bool
-	nextSeq     uint64
+	// updateToStage and itemMetadata come from the verified protocolFeatures.
+	// Old workers that do not advertise them are never sent those requests.
+	updateToStage bool
+	itemMetadata  bool
+	nextSeq       uint64
 
 	closeOnce   sync.Once
 	closed      atomic.Bool
@@ -587,7 +593,7 @@ func (c *Client) roundTrip(ctx context.Context, kind string, id uint64, allowPro
 			if cancelRequested {
 				return nil, c.cancelOutcome(cancelKind, kind, path, t, false)
 			}
-			return &roundResult{term: t, failures: ex.failureSnapshot(), answered: ex.answered.Load(), pages: ex.pages}, nil
+			return &roundResult{term: t, failures: ex.failureSnapshot(), answered: ex.answered.Load(), pages: ex.pages, metaPages: ex.metaPages}, nil
 		}
 		if abort != nil || cancelRequested {
 			if kind == "hello" {
@@ -776,6 +782,23 @@ func (c *Client) route(fr *inboundFrame) {
 			c.protocolFailure(ex.kind, ex.path, "worker done frame does not match the active request")
 			return
 		}
+		status := RawStatus(*fr.done.Status)
+		if fr.done.UpdateReceipt != nil && ex.kind != "updateToStage" {
+			c.protocolFailure(ex.kind, ex.path, "worker sent an update receipt on a non-update request")
+			return
+		}
+		if fr.done.Metadata != nil && ex.kind != "itemMetadata" {
+			c.protocolFailure(ex.kind, ex.path, "worker sent item metadata on a non-metadata request")
+			return
+		}
+		if ex.kind == "updateToStage" && ((status == RawOK) != (fr.done.UpdateReceipt != nil)) {
+			c.protocolFailure(ex.kind, ex.path, "worker update receipt is inconsistent with the done status")
+			return
+		}
+		if ex.kind == "itemMetadata" && ((status == RawOK) != (fr.done.Metadata != nil)) {
+			c.protocolFailure(ex.kind, ex.path, "worker metadata summary is inconsistent with the done status")
+			return
+		}
 		ex.finish(&terminal{kind: termDone, done: fr.done})
 	case frameWorkerError:
 		if fr.workerErr.ID != nil && *fr.workerErr.ID != 0 && *fr.workerErr.ID != ex.id {
@@ -788,11 +811,18 @@ func (c *Client) route(fr *inboundFrame) {
 			c.protocolFailure(ex.kind, ex.path, "worker sent an unexpected prompt")
 			return
 		}
-		if *fr.prompt.Kind != "password" {
+		kind := *fr.prompt.Kind
+		allowed := false
+		if ex.kind == "updateToStage" {
+			allowed = kind == updateSourcePasswordPrompt || kind == updateNewPasswordPrompt
+		} else {
+			allowed = kind == "password"
+		}
+		if !allowed {
 			c.protocolFailure(ex.kind, ex.path, "worker requested an unsupported prompt kind")
 			return
 		}
-		ex.addPrompt(promptEvent{promptID: *fr.prompt.PromptID, prompt: Prompt{Kind: *fr.prompt.Kind, Message: fr.prompt.Message}})
+		ex.addPrompt(promptEvent{promptID: *fr.prompt.PromptID, prompt: Prompt{Kind: kind, Message: fr.prompt.Message}})
 	case frameProgress:
 		if *fr.progress.ID != ex.id {
 			c.protocolFailure(ex.kind, ex.path, "worker progress frame does not match the active request")
@@ -809,6 +839,23 @@ func (c *Client) route(fr *inboundFrame) {
 			return
 		}
 		ex.addFailure(ItemFailure{Path: fr.failure.Path, Message: fr.failure.Message})
+	case frameItemMetadataPage:
+		if ex.kind != "itemMetadata" || ex.metaPages == nil {
+			c.protocolFailure(ex.kind, ex.path, "worker sent a metadata page outside a metadata request")
+			return
+		}
+		if fr.metaPage.ID == nil || *fr.metaPage.ID != ex.id {
+			c.protocolFailure(ex.kind, ex.path, "worker metadata page does not match the active request")
+			return
+		}
+		if err := ex.metaPages.add(fr.metaPage); err != nil {
+			if errors.Is(err, errUpdateMetadataQuota) {
+				ex.setQuota(quotaErrorFromBudget(ex.kind, ex.path, ex.metaPages.quota))
+				return
+			}
+			c.protocolFailure(ex.kind, ex.path, err.Error())
+			return
+		}
 	case frameInspectPage:
 		if ex.kind != "inspect" || ex.pages == nil {
 			c.protocolFailure(ex.kind, ex.path, "worker sent an inspect page outside a paged inspect request")
@@ -958,6 +1005,10 @@ func (c *Client) workerFrameError(w *errorWire, stage, path string) *Error {
 	switch code {
 	case "invalidRequest":
 		e.Code = CodeInvalidRequest
+	case "sourceChanged":
+		e.Code = CodeSourceChanged
+	case "inputChanged":
+		e.Code = CodePlanStale
 	case "unsupported":
 		e.Code = CodeUnsupported
 	case "invalidApprovedMap":
@@ -1612,6 +1663,8 @@ func (c *Client) validateHandshake(ack *helloAckWire) (EngineManifest, *Error) {
 	}
 	c.inspectPaged = supportsInspectPaged(m.ProtocolFeatures)
 	c.stageLimits = supportsStageLimitsFeature(m.ProtocolFeatures)
+	c.updateToStage = supportsUpdateToStageFeature(m.ProtocolFeatures)
+	c.itemMetadata = supportsItemMetadataFeature(m.ProtocolFeatures)
 	return EngineManifest{
 		Protocol:   *ack.Protocol,
 		ABIVersion: *ack.ABIVersion,

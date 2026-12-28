@@ -1055,7 +1055,11 @@ type OperationPlan struct {
 	// Hash is the typed hashing selection. It is required for a hash plan that
 	// hashes keyed inputs and absent for every other operation; an old
 	// archive-source-only hash plan remains valid without it.
-	Hash      *HashOptions    `json:"hash,omitempty"`
+	Hash *HashOptions `json:"hash,omitempty"`
+	// Update is the frozen archive-internal update specification. Plan always
+	// emits it for Modify; an old placeholder Modify plan without it stays
+	// structurally valid for compatibility, while Engine.Run rejects it.
+	Update    *UpdateSpec     `json:"update,omitempty"`
 	Overwrite OverwritePolicy `json:"overwrite"`
 	Warnings  []Warning       `json:"warnings,omitempty"`
 }
@@ -1118,6 +1122,17 @@ func (p OperationPlan) Validate() error {
 	if p.Operation != OperationHash && p.Hash != nil {
 		return fmt.Errorf("%w: %s plan must not carry hash options", ErrInvalid, p.Operation)
 	}
+	if p.Update != nil {
+		if p.Operation != OperationModify {
+			return fmt.Errorf("%w: update specification applies only to modify plans", ErrInvalid)
+		}
+		if err := p.Update.Validate(); err != nil {
+			return err
+		}
+		if p.Target.Root == "" || p.Target.Name == "" {
+			return fmt.Errorf("%w: modify plan needs an in-place target root and archive name", ErrInvalid)
+		}
+	}
 	if p.Parameters != nil {
 		if err := p.Parameters.Validate(); err != nil {
 			return err
@@ -1147,6 +1162,9 @@ func (p OperationPlan) ValidateAgainst(c Capabilities) error {
 	}
 	if p.Operation == OperationHash && p.Hash != nil {
 		return validateHashAgainst(*p.Hash, c)
+	}
+	if p.Operation == OperationModify && p.Update != nil && p.Format != Format7z && p.Format != FormatZip {
+		return fmt.Errorf("%w: archive modification is only available for 7z and ZIP in this build", ErrUnsupported)
 	}
 	fc, ok := c.Format(p.Format)
 	if !ok {
@@ -1219,6 +1237,9 @@ type Request struct {
 	// Hash is the typed hashing selection for OperationHash. It never carries
 	// raw engine properties, credentials or a default algorithm.
 	Hash *HashOptions `json:"hash,omitempty"`
+	// Update is the archive-internal update intent. It is required for
+	// OperationModify, carries no credential and is validated by Plan.
+	Update *UpdateRequest `json:"update,omitempty"`
 	// ExpectedTargetIdentity repeats the Target.ExistingIdentity of the plan
 	// the user reviewed. It is required for OperationHash checksum-file
 	// generation with OverwriteReplace when an existing regular target is

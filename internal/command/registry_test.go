@@ -531,12 +531,18 @@ func TestModifyAndRarReadOnly(t *testing.T) {
 	if inv.Operation != archive.OperationModify || inv.Request == nil || inv.Params.UpdateMode != archive.UpdateAddAndReplace {
 		t.Fatalf("modify.add = %+v params=%+v", inv, inv.Params)
 	}
+	if inv.Request.Update == nil || inv.Request.Update.Mode != archive.UpdateAddAndReplace {
+		t.Fatalf("modify.add request update = %+v, want mode %q", inv.Request.Update, archive.UpdateAddAndReplace)
+	}
 	ctx := seven
 	ctx.Params.UpdateMode = archive.UpdateSynchronize
 	inv = cmdResolve(t, command.IDArchiveModifyAdd, ctx)
 	cmdWantAvailable(t, inv)
 	if inv.Params.UpdateMode != archive.UpdateSynchronize {
 		t.Errorf("update mode = %q", inv.Params.UpdateMode)
+	}
+	if inv.Request == nil || inv.Request.Update == nil || inv.Request.Update.Mode != archive.UpdateSynchronize {
+		t.Fatalf("modify.add synchronize request update = %+v, want mode %q", inv.Request, archive.UpdateSynchronize)
 	}
 	emptyView := command.Context{Platform: archive.PlatformMacOS, Gates: allGates, Capabilities: caps, Selection: cmdArchiveView(archive.Format7z, 0)}
 	cmdWantAvailable(t, cmdResolve(t, command.IDArchiveModifyAdd, emptyView))

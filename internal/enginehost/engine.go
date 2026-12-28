@@ -43,6 +43,7 @@ type planState struct {
 	listing *IndexedListing
 	guard   guardResult
 	fp      *fingerprintData
+	update  *updatePlanState
 }
 
 // Engine implements archive.Engine over one started worker Client and the

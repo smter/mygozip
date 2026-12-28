@@ -238,6 +238,46 @@ func TestSubmittedModifyPlanIsolatedFromCallerMutations(t *testing.T) {
 	}
 }
 
+func TestCloneOperationPlanDeepCopiesUpdate(t *testing.T) {
+	plan := archive.OperationPlan{
+		Operation: archive.OperationModify,
+		Update: &archive.UpdateSpec{
+			Mode:               archive.UpdateAddAndReplace,
+			Inputs:             []archive.UpdateInput{{Source: "/abs/a.txt", Path: "a.txt"}},
+			DeleteIndices:      []uint32{1},
+			Renames:            []archive.UpdateRename{{Index: 2, Path: "renamed.txt"}},
+			Comments:           []archive.UpdateComment{{Index: 3, Comment: "note"}},
+			SourceSHA256:       strings.Repeat("a", 64),
+			SourceSize:         10,
+			SourceMTimeNano:    11,
+			TargetIdentity:     "v1:0000000000000001:00000000000000000000000000000002",
+			TargetRootIdentity: "v1:0000000000000001:00000000000000000000000000000003",
+			SourceEncrypted:    true,
+		},
+	}
+	clone := cloneOperationPlan(plan)
+	if clone.Update == nil || clone.Update == plan.Update {
+		t.Fatalf("clone did not copy Update pointer: %+v", clone.Update)
+	}
+	if clone.Update.Mode != plan.Update.Mode || clone.Update.SourceSHA256 != plan.Update.SourceSHA256 ||
+		clone.Update.SourceSize != plan.Update.SourceSize || clone.Update.SourceMTimeNano != plan.Update.SourceMTimeNano ||
+		clone.Update.TargetIdentity != plan.Update.TargetIdentity || clone.Update.TargetRootIdentity != plan.Update.TargetRootIdentity ||
+		clone.Update.SourceEncrypted != plan.Update.SourceEncrypted {
+		t.Fatalf("clone changed scalar Update fields: %+v", clone.Update)
+	}
+	clone.Update.Mode = archive.UpdateSynchronize
+	clone.Update.Inputs[0].Source = "/tampered/input"
+	clone.Update.DeleteIndices[0] = 99
+	clone.Update.Renames[0].Path = "tampered.txt"
+	clone.Update.Comments[0].Comment = "tampered"
+	clone.Update.SourceSHA256 = strings.Repeat("b", 64)
+	if plan.Update.Mode != archive.UpdateAddAndReplace || plan.Update.Inputs[0].Source != "/abs/a.txt" ||
+		plan.Update.DeleteIndices[0] != 1 || plan.Update.Renames[0].Path != "renamed.txt" ||
+		plan.Update.Comments[0].Comment != "note" || plan.Update.SourceSHA256 != strings.Repeat("a", 64) {
+		t.Fatalf("mutating clone changed original Update: %+v", plan.Update)
+	}
+}
+
 func TestSubmittedHashPlanIsolatedFromCallerMutations(t *testing.T) {
 	root := t.TempDir()
 	input := filepath.Join(root, "hash-input.bin")

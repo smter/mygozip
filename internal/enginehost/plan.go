@@ -275,10 +275,7 @@ func (e *Engine) Plan(ctx context.Context, req archive.Request) (archive.Operati
 		}
 		return e.planHash(ctx, req, overwrite)
 	case archive.OperationModify:
-		return archive.OperationPlan{}, &Error{
-			Code: CodeUnsupported, Stage: "plan", ExitCode: -1,
-			Message: fmt.Sprintf("%s planning is not available in this build: the request model has no hash algorithm or update-mode field and no engine bridge exists", req.Operation),
-		}
+		return e.planUpdate(ctx, req, overwrite)
 	}
 	return archive.OperationPlan{}, invalidPlan("operation is required")
 }

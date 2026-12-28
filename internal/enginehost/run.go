@@ -45,6 +45,10 @@ func (e *Engine) Run(ctx context.Context, plan archive.OperationPlan, opts archi
 		if err := plan.ValidateAgainst(e.writeCaps); err != nil {
 			return archive.RunResult{}, archivePlanError("run", plan.Target.Root, err)
 		}
+	case archive.OperationModify:
+		if err := plan.ValidateAgainst(e.writeCaps); err != nil {
+			return archive.RunResult{}, archivePlanError("run", plan.Target.Root, err)
+		}
 	default:
 		return archive.RunResult{}, &Error{Code: CodeUnsupported, Stage: "run", Path: path, Message: fmt.Sprintf("operation %q is not available in this build", plan.Operation), ExitCode: -1}
 	}
@@ -76,6 +80,14 @@ func (e *Engine) Run(ctx context.Context, plan archive.OperationPlan, opts archi
 			return archive.RunResult{}, unsupportedRun("hashing", plan)
 		}
 		return e.runHash(ctx, plan, opts)
+	case archive.OperationModify:
+		if !e.gates.Verified(archive.GateModify) {
+			return archive.RunResult{}, unsupportedRun("archive modification", plan)
+		}
+		if !e.stageLimits {
+			return archive.RunResult{}, stageLimitsUnsupported("run", runFeaturePath(plan))
+		}
+		return e.runUpdate(ctx, plan, opts)
 	}
 	return archive.RunResult{}, &Error{Code: CodeUnsupported, Stage: "run", Path: path, Message: "operation is not available in this build", ExitCode: -1}
 }

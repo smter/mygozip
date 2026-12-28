@@ -94,6 +94,104 @@ func (b runBudget) Create(inputBytes int64) (resourcebudget.CreateCeilings, erro
 	return resourcebudget.DeriveCreate(b.policy.MaxRunBytes, b.policy.PerFileBytes, inputBytes)
 }
 
+// UpdateCeilings is the fixed split of one archive-update run ceiling. The old
+// source snapshot stays alive through the complete new-archive verification:
+//
+//	old decode:       O + D_old        <= R  (OldDecode total R-O)
+//	worker update:    O + A            <= R
+//	new verify:       O + 2*A + D_new  <= R  (NewSnapshot A, NewDecode R-O-2A)
+//
+// Therefore A = (R-O-V)/2 (reserving one byte for the new decode when V=0 so
+// every issued stage limit stays positive) and NewDecode = R-O-2A, where V is
+// the conservative new-content bound Retained+Inputs. The source snapshot is
+// never silently released before new verification; every private root must
+// report a successful cleanup before the next stage relies on that space.
+type UpdateCeilings struct {
+	SourceBytes        int64
+	RetainedBytes      int64
+	InputBytes         int64
+	VerifyBytes        int64
+	Main               StageLimits
+	OldDecode          StageLimits
+	NewSnapshot        StageLimits
+	NewDecode          StageLimits
+	OldDecodePeakBytes int64
+	VerifyPeakBytes    int64
+	MaxPeakBytes       int64
+}
+
+// Update derives the update stage shares from the old archive size O (the
+// private source snapshot), the retained old regular-file bytes Dold and the
+// new regular-file input bytes I. V=Dold+I bounds the content decode. The old
+// snapshot is present during the whole new verify, so newDecode is
+// R-O-2A (never R-2A). Every returned peak is <= R. Any private input
+// snapshot or native internal spool that remains during the worker must be
+// passed as extra bytes by a later caller (reserved for the advanced task);
+// this helper covers the 123-Main lifecycle where inputs are hashed without a
+// private copy.
+func (b runBudget) Update(oldSize, retainedBytes, inputBytes int64) (UpdateCeilings, error) {
+	r := b.policy.MaxRunBytes
+	if oldSize <= 0 || retainedBytes < 0 || inputBytes < 0 {
+		return UpdateCeilings{}, fmt.Errorf("%w: update byte inputs are invalid", resourcebudget.ErrInvalid)
+	}
+	v, verr := resourcebudget.SumInputBytes([]int64{retainedBytes, inputBytes})
+	if verr != nil {
+		return UpdateCeilings{}, verr
+	}
+	over := func(value int64) error {
+		return &resourcebudget.BudgetError{Kind: resourcebudget.LimitRunBytes, Limit: r, Value: value}
+	}
+	if oldSize >= r {
+		return UpdateCeilings{}, over(oldSize)
+	}
+	if retainedBytes > r-oldSize {
+		return UpdateCeilings{}, over(oldSize + retainedBytes)
+	}
+	if v > r-oldSize {
+		return UpdateCeilings{}, over(oldSize + v)
+	}
+	// The main stage and the new-decode stage must both have a positive
+	// limit. V=0 (only directories/links remain) would leave NewDecode at
+	// zero when R-O is even, so reserve one logical byte for that stage. This
+	// only tightens A (A <= floor((R-O-V)/2) still holds) and keeps every
+	// issued StageLimits valid. The whole window O+2A+max(V,1) must fit.
+	vFloor := v
+	if vFloor < 1 {
+		vFloor = 1
+	}
+	if r-oldSize-vFloor < 2 {
+		return UpdateCeilings{}, over(oldSize + vFloor + 2)
+	}
+	a := (r - oldSize - vFloor) / 2
+	if a > r-oldSize {
+		a = r - oldSize
+	}
+	if a <= 0 {
+		return UpdateCeilings{}, over(oldSize + vFloor + 2)
+	}
+	oldDecodeTotal := r - oldSize
+	newDecodeTotal := r - oldSize - 2*a
+	oldPeak := oldSize + retainedBytes
+	verifyPeak := oldSize + 2*a + v
+	workerPeak := oldSize + a
+	maxPeak := oldPeak
+	if verifyPeak > maxPeak {
+		maxPeak = verifyPeak
+	}
+	if workerPeak > maxPeak {
+		maxPeak = workerPeak
+	}
+	if maxPeak > r || newDecodeTotal < v || newDecodeTotal < 1 || oldDecodeTotal <= 0 || a <= 0 {
+		return UpdateCeilings{}, fmt.Errorf("%w: update ceiling arithmetic exceeded the run ceiling", resourcebudget.ErrInvalid)
+	}
+	return UpdateCeilings{
+		SourceBytes: oldSize, RetainedBytes: retainedBytes, InputBytes: inputBytes, VerifyBytes: v,
+		Main: b.Stage(a), OldDecode: b.Stage(oldDecodeTotal),
+		NewSnapshot: StageLimits{TotalBytes: a}, NewDecode: b.Stage(newDecodeTotal),
+		OldDecodePeakBytes: oldPeak, VerifyPeakBytes: verifyPeak, MaxPeakBytes: maxPeak,
+	}, nil
+}
+
 // Stage returns the Limits for one already-derived stage share of the run
 // ceiling. totalBytes must be positive; per-file zero stays zero and a
 // positive policy cap is clamped to the stage share. It is generic so a later

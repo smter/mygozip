@@ -113,11 +113,24 @@ MYGOZIP_APP_GROUP='<real app group from the signing/config owner>' \
   native/shell/macos/build-macos-shell.sh
 ```
 
-`MYGOZIP_VERSION` may override the version (default `0.1.0`).
-Outputs default to `tmp/macos-finder-extension/build[-fixture]/`; `--out`
-must stay under `tmp/macos-finder-extension/` and is realpath-checked, so a
-symlink or `..` cannot redirect it. The build never touches an installed app,
-the release `dist/` bundle, or any dd9 bundle.
+`MYGOZIP_VERSION` may override the version (default `0.1.0`). `python3`
+(standard library only) is required by the shared output-directory guard;
+the materials generator already required it.
+Outputs default to `tmp/macos-finder-extension/build[-fixture]/`. `--out` must
+stay lexically under `tmp/macos-finder-extension/`: `.`/`..` segments, double
+slashes, the tmp root itself and paths outside it are rejected before any
+filesystem access. The lexical check is **not** symlink protection. The
+remaining relative path is then walked and created one component at a time
+from the physical repository root with `openat(2)` `O_NOFOLLOW | O_DIRECTORY`
+and `mkdirat(2)` (an embedded `python3` helper in `shell-common.sh`). Any
+existing symlink in `tmp`, `tmp/macos-finder-extension` or a component below
+it is refused before anything is created through it: a refusal creates or
+writes nothing at the symlink target and, for a symlink component, nothing at
+all. Validation and creation use directory descriptors, so no symlink is
+followed while the output directory is resolved. Later build/material writes
+use the returned physical path, so this guard does not defend against a
+same-user process racing that path after the resolver returns. The build never
+touches an installed app, the release `dist/` bundle, or any dd9 bundle.
 
 Each architecture is compiled with
 `-parse-as-library -target <arch>-apple-macos13.0 -module-name MyGoZipFinder`
@@ -182,6 +195,17 @@ The full run covers:
 - Fail-closed negative checks: missing/placeholder/fixture App Group refused;
   output outside `tmp/macos-finder-extension/` refused before creation; missing
   generated artifacts refused; placeholder leftover refused.
+- Output-path safety checks (`tests/output-path-negative.sh`): lexical escapes
+  (`.`/`..`, double slash, tmp root/repo path, absolute outside) and symlink
+  components (leaf, parent, multi-level parent, dangling, file, internal)
+  below the tmp root are refused with exit 2 by both entry scripts; a
+  symlinked `tmp` base or `tmp/macos-finder-extension` root is refused in a
+  private copy of the scripts. Read-only metadata snapshots of the private
+  fixtures and symlink targets are identical before and after every
+  rejection, so the proof is zero changes in the targets, not merely "no
+  output directory"; valid nested outputs under a real sandbox root are still
+  accepted. Fixtures live only in a private `mktemp` directory and under
+  `tmp/macos-finder-extension/`.
 - Static audits: no registration/system-setting commands or UserDefaults
   writes in production sources/scripts, no network/keychain APIs, no private
   fixture reference in production build/sources, no real home or system log

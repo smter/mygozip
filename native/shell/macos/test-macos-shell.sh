@@ -213,6 +213,12 @@ fi
 cat "$NEG_DIR/build-dotdot.txt"
 
 # ---------------------------------------------------------------------------
+step "Output-path guard: symlink components/roots, lexical escapes, metadata snapshots"
+if ! bash "$MACOS_DIR/tests/output-path-negative.sh" 2>&1 | tee "$LOG_DIR/output-path-negative.txt"; then
+    fail_test "output-path negative checks reported failures"
+fi
+
+# ---------------------------------------------------------------------------
 step "Companion material generation (fixture mode) and fail-closed checks"
 if env -u MYGOZIP_APP_GROUP -u MYGOZIP_APPEX_PATH "$MATERIALS_SCRIPT" --out "tmp/macos-finder-extension/test-run/negative/material-missing" > "$NEG_DIR/material-missing-group.txt" 2>&1; then
     fail_test "production material generation without MYGOZIP_APP_GROUP unexpectedly succeeded"

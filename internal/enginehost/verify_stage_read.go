@@ -228,6 +228,19 @@ func digestStagedFile(ctx context.Context, stage *safefs.Stage, rel safefs.Relat
 	return digest, nil
 }
 
+// snapshotCloseHook is nil in production. Tests replace it to inject a Close
+// failure for the private snapshot file; a hook must still close the file so
+// the test does not leak descriptors. A Close failure never counts as proof
+// that snapshot cleanup completed.
+var snapshotCloseHook func(*os.File) error
+
+func closeSnapshotFile(f *os.File) error {
+	if snapshotCloseHook != nil {
+		return snapshotCloseHook(f)
+	}
+	return f.Close()
+}
+
 // snapshotStagedArchive copies one staged archive through Stage.OpenRead into a
 // private 0700 temp snapshot file for the fresh reader client. It never exposes
 // the staging path or handle; the returned cleanup removes the snapshot. The
@@ -266,8 +279,12 @@ func snapshotStagedArchive(ctx context.Context, stage *safefs.Stage, rel safefs.
 	buf := make([]byte, 64*1024)
 	var size int64
 	fail := func(msg string) (string, func() error, stagedDigest, error) {
-		_ = dst.Close()
+		closeErr := closeSnapshotFile(dst)
 		e := &Error{Code: CodeIO, Stage: "verify", Message: msg, ExitCode: -1}
+		if closeErr != nil {
+			e.CleanupIncomplete = true
+			e.Message = appendCleanupSuffix(e.Message, "; private verification snapshot close failed")
+		}
 		if rerr := cleanup(); rerr != nil {
 			e.CleanupIncomplete = true
 			e.Message = appendCleanupSuffix(e.Message, "; private verification snapshot cleanup failed")
@@ -276,16 +293,26 @@ func snapshotStagedArchive(ctx context.Context, stage *safefs.Stage, rel safefs.
 	}
 	for {
 		if err := ctx.Err(); err != nil {
-			_ = dst.Close()
-			_ = cleanup()
-			return "", noop, stagedDigest{}, err
+			closeErr := closeSnapshotFile(dst)
+			cleanupErr := cleanup()
+			outErr := error(err)
+			if cleanupErr != nil {
+				outErr = markCleanupIncomplete(outErr, "; private verification snapshot cleanup failed")
+			}
+			if closeErr != nil {
+				outErr = markCleanupIncomplete(outErr, "; private verification snapshot close failed")
+			}
+			return "", noop, stagedDigest{}, outErr
 		}
 		n, rerr := f.Read(buf)
 		if n > 0 {
 			if maxBytes > 0 && (int64(n) > maxBytes || size > maxBytes-int64(n)) {
 				value := size + int64(n)
-				_ = dst.Close()
+				closeErr := closeSnapshotFile(dst)
 				var qerr error = snapshotQuotaError(maxBytes, value)
+				if closeErr != nil {
+					qerr = markCleanupIncomplete(qerr, "; private verification snapshot close failed")
+				}
 				if cerr := cleanup(); cerr != nil {
 					qerr = markCleanupIncomplete(qerr, "; private verification snapshot cleanup failed")
 				}
@@ -305,10 +332,9 @@ func snapshotStagedArchive(ctx context.Context, stage *safefs.Stage, rel safefs.
 			return fail("can't read the staged archive for verification")
 		}
 	}
-	if err := dst.Close(); err != nil {
-		e := &Error{Code: CodeIO, Stage: "verify", Message: "can't close the private verification snapshot", ExitCode: -1}
+	if err := closeSnapshotFile(dst); err != nil {
+		e := &Error{Code: CodeIO, Stage: "verify", Message: "can't close the private verification snapshot", ExitCode: -1, CleanupIncomplete: true}
 		if rerr := cleanup(); rerr != nil {
-			e.CleanupIncomplete = true
 			e.Message = appendCleanupSuffix(e.Message, "; private verification snapshot cleanup failed")
 		}
 		return "", noop, stagedDigest{}, e

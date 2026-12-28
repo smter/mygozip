@@ -12,7 +12,8 @@ import (
 
 // Stage is an opaque handle to a private staging directory. A stage created
 // by [Root.Stage] can be committed and cleaned by that root. A stage created
-// by [StageFromInheritedHandle] can only be written to.
+// by [StageFromInheritedHandle] can be read and written through its handle,
+// but only the owning root can commit or clean it.
 type Stage struct {
 	mu      sync.RWMutex
 	root    *Root
@@ -24,11 +25,12 @@ type Stage struct {
 }
 
 // StageFromInheritedHandle duplicates fd, validates that it is a real
-// directory with expected identity, and returns a write-only stage owning the
-// duplicate. The caller keeps ownership of fd and may close it after this
-// call; on error fd is not taken over. On Windows, entries created through the
-// returned stage receive the private staging DACL even though the inherited
-// handle only carries the staging directory identity.
+// directory with expected identity, and returns a stage owning the duplicate;
+// commit and cleanup still require the owning root. The caller keeps ownership
+// of fd and may close it after this call; on error fd is not taken over. On
+// Windows, entries created through the returned stage receive the private
+// staging DACL even though the inherited handle only carries the staging
+// directory identity.
 func StageFromInheritedHandle(fd uintptr, expected FileIdentity) (*Stage, error) {
 	if expected.isZero() {
 		return nil, failf("open inherited stage", "", ErrInvalidIdentity, "expected identity is zero")

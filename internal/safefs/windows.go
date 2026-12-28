@@ -29,6 +29,18 @@ type winDir struct {
 	private bool
 }
 
+type winReadFile struct {
+	f    *os.File
+	size int64
+	id   FileIdentity
+}
+
+func (f *winReadFile) Read(p []byte) (int, error)                   { return f.f.Read(p) }
+func (f *winReadFile) Seek(offset int64, whence int) (int64, error) { return f.f.Seek(offset, whence) }
+func (f *winReadFile) Size() int64                                  { return f.size }
+func (f *winReadFile) Identity() FileIdentity                       { return f.id }
+func (f *winReadFile) close() error                                 { return f.f.Close() }
+
 type winAttrTagInfo struct {
 	FileAttributes uint32
 	ReparseTag     uint32
@@ -37,6 +49,16 @@ type winAttrTagInfo struct {
 type winFileIDInfo struct {
 	VolumeSerialNumber uint64
 	FileID             [16]byte
+}
+
+// winFileStandardInfo mirrors FILE_STANDARD_INFO. EndOfFile carries the byte
+// size returned by FileStandardInfo.
+type winFileStandardInfo struct {
+	AllocationSize int64
+	EndOfFile      int64
+	NumberOfLinks  uint32
+	DeletePending  byte
+	Directory      byte
 }
 
 type winRenameInfo struct {
@@ -113,6 +135,16 @@ func winFileID(h windows.Handle) (FileIdentity, error) {
 	id.Volume = info.VolumeSerialNumber
 	id.ID = info.FileID
 	return id, nil
+}
+
+func winFileSize(h windows.Handle) (int64, error) {
+	var info winFileStandardInfo
+	err := windows.GetFileInformationByHandleEx(h, uint32(windows.FileStandardInfo),
+		(*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)))
+	if err != nil {
+		return 0, err
+	}
+	return info.EndOfFile, nil
 }
 
 func winValidateDir(h windows.Handle) error {
@@ -321,22 +353,22 @@ func (d *winDir) createFile(name string, mode os.FileMode) (fileHandle, error) {
 }
 
 func (d *winDir) inspect(name string) (Existing, error) {
-	h, err := winOpenObject(d.h, name, windows.FILE_READ_ATTRIBUTES)
+	st, err := d.statEntry("inspect", name)
 	if err != nil {
 		return Existing{}, err
 	}
+	return Existing{Kind: st.Kind, Identity: st.Identity}, nil
+}
+
+// statEntry reads kind, size of a regular file, and identity of one entry
+// without following a reparse point.
+func (d *winDir) statEntry(op, name string) (stageStat, error) {
+	h, err := winOpenObject(d.h, name, windows.FILE_READ_ATTRIBUTES)
+	if err != nil {
+		return stageStat{}, err
+	}
 	attrs, aerr := winAttrTag(h)
 	id, ierr := winFileID(h)
-	cerr := windows.CloseHandle(h)
-	if aerr != nil {
-		return Existing{}, fail("inspect", name, nil, aerr)
-	}
-	if ierr != nil {
-		return Existing{}, fail("inspect", name, nil, ierr)
-	}
-	if cerr != nil {
-		return Existing{}, fail("inspect", name, nil, cerr)
-	}
 	kind := OutputFile
 	switch {
 	case attrs.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0:
@@ -344,7 +376,70 @@ func (d *winDir) inspect(name string) (Existing, error) {
 	case attrs.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0:
 		kind = OutputDir
 	}
-	return Existing{Kind: kind, Identity: id}, nil
+	var size int64
+	var serr error
+	if aerr == nil && ierr == nil && kind == OutputFile {
+		size, serr = winFileSize(h)
+	}
+	cerr := windows.CloseHandle(h)
+	if aerr != nil {
+		return stageStat{}, fail(op, name, nil, aerr)
+	}
+	if ierr != nil {
+		return stageStat{}, fail(op, name, nil, ierr)
+	}
+	if serr != nil {
+		return stageStat{}, fail(op, name, nil, serr)
+	}
+	if cerr != nil {
+		return stageStat{}, fail(op, name, nil, cerr)
+	}
+	out := stageStat{Kind: kind, Identity: id}
+	if kind == OutputFile {
+		out.Size = size
+	}
+	return out, nil
+}
+
+func (d *winDir) stat(name string) (stageStat, error) {
+	return d.statEntry("stat entry", name)
+}
+
+// openRead opens one regular entry for reading without following a reparse
+// point. FILE_NON_DIRECTORY_FILE refuses directories before data access, and
+// the attribute check refuses links, junctions, and other reparse points after
+// the root-relative open.
+func (d *winDir) openRead(name string) (readHandle, error) {
+	access := uint32(windows.FILE_GENERIC_READ | windows.SYNCHRONIZE)
+	h, err := ntOpen(d.h, name, access, windows.FILE_OPEN,
+		windows.FILE_NON_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT, nil)
+	if err != nil {
+		return nil, err
+	}
+	attrs, aerr := winAttrTag(h)
+	if aerr != nil {
+		windows.CloseHandle(h)
+		return nil, fail("open read", name, nil, aerr)
+	}
+	if attrs.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		windows.CloseHandle(h)
+		return nil, fail("open read", name, ErrPathChanged, errors.New("entry is a reparse point, not a regular file"))
+	}
+	if attrs.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		windows.CloseHandle(h)
+		return nil, fail("open read", name, ErrPathChanged, errors.New("entry is a directory, not a regular file"))
+	}
+	id, ierr := winFileID(h)
+	size, serr := winFileSize(h)
+	if ierr != nil {
+		windows.CloseHandle(h)
+		return nil, fail("open read", name, nil, ierr)
+	}
+	if serr != nil {
+		windows.CloseHandle(h)
+		return nil, fail("open read", name, nil, serr)
+	}
+	return &winReadFile{f: os.NewFile(uintptr(h), name), size: size, id: id}, nil
 }
 
 func (d *winDir) readLink(name string) (string, error) {

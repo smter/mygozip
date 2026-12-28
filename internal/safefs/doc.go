@@ -8,6 +8,8 @@
 // handle; [Root.Commit] validates the staged tree against an approved
 // [OutputMappingFile] list and moves each regular file or symlink into the
 // target tree with no path-string lookup between the check and the write.
+// A stage can also be read back through [Stage.Inspect], [Stage.Entries], and
+// [Stage.OpenRead] with the same no-follow, root-relative rules.
 //
 // # Security boundary
 //

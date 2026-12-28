@@ -17,6 +17,13 @@ type dirHandle interface {
 	// its opened handle.
 	createPrivateDir(name string) (dirHandle, error)
 	createFile(name string, mode os.FileMode) (fileHandle, error)
+	// openRead opens an existing regular file for reading without following a
+	// link. Directories, links, reparse points, and special files fail with
+	// ErrPathChanged and are never opened.
+	openRead(name string) (readHandle, error)
+	// stat reads the kind, size, and identity of one entry without following
+	// a link. Size is reported only for regular files.
+	stat(name string) (stageStat, error)
 	inspect(name string) (Existing, error)
 	readLink(name string) (string, error)
 	rename(srcName string, dst dirHandle, dstName string, replace bool) error
@@ -34,6 +41,24 @@ type fileHandle interface {
 	io.Seeker
 	Truncate(size int64) error
 	close() error
+}
+
+// readHandle is one staged file opened for reading. Size and Identity describe
+// the opened handle, not a later path lookup.
+type readHandle interface {
+	io.Reader
+	io.Seeker
+	Size() int64
+	Identity() FileIdentity
+	close() error
+}
+
+// stageStat is the no-follow metadata of one directory entry. Size is non-zero
+// only for a regular file.
+type stageStat struct {
+	Kind     OutputKind
+	Size     int64
+	Identity FileIdentity
 }
 
 type osFileHandle struct {

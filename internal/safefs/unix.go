@@ -17,6 +17,18 @@ type unixDir struct {
 	fd int
 }
 
+type unixReadFile struct {
+	f    *os.File
+	size int64
+	id   FileIdentity
+}
+
+func (f *unixReadFile) Read(p []byte) (int, error)                   { return f.f.Read(p) }
+func (f *unixReadFile) Seek(offset int64, whence int) (int64, error) { return f.f.Seek(offset, whence) }
+func (f *unixReadFile) Size() int64                                  { return f.size }
+func (f *unixReadFile) Identity() FileIdentity                       { return f.id }
+func (f *unixReadFile) close() error                                 { return f.f.Close() }
+
 func newUnixIdentity(st *unix.Stat_t) FileIdentity {
 	var id FileIdentity
 	id.Volume = uint64(st.Dev)
@@ -141,11 +153,21 @@ func (d *unixDir) createFile(name string, mode os.FileMode) (fileHandle, error) 
 }
 
 func (d *unixDir) inspect(name string) (Existing, error) {
+	st, err := d.statEntry("inspect", name)
+	if err != nil {
+		return Existing{}, err
+	}
+	return Existing{Kind: st.Kind, Identity: st.Identity}, nil
+}
+
+// statEntry reads kind, size, and identity of one entry without following a
+// link. Size is reported only for a regular file.
+func (d *unixDir) statEntry(op, name string) (stageStat, error) {
 	var st unix.Stat_t
 	if err := unix.Fstatat(d.fd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return Existing{}, unixPathErr("inspect", name, err)
+		return stageStat{}, unixPathErr(op, name, err)
 	}
-	var kind OutputKind
+	kind := OutputOther
 	switch uint32(st.Mode) & uint32(unix.S_IFMT) {
 	case uint32(unix.S_IFREG):
 		kind = OutputFile
@@ -153,10 +175,44 @@ func (d *unixDir) inspect(name string) (Existing, error) {
 		kind = OutputDir
 	case uint32(unix.S_IFLNK):
 		kind = OutputSymlink
-	default:
-		kind = OutputOther
 	}
-	return Existing{Kind: kind, Identity: newUnixIdentity(&st)}, nil
+	out := stageStat{Kind: kind, Identity: newUnixIdentity(&st)}
+	if kind == OutputFile {
+		out.Size = st.Size
+	}
+	return out, nil
+}
+
+func (d *unixDir) stat(name string) (stageStat, error) {
+	return d.statEntry("stat entry", name)
+}
+
+// openRead opens one regular entry for reading without following links. The
+// stat pre-check keeps special files from being opened at all, O_NOFOLLOW and
+// O_NONBLOCK close the link and FIFO races, and the fstat re-check verifies the
+// opened descriptor is still a regular file.
+func (d *unixDir) openRead(name string) (readHandle, error) {
+	st, err := d.statEntry("open read", name)
+	if err != nil {
+		return nil, err
+	}
+	if st.Kind != OutputFile {
+		return nil, failf("open read", name, ErrPathChanged, "entry is %s, not a regular file", st.Kind)
+	}
+	fd, err := unix.Openat(d.fd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, unixPathErr("open read", name, err)
+	}
+	var fst unix.Stat_t
+	if err := unix.Fstat(fd, &fst); err != nil {
+		unix.Close(fd)
+		return nil, fail("open read", name, nil, err)
+	}
+	if uint32(fst.Mode)&uint32(unix.S_IFMT) != uint32(unix.S_IFREG) {
+		unix.Close(fd)
+		return nil, failf("open read", name, ErrPathChanged, "entry changed to a non-regular file while opening")
+	}
+	return &unixReadFile{f: os.NewFile(uintptr(fd), name), size: fst.Size, id: newUnixIdentity(&fst)}, nil
 }
 
 func (d *unixDir) readLink(name string) (string, error) {

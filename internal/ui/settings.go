@@ -11,12 +11,18 @@ import (
 )
 
 // settingsForm holds the settings dialog's transient state. Only the values the
-// settings document actually carries (language; compression memory; bookmarks
-// through their own menu actions) are applied; every retained target the
-// current schema or MyGo surface cannot back is shown disabled with its reason.
+// settings document actually carries (language; compression memory; resource
+// limits; bookmarks through their own menu actions) are applied; every retained
+// target the current schema or MyGo surface cannot back is shown disabled with
+// its reason.
 type settingsForm struct {
 	tab      *ui.Signal[string]
 	language *ui.Signal[string]
+	// ResourcesEditor is the draft editor for the persisted resource limits.
+	// It is initialized from the current configured Resources when the dialog
+	// opens; nothing here is effective until SaveSettings persists it and a
+	// new process starts.
+	ResourcesEditor *resourceEditor
 }
 
 func (c *Controller) openSettings() {
@@ -27,19 +33,37 @@ func (c *Controller) openSettings() {
 	} else if st.Language == settings.LanguageEnglish {
 		lang = langEn
 	}
-	c.settings = &settingsForm{tab: ui.NewSignal("general"), language: ui.NewSignal(lang)}
+	c.settings = &settingsForm{
+		tab:             ui.NewSignal("general"),
+		language:        ui.NewSignal(lang),
+		ResourcesEditor: newResourceEditor(st.Resources),
+	}
 	c.settingsOpen.Set(true)
 }
 
-// applySettings saves the one persisted choice the dialog edits: the UI
-// language. Other non-password preferences in the schema (compression memory,
-// bookmarks) are edited at their own controls.
+// applySettings saves the persisted choices the dialog edits: the UI language
+// and the resource limits configuration. Other non-password preferences in the
+// schema (compression memory, bookmarks) are edited at their own controls and
+// are carried over unchanged. A resource draft is validated before SaveSettings
+// is called; an invalid draft leaves the previous configuration untouched and
+// shows a localized error in the editor. Saving resource limits only persists
+// configuration: the effective policy, budget, running tasks and restart
+// requirement are unchanged until a new process starts.
 func (c *Controller) applySettings() {
 	form := c.settings
 	if form == nil {
 		return
 	}
 	next := c.svc.Settings()
+	if form.ResourcesEditor != nil {
+		resources, code := form.ResourcesEditor.build()
+		if code != "" {
+			form.ResourcesEditor.err.Set(code)
+			return
+		}
+		form.ResourcesEditor.err.Set("")
+		next.Resources = resources
+	}
 	switch form.language.Peek() {
 	case langZh:
 		next.Language = settings.LanguageChinese
@@ -49,7 +73,11 @@ func (c *Controller) applySettings() {
 		next.Language = settings.LanguageSystem
 	}
 	if err := c.svc.SaveSettings(next); err != nil {
-		c.showAlert("err.unknown", err.Error())
+		if form.ResourcesEditor != nil {
+			form.ResourcesEditor.err.Set("saveFailed")
+		} else {
+			c.showAlert("err.unknown", err.Error())
+		}
 		return
 	}
 	c.bumpSettings()
@@ -145,6 +173,9 @@ func (c *Controller) settingsGeneral(form *settingsForm) {
 		ui.Text(c.trPeek("settings.appearanceNote")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 		ui.Divider()
 		resourceSettingsSection(c.svc.ResourceStatus(), c.lang.Peek())
+		if form.ResourcesEditor != nil {
+			resourceSettingsEditor(form.ResourcesEditor, c.lang.Peek())
+		}
 		ui.Text(c.trPeek("settings.compressionMemory")).Style(s.FontWeight(s.Semibold))
 		ui.Text(c.trPeek("settings.compressionMemoryNote")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.MaxLines(4))
 		ui.Row().Children(func() {

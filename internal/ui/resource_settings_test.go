@@ -232,7 +232,15 @@ func resourceSettingsGeneralView(ctrl *Controller) func() {
 	return func() {
 		ui.Current().SetThemes(appLightTheme, appDarkTheme)
 		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(16)).Children(func() {
-			ctrl.settingsGeneral(&settingsForm{tab: ui.NewSignal("general"), language: ui.NewSignal(langEn)})
+			form := ctrl.settings
+			if form == nil {
+				form = &settingsForm{
+					tab:             ui.NewSignal("general"),
+					language:        ui.NewSignal(langEn),
+					ResourcesEditor: newResourceEditor(ctrl.svc.Settings().Resources),
+				}
+			}
+			ctrl.settingsGeneral(form)
 		})
 	}
 }
@@ -263,9 +271,20 @@ func TestSettingsGeneralShowsResourceStatusAndRestartHint(t *testing.T) {
 				t.Errorf("settings general tab lacks visible resource text %q; texts=%q", want, tester.Texts())
 			}
 		}
-		for _, deny := range []string{"9.0 GB", "999999", "64 MB", "match the effective values"} {
+		for _, deny := range []string{"9.0 GB", "64 MB", "match the effective values"} {
 			if tester.HasText(deny) {
 				t.Errorf("settings general tab shows saved/current value %q as effective; texts=%q", deny, tester.Texts())
+			}
+		}
+		// The editor draft holds the saved configured values while the read-only
+		// section above keeps showing the fixed effective values.
+		for _, field := range []struct{ label, want string }{
+			{"Per-run ceiling", "2"}, {"Shared ceiling", "9"}, {"Concurrent staging runs", "4"},
+			{"Listing entries", "999999"}, {"Listing estimate", "64"}, {"Per-file ceiling", "0"},
+		} {
+			info, ok := tester.AccessByRole(ui.RoleTextField, field.label)
+			if !ok || info.Value != field.want {
+				t.Errorf("settings general editor field %q = %q ok=%v, want saved draft %q", field.label, info.Value, ok, field.want)
 			}
 		}
 	})
@@ -280,7 +299,7 @@ func TestSettingsGeneralShowsResourceStatusAndRestartHint(t *testing.T) {
 				t.Errorf("settings general tab lacks %q; texts=%q", want, tester.Texts())
 			}
 		}
-		for _, deny := range []string{"重启 MyGoZip", "9.0 GB", "999999", "64 MB"} {
+		for _, deny := range []string{"已保存的资源配置与当前生效值不同", "本会话仍使用上面的生效值", "9.0 GB", "999999", "64 MB"} {
 			if tester.HasText(deny) {
 				t.Errorf("matching settings general tab unexpectedly shows %q; texts=%q", deny, tester.Texts())
 			}

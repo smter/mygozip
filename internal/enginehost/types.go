@@ -50,6 +50,14 @@ const (
 	CodeSourceChanged        ErrorCode = "SourceChanged"
 	CodeNotReady             ErrorCode = "NotReady"
 	CodeClosed               ErrorCode = "Closed"
+	// CodeStageUnavailable reports that an inherited staging handle was not
+	// usable by the worker (missing, not inherited, wrong kind, or identity
+	// mismatch). No output was staged.
+	CodeStageUnavailable ErrorCode = "StageUnavailable"
+	// CodeInvalidApprovedMap reports that the worker rejected an approved map
+	// before writing anything (duplicate index/path, unsafe path, kind/link
+	// target mismatch, or an invalid mapping).
+	CodeInvalidApprovedMap ErrorCode = "InvalidApprovedMap"
 )
 
 // RawStatus is a status value reported by a worker done frame.

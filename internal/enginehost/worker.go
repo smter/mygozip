@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"mygozip/internal/archive"
+	"mygozip/internal/safefs"
 )
 
 const (
@@ -270,6 +271,12 @@ type Client struct {
 
 	cancelGrace time.Duration
 
+	// stageFD and stageIdentity describe the staging directory inherited at
+	// spawn by StartWithStage. stageInherited is false for Start clients.
+	stageFD        int
+	stageIdentity  safefs.FileIdentity
+	stageInherited bool
+
 	opMu     sync.Mutex
 	manifest *EngineManifest
 	nextSeq  uint64
@@ -296,6 +303,20 @@ type Client struct {
 // No shell is involved and no password is placed in argv or the environment.
 // The caller must call Hello before any operation and Close when done.
 func Start(workerPath, moduleDir string) (*Client, error) {
+	return startWorker(workerPath, moduleDir, nil)
+}
+
+// startWorker is the single spawn path for Start and StartWithStage. When
+// inherit is non-nil its duplicated stage handle is attached before the
+// process is spawned and closed afterwards; caller-owned handles stay open.
+func startWorker(workerPath, moduleDir string, inherit *stageInherit) (*Client, error) {
+	if inherit != nil {
+		defer func() {
+			if inherit.file != nil {
+				_ = inherit.close()
+			}
+		}()
+	}
 	workerPath = filepath.Clean(workerPath)
 	moduleDir = filepath.Clean(moduleDir)
 	if !filepath.IsAbs(workerPath) || !filepath.IsAbs(moduleDir) {
@@ -323,22 +344,44 @@ func Start(workerPath, moduleDir string) (*Client, error) {
 	}
 	stderr := newBoundedBuffer(4096)
 	cmd.Stderr = stderr
+	stageFD := 0
+	var stageIdentity safefs.FileIdentity
+	if inherit != nil {
+		stageIdentity = inherit.identity
+		fd, aerr := attachInheritedStage(cmd, inherit.file)
+		if aerr != nil {
+			_ = stdin.Close()
+			_ = stdout.Close()
+			_ = inherit.close()
+			return nil, aerr
+		}
+		stageFD = fd
+	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
+		if inherit != nil {
+			_ = inherit.close()
+		}
 		return nil, fmtError(CodeEngineUnavailable, "start", workerPath, "worker process did not start")
 	}
+	if inherit != nil {
+		_ = inherit.close()
+	}
 	c := &Client{
-		workerPath:  workerPath,
-		moduleDir:   moduleDir,
-		cmd:         cmd,
-		stdin:       stdin,
-		stdout:      stdout,
-		stderr:      stderr,
-		cancelGrace: DefaultCancelGrace,
-		readerDone:  make(chan struct{}),
-		waitDone:    make(chan struct{}),
-		exitCode:    -1,
+		workerPath:     workerPath,
+		moduleDir:      moduleDir,
+		cmd:            cmd,
+		stdin:          stdin,
+		stdout:         stdout,
+		stderr:         stderr,
+		cancelGrace:    DefaultCancelGrace,
+		readerDone:     make(chan struct{}),
+		waitDone:       make(chan struct{}),
+		exitCode:       -1,
+		stageFD:        stageFD,
+		stageIdentity:  stageIdentity,
+		stageInherited: inherit != nil,
 	}
 	go c.readLoop()
 	go c.waitLoop()
@@ -840,6 +883,12 @@ func (c *Client) workerFrameError(w *errorWire, stage, path string) *Error {
 	switch code {
 	case "invalidRequest":
 		e.Code = CodeInvalidRequest
+	case "unsupported":
+		e.Code = CodeUnsupported
+	case "invalidApprovedMap":
+		e.Code = CodeInvalidApprovedMap
+	case "stageUnavailable":
+		e.Code = CodeStageUnavailable
 	case "engineUnavailable":
 		e.Code = CodeEngineUnavailable
 	case "frameTooLarge", "truncatedFrame", "badFrame", "badField", "unknownField", "unknownMessage", "protocolMismatch", "badHandshake", "unexpectedAnswer", "requestQueueFull":

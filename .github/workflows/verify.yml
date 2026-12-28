@@ -1,0 +1,29 @@
+name: verify
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go-verify:
+    # Go-layer checks only; native engine/worker builds are not wired into CI yet.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Go tests
+        shell: bash
+        run: bash scripts/verify.sh test
+      - name: Go vet
+        shell: bash
+        run: bash scripts/verify.sh vet

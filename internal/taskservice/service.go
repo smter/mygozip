@@ -242,7 +242,7 @@ func (s *Service) SubmitBatch(intents []JobIntent, opts SubmitOptions) ([]TaskVi
 			batch:     intent.BatchID,
 			commandID: intent.CommandID,
 			kind:      taskKindArchive,
-			plan:      intent.Plan,
+			plan:      cloneOperationPlan(intent.Plan),
 			followUps: cloneFollowUps(intent.FollowUps),
 			locks:     locks[i],
 			state:     task.Queued,
@@ -1037,16 +1037,19 @@ func (s *Service) snapshotEventLocked(rec *taskRecord) TaskEvent {
 }
 
 // publish locks nothing itself; callers hold s.mu. The sequence number is
-// assigned once per publish so every subscriber sees the same delta.
+// assigned once per publish so every subscriber sees the same delta. Each
+// subscriber receives its own deep-copied event payload, so one subscriber
+// mutating a snapshot never changes another subscriber's event or the record.
 func (s *Service) publishLocked(ev TaskEvent, important bool) {
 	s.seq++
 	ev.Seq = s.seq
 	for sub, st := range s.subs {
+		payload := cloneTaskEvent(ev)
 		if important {
-			st.urgent = append(st.urgent, ev)
+			st.urgent = append(st.urgent, payload)
 			delete(st.latest, ev.TaskID)
 		} else {
-			st.latest[ev.TaskID] = ev
+			st.latest[ev.TaskID] = payload
 		}
 		select {
 		case sub.notify <- struct{}{}:
@@ -1057,6 +1060,24 @@ func (s *Service) publishLocked(ev TaskEvent, important bool) {
 
 func (s *Service) publishSnapshotLocked(rec *taskRecord, important bool) {
 	s.publishLocked(s.snapshotEventLocked(rec), important)
+}
+
+func cloneTaskEvent(ev TaskEvent) TaskEvent {
+	out := ev
+	if ev.Progress != nil {
+		progress := cloneProgress(*ev.Progress)
+		out.Progress = &progress
+	}
+	if ev.Event != nil {
+		event := *ev.Event
+		out.Event = &event
+	}
+	out.Prompt = clonePrompt(ev.Prompt)
+	out.Result = cloneRunResult(ev.Result)
+	out.Error = cloneEngineError(ev.Error)
+	out.FollowUp = cloneFollowUpOutcome(ev.FollowUp)
+	out.FileResult = cloneFileResult(ev.FileResult)
+	return out
 }
 
 func clonePrompt(p *Prompt) *Prompt {
@@ -1083,7 +1104,44 @@ func cloneRunResult(r *archive.RunResult) *archive.RunResult {
 	out.Failures = append([]archive.ItemFailure(nil), r.Failures...)
 	out.Artifacts = append([]string(nil), r.Artifacts...)
 	out.Warnings = append([]archive.Warning(nil), r.Warnings...)
+	if r.Hashes != nil {
+		out.Hashes = make([]archive.FileHash, len(r.Hashes))
+		for i := range r.Hashes {
+			out.Hashes[i] = r.Hashes[i]
+			out.Hashes[i].Digests = append([]archive.HashDigest(nil), r.Hashes[i].Digests...)
+		}
+	}
+	if r.Checksum != nil {
+		checksum := *r.Checksum
+		checksum.Entries = append([]archive.ChecksumEntry(nil), r.Checksum.Entries...)
+		out.Checksum = &checksum
+	}
 	return &out
+}
+
+// cloneOperationPlan returns a plan that owns every mutable slice and pointer,
+// so a caller keeping a plan for later edits cannot change a queued task. The
+// plan carries no credential or secret material: passwords stay in the explicit
+// memory-only batch credential and interactive prompt path.
+func cloneOperationPlan(plan archive.OperationPlan) archive.OperationPlan {
+	out := plan
+	if plan.Source.Archive != nil {
+		ref := *plan.Source.Archive
+		ref.Volumes = append([]string(nil), plan.Source.Archive.Volumes...)
+		out.Source.Archive = &ref
+	}
+	out.Source.Inputs = append([]string(nil), plan.Source.Inputs...)
+	if plan.Parameters != nil {
+		params := *plan.Parameters
+		params.Parameters = append([]archive.ParameterValue(nil), plan.Parameters.Parameters...)
+		out.Parameters = &params
+	}
+	if plan.Hash != nil {
+		hash := plan.Hash.Clone()
+		out.Hash = &hash
+	}
+	out.Warnings = append([]archive.Warning(nil), plan.Warnings...)
+	return out
 }
 
 func cloneEngineError(e *enginehost.Error) *enginehost.Error {

@@ -21,8 +21,12 @@ const (
 var procSysFreeString = oleaut32.NewProc("SysFreeString")
 
 // winAdvertisesProp checks the handler's declared property table. ZIP lists
-// kpidComment for items and archives; 7z does not, so a missing value there is
-// reported as unsupported instead of a fake empty comment.
+// kpidComment for items and archives; 7z does not. A failed count/info call
+// leaves support unknown and yields false (fail closed -> unsupported). If a
+// matching entry was already seen before a later failure, it still yields
+// true. Callers must pass this result to the comment readers rather than
+// probing GetProperty/GetArchiveProperty first; an undeclared or unknown
+// comment property is unsupported even if the handler would return a BSTR.
 func winAdvertisesProp(archive uintptr, propID uint32, archiveLevel bool) bool {
 	countVtbl := int(winVtblInArchiveGetNumberOfProperties)
 	infoVtbl := int(winVtblInArchiveGetPropertyInfo)
@@ -136,6 +140,11 @@ func winMetadataPath(archive uintptr, index uint32) (string, error) {
 // shared comment state. ok is the HRESULT==S_OK result; a failed call or an
 // unexpected PROPVARIANT type is invalid, never a fake absent/empty comment.
 func winCommentFromProp(v winProp, ok bool, advertised bool) (string, string) {
+	// Declaration wins: a property that is not declared (or whose support
+	// could not be read) is unsupported even when a BSTR value was returned.
+	if !advertised {
+		return metadataCommentUnsupported, ""
+	}
 	if ok && v.vt == 8 && v.raw != nil {
 		s, status := metadataUTF16LE(v.raw)
 		switch status {
@@ -147,9 +156,6 @@ func winCommentFromProp(v winProp, ok bool, advertised bool) (string, string) {
 			return metadataCommentInvalid, ""
 		}
 	}
-	if !advertised {
-		return metadataCommentUnsupported, ""
-	}
 	if !ok {
 		return metadataCommentInvalid, ""
 	}
@@ -157,6 +163,26 @@ func winCommentFromProp(v winProp, ok bool, advertised bool) (string, string) {
 		return metadataCommentAbsent, ""
 	}
 	return metadataCommentInvalid, ""
+}
+
+// winReadItemComment applies the declared-support gate before touching
+// GetProperty. When the declaration table is absent or unknown (declared
+// false), GetProperty is not called at all and the state is unsupported.
+func winReadItemComment(archive uintptr, index uint32, declared bool) (string, string) {
+	if !declared {
+		return metadataCommentUnsupported, ""
+	}
+	v, ok := winItemProp(archive, index, winKpidComment)
+	return winCommentFromProp(v, ok, true)
+}
+
+// winReadArchiveComment is the archive-level sibling of winReadItemComment.
+func winReadArchiveComment(archive uintptr, declared bool) (string, string) {
+	if !declared {
+		return metadataCommentUnsupported, ""
+	}
+	v, ok := winArchiveProp(archive, winKpidComment)
+	return winCommentFromProp(v, ok, true)
 }
 
 // winItemPropWithMeta reads GetProperty and also returns the validated
@@ -206,10 +232,7 @@ func winItemMetadata(archive uintptr, index uint32, commentAdvertised bool) (Ite
 		it.PosixMode = uint32(v.u64)
 		it.HasPosixMode = true
 	}
-	v, ok := winItemProp(archive, index, winKpidComment)
-	state, comment := winCommentFromProp(v, ok, commentAdvertised)
-	it.CommentState = state
-	it.Comment = comment
+	it.CommentState, it.Comment = winReadItemComment(archive, index, commentAdvertised)
 	return it, nil
 }
 
@@ -252,8 +275,7 @@ func (b *winComBackend) itemMetadataStream(path string, bridge Bridge, meta func
 	itemCommentAdvertised := winAdvertisesProp(sess.archive, winKpidComment, false)
 	archiveCommentAdvertised := winAdvertisesProp(sess.archive, winKpidComment, true)
 	am := ArchiveMetadata{Format: info.Format, ItemCount: info.ItemCount}
-	av, aok := winArchiveProp(sess.archive, winKpidComment)
-	am.ArchiveCommentState, am.ArchiveComment = winCommentFromProp(av, aok, archiveCommentAdvertised)
+	am.ArchiveCommentState, am.ArchiveComment = winReadArchiveComment(sess.archive, archiveCommentAdvertised)
 	if code, ok := winArchiveFileTimeType(sess.archive); ok {
 		am.HasFileTimeType = true
 		am.FileTimeType = metadataTimeTypeName(code)

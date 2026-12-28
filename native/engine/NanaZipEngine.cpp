@@ -745,40 +745,34 @@ MetadataTextResult MetadataToUTF8(const UString &src, std::vector<char> &out)
     return MetadataTextResult::Ok;
 }
 
-bool ItemAdvertisesProp(IInArchive *in, PROPID propID)
-{
-    UInt32 count = 0;
-    if (in->GetNumberOfProperties(&count) != S_OK)
-        return false;
-    for (UInt32 i = 0; i < count; i++) {
-        BSTR name = nullptr;
-        PROPID id = 0;
-        VARTYPE vt = VT_EMPTY;
-        const HRESULT hr = in->GetPropertyInfo(i, &name, &id, &vt);
-        if (name)
-            ::SysFreeString(name);
-        if (hr == S_OK && id == propID)
-            return true;
-    }
-    return false;
-}
+// Property-table declaration is three-valued. A failed count/info call leaves
+// the support unknown; callers must not turn that into "advertised". The
+// metadata getters fail closed (commentState unsupported) for unknown support.
+enum class PropDeclaration { Unknown, Absent, Present };
 
-bool ArchiveAdvertisesProp(IInArchive *in, PROPID propID)
+PropDeclaration QueryCommentDeclaration(IInArchive *in, bool archiveLevel)
 {
     UInt32 count = 0;
-    if (in->GetNumberOfArchiveProperties(&count) != S_OK)
-        return false;
+    const HRESULT countHr = archiveLevel
+        ? in->GetNumberOfArchiveProperties(&count)
+        : in->GetNumberOfProperties(&count);
+    if (countHr != S_OK)
+        return PropDeclaration::Unknown;
     for (UInt32 i = 0; i < count; i++) {
         BSTR name = nullptr;
         PROPID id = 0;
         VARTYPE vt = VT_EMPTY;
-        const HRESULT hr = in->GetArchivePropertyInfo(i, &name, &id, &vt);
+        const HRESULT hr = archiveLevel
+            ? in->GetArchivePropertyInfo(i, &name, &id, &vt)
+            : in->GetPropertyInfo(i, &name, &id, &vt);
         if (name)
             ::SysFreeString(name);
-        if (hr == S_OK && id == propID)
-            return true;
+        if (hr == S_OK && id == kpidComment)
+            return PropDeclaration::Present;
+        if (hr != S_OK)
+            return PropDeclaration::Unknown;
     }
-    return false;
+    return PropDeclaration::Absent;
 }
 
 UInt32 CopyMetadataText(const std::vector<char> &utf8, AString &dest, const char **ptr)
@@ -807,8 +801,9 @@ struct NZArchive
     AString ItemSymlink;
     AString ItemComment;
     AString ArchiveComment;
-    int ItemCommentAdvertised = -1;
-    int ArchiveCommentAdvertised = -1;
+    // -1 not queried, 0 unknown (not cached), 1 absent, 2 present.
+    int ItemCommentDeclaration = -1;
+    int ArchiveCommentDeclaration = -1;
 
     const CArc &Arc() const { return Link.Arcs.Back(); }
 };
@@ -1030,25 +1025,32 @@ bool nz_get_item_metadata(NZArchive *archive, uint32_t index, NZItemMetadata *it
 
     uint32_t commentState = NZ_METADATA_TEXT_UNSUPPORTED;
     std::vector<char> commentUtf8;
-    const HRESULT commentHr = in->GetProperty(index, kpidComment, &prop);
-    if (commentHr == S_OK && prop.vt == VT_BSTR && prop.bstrVal) {
-        UString text;
-        text.SetFromBstr(prop.bstrVal);
-        switch (MetadataToUTF8(text, commentUtf8)) {
-        case MetadataTextResult::Ok: commentState = NZ_METADATA_TEXT_PRESENT; break;
-        case MetadataTextResult::TooLarge: commentState = NZ_METADATA_TEXT_UNSUPPORTED; break;
-        default: commentState = NZ_METADATA_TEXT_INVALID; break;
+    if (archive->ItemCommentDeclaration < 0) {
+        switch (QueryCommentDeclaration(in, false)) {
+        case PropDeclaration::Present: archive->ItemCommentDeclaration = 2; break;
+        case PropDeclaration::Absent: archive->ItemCommentDeclaration = 1; break;
+        default: break;  // Unknown: fail closed below, retry on next call.
         }
+    }
+    if (archive->ItemCommentDeclaration != 2) {
+        // Declaration wins: an unadvertised or unknown comment property is
+        // unsupported even if GetProperty would return a BSTR value.
+        commentState = NZ_METADATA_TEXT_UNSUPPORTED;
     } else {
-        if (archive->ItemCommentAdvertised < 0)
-            archive->ItemCommentAdvertised = ItemAdvertisesProp(in, kpidComment) ? 1 : 0;
-        if (!archive->ItemCommentAdvertised)
-            commentState = NZ_METADATA_TEXT_UNSUPPORTED;
-        else if (commentHr != S_OK)
+        const HRESULT commentHr = in->GetProperty(index, kpidComment, &prop);
+        if (commentHr != S_OK)
             commentState = NZ_METADATA_TEXT_INVALID;
         else if (prop.vt == VT_EMPTY)
             commentState = NZ_METADATA_TEXT_ABSENT;
-        else
+        else if (prop.vt == VT_BSTR && prop.bstrVal) {
+            UString text;
+            text.SetFromBstr(prop.bstrVal);
+            switch (MetadataToUTF8(text, commentUtf8)) {
+            case MetadataTextResult::Ok: commentState = NZ_METADATA_TEXT_PRESENT; break;
+            case MetadataTextResult::TooLarge: commentState = NZ_METADATA_TEXT_UNSUPPORTED; break;
+            default: commentState = NZ_METADATA_TEXT_INVALID; break;
+            }
+        } else
             commentState = NZ_METADATA_TEXT_INVALID;
     }
     item->commentState = commentState;
@@ -1074,25 +1076,31 @@ bool nz_get_archive_metadata(NZArchive *archive, NZArchiveMetadata *meta)
     NCOM::CPropVariant prop;
     uint32_t state = NZ_METADATA_TEXT_UNSUPPORTED;
     std::vector<char> utf8;
-    const HRESULT commentHr = in->GetArchiveProperty(kpidComment, &prop);
-    if (commentHr == S_OK && prop.vt == VT_BSTR && prop.bstrVal) {
-        UString text;
-        text.SetFromBstr(prop.bstrVal);
-        switch (MetadataToUTF8(text, utf8)) {
-        case MetadataTextResult::Ok: state = NZ_METADATA_TEXT_PRESENT; break;
-        case MetadataTextResult::TooLarge: state = NZ_METADATA_TEXT_UNSUPPORTED; break;
-        default: state = NZ_METADATA_TEXT_INVALID; break;
+    if (archive->ArchiveCommentDeclaration < 0) {
+        switch (QueryCommentDeclaration(in, true)) {
+        case PropDeclaration::Present: archive->ArchiveCommentDeclaration = 2; break;
+        case PropDeclaration::Absent: archive->ArchiveCommentDeclaration = 1; break;
+        default: break;  // Unknown: fail closed below, retry on next call.
         }
+    }
+    if (archive->ArchiveCommentDeclaration != 2) {
+        // Declaration wins: unknown or absent support never reports a value.
+        state = NZ_METADATA_TEXT_UNSUPPORTED;
     } else {
-        if (archive->ArchiveCommentAdvertised < 0)
-            archive->ArchiveCommentAdvertised = ArchiveAdvertisesProp(in, kpidComment) ? 1 : 0;
-        if (!archive->ArchiveCommentAdvertised)
-            state = NZ_METADATA_TEXT_UNSUPPORTED;
-        else if (commentHr != S_OK)
+        const HRESULT commentHr = in->GetArchiveProperty(kpidComment, &prop);
+        if (commentHr != S_OK)
             state = NZ_METADATA_TEXT_INVALID;
         else if (prop.vt == VT_EMPTY)
             state = NZ_METADATA_TEXT_ABSENT;
-        else
+        else if (prop.vt == VT_BSTR && prop.bstrVal) {
+            UString text;
+            text.SetFromBstr(prop.bstrVal);
+            switch (MetadataToUTF8(text, utf8)) {
+            case MetadataTextResult::Ok: state = NZ_METADATA_TEXT_PRESENT; break;
+            case MetadataTextResult::TooLarge: state = NZ_METADATA_TEXT_UNSUPPORTED; break;
+            default: state = NZ_METADATA_TEXT_INVALID; break;
+            }
+        } else
             state = NZ_METADATA_TEXT_INVALID;
     }
     meta->commentState = state;

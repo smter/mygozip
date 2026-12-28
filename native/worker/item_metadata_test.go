@@ -1478,3 +1478,17 @@ func TestItemMetadataExternal7zFixture(t *testing.T) {
 		}
 	}
 }
+
+func TestItemMetadataArchiveCommentOverLimitIsUnsupported(t *testing.T) {
+	src := metadataTestSource(t)
+	backend := metadataNewFake([]ItemMetadata{{Index: 0, Path: "a.txt", CommentState: metadataCommentAbsent}})
+	backend.archive.ArchiveCommentState = metadataCommentPresent
+	backend.archive.ArchiveComment = strings.Repeat("A", itemMetadataMaxTextBytes+1)
+	frames, payloads := runMetadataHandler(t, backend, &itemMetadataMsg{Type: "itemMetadata", ID: 21, Path: src}, nil)
+	if len(frames) != 1 || frames[0].Type != "done" || frames[0].Status != "unsupported" || frames[0].Metadata != nil {
+		t.Fatalf("over-limit archive comment frames = %+v (raws %d)", frames, len(payloads))
+	}
+	if metadataHasTerminalPage(frames) {
+		t.Fatalf("over-limit archive comment emitted a terminal page: %+v", frames)
+	}
+}

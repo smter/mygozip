@@ -402,7 +402,14 @@ func (s *server) handleItemMetadata(se *session, m *itemMetadataMsg) {
 	}
 	summary, err := itemMetadataSummary(archiveMeta)
 	if err != nil {
-		s.respond(se, doneMsg{Type: "done", ID: m.ID, Status: "failed", Message: err.Error()})
+		// Text-bound failures are a negotiated limitation, not a read error:
+		// report unsupported, with no terminal page and no metadata summary.
+		status := "failed"
+		var unsupported *metadataUnsupportedError
+		if errors.As(err, &unsupported) {
+			status = "unsupported"
+		}
+		s.respond(se, doneMsg{Type: "done", ID: m.ID, Status: status, Message: err.Error()})
 		return
 	}
 	if err := w.flush(true); err != nil {

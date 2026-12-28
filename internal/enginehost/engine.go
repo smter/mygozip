@@ -94,6 +94,28 @@ func OpenEngine(ctx context.Context, opts EngineOptions) (*Engine, error) {
 		_ = client.Close()
 		return nil, cerr
 	}
+	// Hasher metadata alone does not prove the worker can execute a hash
+	// request. Only when the caller verified GateHash do we spend an isolated
+	// short-lived worker to probe real hash execution and publish only the
+	// executable hashers; the resident reader is never sent an unsupported
+	// message. Without GateHash the hash path stays gated off at the app
+	// boundary, so the default UI starts no probe and creates no probe files.
+	if gates.Verified(archive.GateHash) {
+		executable := probeHashCapabilities(ctx, client.workerPath, client.moduleDir, caps.Hashers)
+		if len(executable) != len(caps.Hashers) {
+			manifest = narrowManifestHashers(manifest, executable)
+			snapshot, serr = capabilitySnapshotID(build, manifest.Capabilities)
+			if serr != nil {
+				_ = client.Close()
+				return nil, serr
+			}
+			caps, cerr = projectCapabilities(manifest, build, snapshot, gates)
+			if cerr != nil {
+				_ = client.Close()
+				return nil, cerr
+			}
+		}
+	}
 	planningGates := make(archive.StageGates, len(gates)+2)
 	for gate, verified := range gates {
 		planningGates[gate] = verified

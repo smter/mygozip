@@ -425,44 +425,55 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 		}
 	}
 	// resolveFailedResidual attributes a failed mutation's observed residual
-	// exactly once. A strict intended match or a bound attestation snapshot
-	// must match exactly; a bool-only attestation binds only the first
-	// successful observation. Anything else is preserved as third-party state
-	// with no write and no claim.
+	// exactly once. For create/update, a bound attestation snapshot is
+	// authoritative: only that exact frozen snapshot is attributable, and a
+	// strict intended match is not a fallback. Without a snapshot, strict
+	// intended matching or a bool-only first observation applies as before.
+	// Deletes keep their strict intended-absence semantics. Anything else is
+	// preserved as third-party state with no write and no claim.
 	resolveFailedResidual := func(idx int, step Step, proof mutationResidualEvidence, observed Snapshot) {
 		key := step.Item.key()
 		cur, present := lookupItem(observed, key)
 		if itemInPreState(step, cur, present) {
 			return
 		}
-		intended := false
+		attributable := false
+		snapshotMismatch := false
 		switch step.Op {
 		case StepCreate, StepUpdate:
-			intended = present && cur == step.Item
-		case StepDelete:
-			intended = !present
-		}
-		attributable := intended
-		if !attributable && proof.attested {
-			switch {
-			case proof.hasSnapshot:
+			if proof.hasSnapshot {
+				// A bound snapshot is authoritative for create/update. Never
+				// fall back to strict intended (a third party may have written
+				// exactly the intended value while the attested residual differs).
 				attributable = proof.snapshot.key() == key && present && cur == proof.snapshot
-			case step.Op == StepCreate || step.Op == StepUpdate:
-				attributable = present
+				snapshotMismatch = !attributable
+			} else if present && cur == step.Item {
+				attributable = true
+			} else if proof.attested && present {
+				attributable = true
 			}
-		}
-		if attributable && step.Op == StepDelete && present {
-			attributable = false
+		case StepDelete:
+			// Absence is the strict intended result of a delete; snapshot
+			// binding does not change delete semantics.
+			attributable = !present
 		}
 		if !attributable {
 			delete(working, key)
 			switch {
 			case step.Op == StepCreate:
-				reportConflict(idx, step, CodeUnownedItem, "an item with an unattributed value appeared during a failed create; it is preserved and not claimed")
+				msg := "an item with an unattributed value appeared during a failed create; it is preserved and not claimed"
+				if snapshotMismatch {
+					msg = "the live value does not match the attested residual snapshot; it is preserved and not claimed"
+				}
+				reportConflict(idx, step, CodeUnownedItem, msg)
 			case step.Op == StepUpdate && !present:
 				reportConflict(idx, step, CodeOwnedItemMissing, "the item disappeared during a failed update; ownership was released and the conflict is preserved")
 			case step.Op == StepUpdate:
-				reportConflict(idx, step, CodeOwnershipChanged, "the item changed to an unattributed value during a failed update; it is preserved, not overwritten and not claimed")
+				msg := "the item changed to an unattributed value during a failed update; it is preserved, not overwritten and not claimed"
+				if snapshotMismatch {
+					msg = "the live value does not match the attested residual snapshot; it is preserved, not overwritten and not claimed"
+				}
+				reportConflict(idx, step, CodeOwnershipChanged, msg)
 			default:
 				reportConflict(idx, step, CodeOwnershipChanged, "the item changed to an unattributed value during a failed delete; it is preserved and not claimed")
 			}

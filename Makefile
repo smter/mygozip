@@ -1,7 +1,7 @@
 SHELL := /bin/sh
 .DEFAULT_GOAL := all
 
-.PHONY: all test vet native engine clean
+.PHONY: all test vet native engine package-native clean
 
 all: test vet
 
@@ -16,6 +16,9 @@ native:
 
 engine:
 	./scripts/verify.sh engine
+
+package-native:
+	./scripts/package-native.sh $(PACKAGE_ARGS)
 
 clean:
 	rm -rf tmp/verify-native

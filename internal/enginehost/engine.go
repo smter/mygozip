@@ -3,8 +3,6 @@ package enginehost
 import (
 	"context"
 	"errors"
-	"fmt"
-	"math"
 	"sync"
 	"sync/atomic"
 
@@ -18,10 +16,10 @@ type EngineOptions struct {
 	WorkerPath string
 	ModuleDir  string
 	// Gates are the independently verified stage gates. A nil map means the
-	// verified read checkpoint only (GateRead). In this unit the published
-	// capabilities always keep GateExtractSafe, GateCreate and
-	// GateNativeExtension false because Run has no safe write bridge; passing
-	// them true here cannot advertise or enable a write.
+	// verified read checkpoint only (GateRead). Write gates are honored only
+	// when the platform implements the safe staging bridge; on Windows and
+	// other platforms they are forced false. Passing a write gate true never
+	// skips the staging, host verification or cleanup steps.
 	Gates archive.StageGates
 	// Catalog defaults to archive.DefaultCatalog().
 	Catalog *archive.Catalog
@@ -47,6 +45,11 @@ type Engine struct {
 	gates     archive.StageGates
 	caps      archive.Capabilities
 	writeCaps archive.Capabilities
+
+	// workerPath and moduleDir let Run spawn the staged writer and the fresh
+	// reader verification worker with the same pinned build as OpenEngine.
+	workerPath string
+	moduleDir  string
 
 	mu    sync.Mutex
 	plans map[string]*planState
@@ -92,9 +95,9 @@ func OpenEngine(ctx context.Context, opts EngineOptions) (*Engine, error) {
 	for gate, verified := range gates {
 		planningGates[gate] = verified
 	}
-	// Create planning validates runtime codec/format availability without
-	// publishing write capability: the write stage gates stay false until a
-	// verified host write bridge exists.
+	// Create planning validates runtime codec/format availability even when the
+	// caller has not verified the write gates; Run still requires the verified
+	// gate and this platform's staged write bridge.
 	planningGates[archive.GateCreate] = true
 	planningGates[archive.GateNativeExtension] = true
 	writeCaps, werr := projectCapabilities(manifest, build, snapshot, planningGates)
@@ -102,6 +105,11 @@ func OpenEngine(ctx context.Context, opts EngineOptions) (*Engine, error) {
 		_ = client.Close()
 		return nil, werr
 	}
+	// Only the verified main-profile formats may advertise or plan a staged
+	// write in this unit; other real formats stay read-only/explicit
+	// Unsupported until their own verification order completes.
+	caps = restrictStagedCapabilities(caps)
+	writeCaps = restrictStagedCapabilities(writeCaps)
 	catalog := opts.Catalog
 	if catalog == nil {
 		catalog = archive.DefaultCatalog()
@@ -109,12 +117,31 @@ func OpenEngine(ctx context.Context, opts EngineOptions) (*Engine, error) {
 	return &Engine{
 		client: client, catalog: catalog, manifest: manifest, build: build, snapshot: snapshot,
 		gates: gates, caps: caps, writeCaps: writeCaps, plans: make(map[string]*planState),
+		workerPath: opts.WorkerPath, moduleDir: opts.ModuleDir,
 	}, nil
 }
 
+// restrictStagedCapabilities clears the write fields of formats whose staged
+// write path is not verified in this unit, so capabilities and create planning
+// never advertise a write that Run would refuse.
+func restrictStagedCapabilities(caps archive.Capabilities) archive.Capabilities {
+	out := copyCapabilities(caps)
+	for i := range out.Formats {
+		if stagedFormatVerified(out.Formats[i].Format) {
+			continue
+		}
+		out.Formats[i].Write = false
+		out.Formats[i].WriteLevels = 0
+		out.Formats[i].WriteCodecs = nil
+		out.Formats[i].WriteEncryption = nil
+	}
+	return out
+}
+
 // engineGates returns the effective published gates. A nil map means the
-// verified read checkpoint. Write gates are always forced off in this unit,
-// regardless of caller input, because Run cannot execute a write.
+// verified read checkpoint. Write gates are honored from caller input only
+// when this platform implements the safe staging bridge; otherwise they are
+// forced off so an unsupported platform can never advertise or run a write.
 func engineGates(passed archive.StageGates) archive.StageGates {
 	out := make(archive.StageGates, len(passed)+1)
 	if passed == nil {
@@ -124,8 +151,12 @@ func engineGates(passed archive.StageGates) archive.StageGates {
 			out[gate] = verified
 		}
 	}
-	out[archive.GateExtractSafe] = false
-	out[archive.GateCreate] = false
+	if !stagedWriteSupported() {
+		out[archive.GateExtractSafe] = false
+		out[archive.GateCreate] = false
+	}
+	// Extended native handlers are a separate verification unit; their write
+	// gate stays closed until that path is independently verified.
 	out[archive.GateNativeExtension] = false
 	return out
 }
@@ -259,150 +290,4 @@ func (e *Engine) Inspect(ctx context.Context, source archive.ArchiveRef, opts ar
 		return archive.ArchiveListing{}, lerr
 	}
 	return out, nil
-}
-
-// Run executes a plan only after re-validating its content, build/snapshot and
-// source/target fingerprints. Test runs on the real worker. Extract and Create
-// have no safe host write bridge yet, so they always end as Unsupported with
-// zero writes; no artifact or SafePaths list is fabricated.
-func (e *Engine) Run(ctx context.Context, plan archive.OperationPlan, opts archive.RunOptions) (archive.RunResult, error) {
-	if err := e.closedError("run"); err != nil {
-		return archive.RunResult{}, err
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return archive.RunResult{Status: archive.RunCancelled, Warnings: copyWarnings(plan.Warnings)}, nil
-	}
-	path := firstSourcePath(plan)
-	if err := plan.Validate(); err != nil {
-		return archive.RunResult{}, archivePlanError("run", path, err)
-	}
-	if plan.PlanID != planDigest(plan) {
-		return archive.RunResult{}, &Error{Code: CodeInvalidRequest, Stage: "run", Path: path, Message: "plan id does not match the plan content", ExitCode: -1}
-	}
-	if plan.SnapshotID != e.snapshot || plan.Build != e.build {
-		return archive.RunResult{}, &Error{Code: CodePlanStale, Stage: "run", Path: path, Message: "plan is stale: engine build or capability snapshot changed; re-plan", ExitCode: -1}
-	}
-	switch plan.Operation {
-	case archive.OperationTest, archive.OperationExtract:
-		if err := plan.ValidateAgainst(e.caps); err != nil {
-			return archive.RunResult{}, archivePlanError("run", path, err)
-		}
-	case archive.OperationCreate:
-		if err := plan.ValidateAgainst(e.writeCaps); err != nil {
-			return archive.RunResult{}, archivePlanError("run", plan.Target.Root, err)
-		}
-	default:
-		return archive.RunResult{}, &Error{Code: CodeUnsupported, Stage: "run", Path: path, Message: fmt.Sprintf("operation %q is not available in this build", plan.Operation), ExitCode: -1}
-	}
-	if ferr := verifyPlanFingerprint(e, plan); ferr != nil {
-		return archive.RunResult{}, ferr
-	}
-	switch plan.Operation {
-	case archive.OperationTest:
-		return e.runTest(ctx, plan, opts)
-	case archive.OperationExtract:
-		return archive.RunResult{}, unsupportedRun("extraction", plan)
-	case archive.OperationCreate:
-		return archive.RunResult{}, unsupportedRun("archive creation", plan)
-	}
-	return archive.RunResult{}, &Error{Code: CodeUnsupported, Stage: "run", Path: path, Message: "operation is not available in this build", ExitCode: -1}
-}
-
-func unsupportedRun(kind string, plan archive.OperationPlan) *Error {
-	path := plan.Target.Root
-	if path == "" {
-		path = firstSourcePath(plan)
-	}
-	return &Error{
-		Code: CodeUnsupported, Stage: "run", Path: path, ExitCode: -1,
-		Message: kind + " is unavailable in this build: the host safe staging output bridge is not wired (stageDeferred); no files were written or published",
-	}
-}
-
-func progressCounts(p Progress) (int64, int64, bool) {
-	if p.Total > math.MaxInt64 || p.Completed > math.MaxInt64 {
-		return 0, 0, false
-	}
-	done, total := int64(p.Completed), int64(p.Total)
-	if total >= 0 && done > total {
-		done = total
-	}
-	return done, total, true
-}
-
-// runTest runs the real worker Test, maps counts/failures/warnings and turns a
-// cooperative cancellation into the normal RunCancelled result. Errors keep
-// their structured code and never contain a password.
-func (e *Engine) runTest(ctx context.Context, plan archive.OperationPlan, opts archive.RunOptions) (archive.RunResult, error) {
-	ref := plan.Source.Archive
-	if ref == nil {
-		return archive.RunResult{}, &Error{Code: CodeInvalidRequest, Stage: "run", Path: plan.Target.Root, Message: "test plan has no archive source", ExitCode: -1}
-	}
-	src, err := NewFileSource(ref.Path)
-	if err != nil {
-		return archive.RunResult{}, &Error{Code: CodePlanStale, Stage: "run", Path: ref.Path, Message: "plan is stale: source archive is no longer readable (SourceChanged); re-plan", ExitCode: -1}
-	}
-	if opts.OnEvent != nil {
-		for _, warning := range plan.Warnings {
-			opts.OnEvent(archive.WarningEvent(warning.Code, warning.Message))
-		}
-	}
-	var progress func(Progress)
-	if opts.OnEvent != nil {
-		progress = func(p Progress) {
-			done, total, ok := progressCounts(p)
-			if !ok {
-				return
-			}
-			opts.OnEvent(archive.ProgressEvent(done, total))
-		}
-	}
-	res, terr := e.client.Test(ctx, src, progress)
-	if terr != nil {
-		var ee *Error
-		if errors.As(terr, &ee) && ee.Code == CodeCancelled {
-			return archive.RunResult{Status: archive.RunCancelled, Warnings: copyWarnings(plan.Warnings)}, nil
-		}
-		if opts.OnEvent != nil {
-			for _, f := range res.ItemFailures {
-				fpath := f.Path
-				if fpath == "" {
-					fpath = ref.Path
-				}
-				opts.OnEvent(archive.ItemFailedEvent(fpath, "itemFailed", f.Message))
-			}
-		}
-		return archive.RunResult{}, terr
-	}
-	var failures []archive.ItemFailure
-	for _, f := range res.ItemFailures {
-		fpath := f.Path
-		if fpath == "" {
-			fpath = ref.Path
-		}
-		failures = append(failures, archive.ItemFailure{Path: fpath, Code: "itemFailed", Message: f.Message})
-	}
-	if res.Failures > 0 && len(failures) == 0 {
-		failures = append(failures, archive.ItemFailure{Path: ref.Path, Code: "testFailed", Message: fmt.Sprintf("the worker reported %d item failures", res.Failures)})
-	}
-	status := archive.RunCompleted
-	if len(failures) > 0 {
-		status = archive.RunCompletedWithFailures
-	}
-	result := archive.RunResult{
-		Status: status, Files: res.Files, Directories: res.Folders, Failures: failures,
-		Warnings: copyWarnings(plan.Warnings),
-	}
-	if verr := result.Validate(); verr != nil {
-		return archive.RunResult{}, &Error{Code: CodeEngineProtocol, Stage: "run", Path: ref.Path, Message: "worker test result is inconsistent", ExitCode: -1}
-	}
-	if opts.OnEvent != nil {
-		for _, f := range result.Failures {
-			opts.OnEvent(archive.ItemFailedEvent(f.Path, f.Code, f.Message))
-		}
-	}
-	return result, nil
 }

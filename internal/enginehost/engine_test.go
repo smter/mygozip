@@ -355,8 +355,40 @@ func TestEngineGatesFailClosedAndWriteCapabilityHardcap(t *testing.T) {
 		t.Fatalf("zero-gate Test plan code = %s, want Unsupported", code)
 	}
 
-	// Passing write gates true cannot advertise write because no host write
-	// bridge exists; Create planning still resolves the real runtime.
+	// Nil gates are the verified read-only checkpoint: no write is advertised
+	// and Create Run stays Unsupported with zero writes even though planning
+	// resolves the real runtime.
+	readOnly := openPlannerEngine(t, nil)
+	caps, err = readOnly.Capabilities(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fc := range caps.Formats {
+		if fc.Write || fc.WriteLevels != 0 || len(fc.WriteCodecs) > 0 || len(fc.WriteEncryption) > 0 {
+			t.Fatalf("nil gates advertised write for %s: %+v", fc.Format, fc)
+		}
+	}
+	inDir := filepath.Join(fx.src, "in")
+	out := filepath.Join(fx.root, "out")
+	if err := os.MkdirAll(out, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := readOnly.Plan(ctx, archive.Request{Operation: archive.OperationCreate, Inputs: []string{inDir}, TargetDir: out, Format: archive.Format7z, Level: plannerMax(t)})
+	if err != nil {
+		t.Fatalf("Create plan under nil gates: %v", err)
+	}
+	if _, err := readOnly.Run(ctx, plan, archive.RunOptions{}); err == nil {
+		t.Fatalf("Create Run succeeded without a verified write gate")
+	} else if code, _ := ErrorCodeOf(err); code != CodeUnsupported {
+		t.Fatalf("Create Run code = %s, want Unsupported", code)
+	}
+	if entries, _ := os.ReadDir(out); len(entries) != 0 {
+		t.Fatalf("Run wrote files without a verified write gate: %v", entries)
+	}
+
+	// Explicit write gates are honored only when this platform actually
+	// implements the staged write bridge; NativeExtension stays off until its
+	// own verification.
 	writeGates := archive.StageGates{
 		archive.GateRead: true, archive.GateCreate: true, archive.GateNativeExtension: true, archive.GateExtractSafe: true,
 	}
@@ -366,26 +398,58 @@ func TestEngineGatesFailClosedAndWriteCapabilityHardcap(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, fc := range caps.Formats {
-		if fc.Write || fc.WriteLevels != 0 || len(fc.WriteCodecs) > 0 || len(fc.WriteEncryption) > 0 {
-			t.Fatalf("write gate leaked into published capabilities for %s: %+v", fc.Format, fc)
+		nativeExtension := fc.Format == archive.FormatZstd || fc.Format == archive.FormatBrotli ||
+			fc.Format == archive.FormatLZ4 || fc.Format == archive.FormatLZ5 || fc.Format == archive.FormatLizard
+		if stagedWriteSupported() {
+			mainProfile := fc.Format == archive.Format7z || fc.Format == archive.FormatZip || fc.Format == archive.FormatTar
+			if !mainProfile {
+				if fc.Write {
+					t.Fatalf("unverified format write advertised for %s (nativeExtension=%v): %+v", fc.Format, nativeExtension, fc)
+				}
+				continue
+			}
+			if !fc.Write || fc.WriteLevels == 0 {
+				t.Fatalf("explicit verified write gate did not advertise %s: %+v", fc.Format, fc)
+			}
+			if fc.Format != archive.FormatTar && len(fc.WriteCodecs) == 0 {
+				t.Fatalf("verified write format %s advertises no codec: %+v", fc.Format, fc)
+			}
+		} else if fc.Write || fc.WriteLevels != 0 || len(fc.WriteCodecs) > 0 || len(fc.WriteEncryption) > 0 {
+			t.Fatalf("unsupported platform advertised write for %s: %+v", fc.Format, fc)
 		}
 	}
-	inDir := filepath.Join(fx.src, "in")
-	out := filepath.Join(fx.root, "out")
-	if err := os.MkdirAll(out, 0o755); err != nil {
+	out2 := filepath.Join(t.TempDir(), "out")
+	if err := os.MkdirAll(out2, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	plan, err := e.Plan(ctx, archive.Request{Operation: archive.OperationCreate, Inputs: []string{inDir}, TargetDir: out, Format: archive.Format7z, Level: plannerMax(t)})
+	plan, err = e.Plan(ctx, archive.Request{Operation: archive.OperationCreate, Inputs: []string{inDir}, TargetDir: out2, Format: archive.Format7z, Level: plannerMax(t)})
 	if err != nil {
 		t.Fatalf("Create plan under write gates: %v", err)
 	}
-	if _, err := e.Run(ctx, plan, archive.RunOptions{}); err == nil {
-		t.Fatalf("Create Run succeeded without a write bridge")
-	} else if code, _ := ErrorCodeOf(err); code != CodeUnsupported {
-		t.Fatalf("Create Run code = %s, want Unsupported", code)
+	if !stagedWriteSupported() {
+		if _, err := e.Run(ctx, plan, archive.RunOptions{}); err == nil {
+			t.Fatalf("Create Run succeeded on a platform without staged writes")
+		} else if code, _ := ErrorCodeOf(err); code != CodeUnsupported {
+			t.Fatalf("Create Run code = %s, want Unsupported", code)
+		}
+		if entries, _ := os.ReadDir(out2); len(entries) != 0 {
+			t.Fatalf("unsupported platform wrote files: %v", entries)
+		}
+		return
 	}
-	if entries, _ := os.ReadDir(out); len(entries) != 0 {
-		t.Fatalf("Run wrote files without a bridge: %v", entries)
+	res, err := e.Run(ctx, plan, archive.RunOptions{})
+	if err != nil {
+		t.Fatalf("Create Run under verified write gates: %v", err)
+	}
+	final := filepath.Join(out2, "in.7z")
+	if res.Status != archive.RunCompleted || len(res.Artifacts) != 1 || res.Artifacts[0] != final || res.Files != 3 || res.Directories != 2 || res.Bytes <= 0 {
+		t.Fatalf("Create Run result = %+v", res)
+	}
+	if _, err := os.Stat(final); err != nil {
+		t.Fatalf("Create Run did not publish %s: %v", final, err)
+	}
+	if entries, _ := os.ReadDir(out2); len(entries) != 1 || entries[0].Name() != "in.7z" {
+		t.Fatalf("Create Run left unexpected target entries: %v", entries)
 	}
 }
 

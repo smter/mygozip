@@ -1,0 +1,309 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+)
+
+const (
+	protocolVersion = 1
+	maxFrameBytes   = 8 << 20
+)
+
+// Frames are a 4-byte big-endian length followed by one UTF-8 JSON object.
+// The length limit applies in both directions and is reported in the handshake.
+var errFrameTooLarge = errors.New("frame length out of range")
+
+func frameErrorCode(err error) string {
+	switch {
+	case errors.Is(err, errFrameTooLarge):
+		return "frameTooLarge"
+	case err == io.ErrUnexpectedEOF:
+		return "truncatedFrame"
+	default:
+		return "badFrame"
+	}
+}
+
+func ReadFrame(r io.Reader, max int) ([]byte, error) {
+	var hdr [4]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, err
+	}
+	n := binary.BigEndian.Uint32(hdr[:])
+	if n == 0 || int(n) > max {
+		return nil, fmt.Errorf("%w: %d bytes", errFrameTooLarge, n)
+	}
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		if err == io.EOF {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	return buf, nil
+}
+
+func WriteFrame(w io.Writer, payload []byte) error {
+	if len(payload) == 0 || len(payload) > maxFrameBytes {
+		return fmt.Errorf("outgoing frame length %d out of range", len(payload))
+	}
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(len(payload)))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	_, err := w.Write(payload)
+	return err
+}
+
+type protoError struct {
+	Code    string
+	Message string
+}
+
+func (e *protoError) Error() string { return e.Code + ": " + e.Message }
+
+type helloMsg struct {
+	Type       string `json:"type"`
+	Protocol   int    `json:"protocol"`
+	Client     string `json:"client,omitempty"`
+	AppVersion string `json:"appVersion,omitempty"`
+}
+
+type inspectMsg struct {
+	Type string `json:"type"`
+	ID   uint64 `json:"id"`
+	Path string `json:"path"`
+}
+
+type testMsg struct {
+	Type string `json:"type"`
+	ID   uint64 `json:"id"`
+	Path string `json:"path"`
+}
+
+type extractMsg struct {
+	Type        string `json:"type"`
+	ID          uint64 `json:"id"`
+	Path        string `json:"path"`
+	Destination string `json:"destination"`
+}
+
+type propertyMsg struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+type createMsg struct {
+	Type          string        `json:"type"`
+	ID            uint64        `json:"id"`
+	Archive       string        `json:"archive"`
+	Format        string        `json:"format"`
+	Inputs        []string      `json:"inputs"`
+	Properties    []propertyMsg `json:"properties,omitempty"`
+	NeedsPassword bool          `json:"needsPassword,omitempty"`
+}
+
+type capabilitiesMsg struct {
+	Type string `json:"type"`
+	ID   uint64 `json:"id"`
+}
+
+type answerMsg struct {
+	Type     string  `json:"type"`
+	PromptID uint64  `json:"promptId"`
+	Value    *string `json:"value"`
+}
+
+type cancelMsg struct {
+	Type string `json:"type"`
+	ID   uint64 `json:"id,omitempty"`
+}
+
+type request struct {
+	kind string
+	msg  any
+}
+
+var allowedKeys = map[string]map[string]bool{
+	"hello":        {"type": true, "protocol": true, "client": true, "appVersion": true},
+	"inspect":      {"type": true, "id": true, "path": true},
+	"test":         {"type": true, "id": true, "path": true},
+	"extract":      {"type": true, "id": true, "path": true, "destination": true},
+	"create":       {"type": true, "id": true, "archive": true, "format": true, "inputs": true, "properties": true, "needsPassword": true},
+	"capabilities": {"type": true, "id": true},
+	"answer":       {"type": true, "promptId": true, "value": true},
+	"cancel":       {"type": true, "id": true},
+}
+
+// decodeInbound rejects unknown message types, unknown fields, wrong JSON
+// types, and trailing data before any handler sees the message. Requests never
+// carry a password field; any such field is rejected here.
+func decodeInbound(payload []byte) (any, *protoError) {
+	var raw map[string]json.RawMessage
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	if err := dec.Decode(&raw); err != nil {
+		return nil, &protoError{"badFrame", "invalid JSON object: " + err.Error()}
+	}
+	if raw == nil {
+		return nil, &protoError{"badFrame", "frame must be a JSON object"}
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, &protoError{"badFrame", "trailing data after JSON object"}
+	}
+	typeRaw, ok := raw["type"]
+	if !ok {
+		return nil, &protoError{"badFrame", "missing type"}
+	}
+	var typ string
+	if err := json.Unmarshal(typeRaw, &typ); err != nil {
+		return nil, &protoError{"badFrame", "type must be a string"}
+	}
+	keys, ok := allowedKeys[typ]
+	if !ok {
+		return nil, &protoError{"unknownMessage", fmt.Sprintf("unknown message type %q", typ)}
+	}
+	for key := range raw {
+		if !keys[key] {
+			return nil, &protoError{"unknownField", fmt.Sprintf("field %q is not allowed in %s", key, typ)}
+		}
+	}
+	var target any
+	switch typ {
+	case "hello":
+		target = &helloMsg{}
+	case "inspect":
+		target = &inspectMsg{}
+	case "test":
+		target = &testMsg{}
+	case "extract":
+		target = &extractMsg{}
+	case "create":
+		target = &createMsg{}
+	case "capabilities":
+		target = &capabilitiesMsg{}
+	case "answer":
+		target = &answerMsg{}
+	case "cancel":
+		target = &cancelMsg{}
+	}
+	strict := json.NewDecoder(bytes.NewReader(payload))
+	strict.DisallowUnknownFields()
+	if err := strict.Decode(target); err != nil {
+		return nil, &protoError{"badField", "invalid " + typ + " message: " + err.Error()}
+	}
+	if err := strict.Decode(&trailing); err != io.EOF {
+		return nil, &protoError{"badFrame", "trailing data after JSON object"}
+	}
+	switch m := target.(type) {
+	case *answerMsg:
+		if m.PromptID == 0 {
+			return nil, &protoError{"badField", "answer requires promptId"}
+		}
+		return m, nil
+	case *cancelMsg:
+		return m, nil
+	case *helloMsg:
+		return m, nil
+	default:
+		if id := requestID(target); id == 0 {
+			return nil, &protoError{"badField", "request requires a non-zero id"}
+		}
+		return target, nil
+	}
+}
+
+func requestID(m any) uint64 {
+	switch v := m.(type) {
+	case *inspectMsg:
+		return v.ID
+	case *testMsg:
+		return v.ID
+	case *extractMsg:
+		return v.ID
+	case *createMsg:
+		return v.ID
+	case *capabilitiesMsg:
+		return v.ID
+	}
+	return 0
+}
+
+type limitsMsg struct {
+	MaxFrameBytes int `json:"maxFrameBytes"`
+}
+
+type helloAckMsg struct {
+	Type         string          `json:"type"`
+	Protocol     int             `json:"protocol"`
+	ABIVersion   uint32          `json:"abiVersion"`
+	Manifest     json.RawMessage `json:"manifest"`
+	Capabilities *engineCaps     `json:"capabilities"`
+	Limits       limitsMsg       `json:"limits"`
+}
+
+type promptMsg struct {
+	Type     string `json:"type"`
+	ID       uint64 `json:"id"`
+	PromptID uint64 `json:"promptId"`
+	Kind     string `json:"kind"`
+	Message  string `json:"message"`
+}
+
+type progressMsg struct {
+	Type      string `json:"type"`
+	ID        uint64 `json:"id"`
+	Completed uint64 `json:"completed"`
+	Total     uint64 `json:"total"`
+	Path      string `json:"path,omitempty"`
+}
+
+type itemFailureMsg struct {
+	Type    string `json:"type"`
+	ID      uint64 `json:"id"`
+	Path    string `json:"path,omitempty"`
+	Message string `json:"message"`
+}
+
+type doneMsg struct {
+	Type         string       `json:"type"`
+	ID           uint64       `json:"id"`
+	Status       string       `json:"status"`
+	Message      string       `json:"message,omitempty"`
+	FileCount    *uint64      `json:"fileCount,omitempty"`
+	FolderCount  *uint64      `json:"folderCount,omitempty"`
+	FailureCount *uint64      `json:"failureCount,omitempty"`
+	Archive      *archiveInfo `json:"archive,omitempty"`
+	Capabilities *engineCaps  `json:"capabilities,omitempty"`
+}
+
+type errorMsg struct {
+	Type    string `json:"type"`
+	ID      uint64 `json:"id,omitempty"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type frameWriter struct {
+	w io.Writer
+}
+
+func (fw *frameWriter) writeJSON(v any) error {
+	payload, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if err := WriteFrame(fw.w, payload); err != nil {
+		return err
+	}
+	if f, ok := fw.w.(interface{ Flush() error }); ok {
+		return f.Flush()
+	}
+	return nil
+}

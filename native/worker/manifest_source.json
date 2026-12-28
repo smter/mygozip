@@ -1,0 +1,41 @@
+{
+  "name": "mygozip-engine-worker",
+  "protocolVersion": 1,
+  "abiVersion": 2,
+  "upstream": {
+    "repository": "https://github.com/M2Team/NanaZip.git",
+    "tag": "7.0.1935.0",
+    "tagObject": "5a02ab42a74cd9feb9fd25f23f0bf4d8b449447b",
+    "commit": "b41904d1c7d5ea8401af91b107f8f6c9411d3df5",
+    "version": "7.0.1935.0"
+  },
+  "dependency": {
+    "name": "Mile.Mobility",
+    "repository": "https://github.com/ProjectMile/Mile.Mobility.git",
+    "commit": "e4f1c2eb60e902bfe5c8a4f0cbf492656018d3ce",
+    "license": "MIT"
+  },
+  "patches": [
+    {
+      "file": "patches/0001-restore-upstream-7zip-posix-files.patch",
+      "sha256": "12c9de072f1760d83319fc4f2f890668942a2d33c2261b1477cca27fbd52f88b",
+      "origin": "nanazip-mac/mac/patches/0001-restore-upstream-7zip-posix-files.patch",
+      "notes": "applies unchanged to stable tag"
+    },
+    {
+      "file": "patches/0002-port-nanazip-modifications-to-posix.patch",
+      "sha256": "1e81f510078a26c559bad12485e465218343d9b7a62bf8ddc533dcf993cfe534",
+      "origin": "nanazip-mac/mac/patches/0002-port-nanazip-modifications-to-posix.patch",
+      "notes": "rebased for 7.0.1935.0: dropped Extract.cpp hunk because stable tag already converts the smart-extract folder name with us2fs(Get_Correct_FsFile_Name(replaceName)); original patch sha256 9f5e949549944d5899a627c61f6a84ec90acd8c7abe86f1db6752d75a958f141"
+    }
+  ],
+  "licenses": {
+    "nanazip": "MIT (NanaZip own code), 7-Zip License (SevenZip folders and ZSCodecs), third-party licenses per upstream License.md",
+    "upstreamLicense": "License.md at stable tag commit"
+  },
+  "scopeNotes": [
+    "macOS arm64 only in this checkpoint; Windows build is not claimed.",
+    "Legacy nz_extract writes through a destination path; the worker Extract request is a protocol spike for trusted temporary samples, not SafeFS and not the product extraction path.",
+    "Codecs/ZS extra modules are not built in this checkpoint; compiled capabilities come from the loaded NanaZip.Core module."
+  ]
+}

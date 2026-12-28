@@ -1,0 +1,5 @@
+# Generated native binaries and licenses; rebuild with native/scripts/build-macos.sh.
+# Only hand-authored resource inputs (for example icon.png) are committed.
+*/bin/
+*/licenses/
+engine-build.json

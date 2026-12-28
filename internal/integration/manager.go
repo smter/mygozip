@@ -180,6 +180,16 @@ type appliedStep struct {
 	synthetic bool
 }
 
+// pendingMutationFailure keeps a failed mutation's attribution conditions when
+// the immediate post-error observation was unavailable. A later successful
+// observation resolves the condition exactly once; it never turns into an
+// open-ended license to claim future values.
+type pendingMutationFailure struct {
+	idx   int
+	step  Step
+	proof mutationResidualEvidence
+}
+
 func checkStepPrecondition(step Step, cur Item, present bool) error {
 	switch step.Op {
 	case StepCreate:
@@ -371,6 +381,7 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 	}
 	working := cloneOwnedEntries(loaded)
 	var applied []appliedStep
+	var pendingFailures []pendingMutationFailure
 	lastLive := cloneSnapshot(live)
 	updateLive := func(s Snapshot) { lastLive = cloneSnapshot(s) }
 	rollbackCtx := context.WithoutCancel(ctx)
@@ -411,6 +422,97 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 			outcomes[idx].Error += "; " + message
 		} else {
 			outcomes[idx].Error = message
+		}
+	}
+	// resolveFailedResidual attributes a failed mutation's observed residual
+	// exactly once. A strict intended match or a bound attestation snapshot
+	// must match exactly; a bool-only attestation binds only the first
+	// successful observation. Anything else is preserved as third-party state
+	// with no write and no claim.
+	resolveFailedResidual := func(idx int, step Step, proof mutationResidualEvidence, observed Snapshot) {
+		key := step.Item.key()
+		cur, present := lookupItem(observed, key)
+		if itemInPreState(step, cur, present) {
+			return
+		}
+		intended := false
+		switch step.Op {
+		case StepCreate, StepUpdate:
+			intended = present && cur == step.Item
+		case StepDelete:
+			intended = !present
+		}
+		attributable := intended
+		if !attributable && proof.attested {
+			switch {
+			case proof.hasSnapshot:
+				attributable = proof.snapshot.key() == key && present && cur == proof.snapshot
+			case step.Op == StepCreate || step.Op == StepUpdate:
+				attributable = present
+			}
+		}
+		if attributable && step.Op == StepDelete && present {
+			attributable = false
+		}
+		if !attributable {
+			delete(working, key)
+			switch {
+			case step.Op == StepCreate:
+				reportConflict(idx, step, CodeUnownedItem, "an item with an unattributed value appeared during a failed create; it is preserved and not claimed")
+			case step.Op == StepUpdate && !present:
+				reportConflict(idx, step, CodeOwnedItemMissing, "the item disappeared during a failed update; ownership was released and the conflict is preserved")
+			case step.Op == StepUpdate:
+				reportConflict(idx, step, CodeOwnershipChanged, "the item changed to an unattributed value during a failed update; it is preserved, not overwritten and not claimed")
+			default:
+				reportConflict(idx, step, CodeOwnershipChanged, "the item changed to an unattributed value during a failed delete; it is preserved and not claimed")
+			}
+			return
+		}
+		if kind == PlanApply {
+			switch step.Op {
+			case StepCreate:
+				prev, had := working[key]
+				working[key] = ownedEntry{Component: cur.Component, ID: cur.ID, Fingerprint: itemFingerprint(cur)}
+				applied = append(applied, appliedStep{
+					idx:       idx,
+					step:      Step{Op: StepCreate, Item: cur},
+					prev:      prev,
+					hadPrev:   had,
+					synthetic: true,
+				})
+			case StepUpdate:
+				if step.Expected == nil {
+					delete(working, key)
+					reportConflict(idx, step, CodeOwnershipChanged, "the item changed during a failed update without a recorded prior value; it is preserved and not claimed")
+					return
+				}
+				expected := *step.Expected
+				prev, had := working[key]
+				working[key] = ownedEntry{Component: cur.Component, ID: cur.ID, Fingerprint: itemFingerprint(cur)}
+				applied = append(applied, appliedStep{
+					idx:       idx,
+					step:      Step{Op: StepUpdate, Item: cur, Expected: &expected},
+					prev:      prev,
+					hadPrev:   had,
+					synthetic: true,
+				})
+			case StepDelete:
+				item := step.Item
+				if step.Expected != nil {
+					item = *step.Expected
+				}
+				expected := item
+				prev, had := working[key]
+				applied = append(applied, appliedStep{
+					idx:       idx,
+					step:      Step{Op: StepDelete, Item: item, Expected: &expected},
+					prev:      prev,
+					hadPrev:   had,
+					synthetic: true,
+				})
+			}
+		} else if step.Op == StepDelete {
+			delete(working, key)
 		}
 	}
 
@@ -502,99 +604,41 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 			// third-party state: never write it, never claim it, and report
 			// the conflict.
 			if !errors.Is(merr, ErrPrecondition) {
-				attested := mutationResidualAttested(merr)
-				after, aerr := m.adapter.Inspect(rollbackCtx)
-				if aerr != nil {
-					joinFail(fmt.Errorf("integration adapter inspect after failed %s: %w", step.Op, aerr))
-				} else if verr := after.validate(); verr != nil {
-					joinFail(fmt.Errorf("integration adapter snapshot after failed %s: %w", step.Op, verr))
-				} else {
+				proof := mutationResidualEvidenceFromError(merr)
+				// Bound the immediate post-failure observations. One retry can
+				// absorb a transient adapter observation failure; if both
+				// attempts fail, keep this failed step's attribution conditions
+				// for a later (including final) successful observation.
+				const maxPostFailureInspectAttempts = 2
+				observedOK := false
+				var after Snapshot
+				for attempt := 0; attempt < maxPostFailureInspectAttempts; attempt++ {
+					cand, aerr := m.adapter.Inspect(rollbackCtx)
+					if aerr != nil {
+						joinFail(fmt.Errorf("integration adapter inspect after failed %s: %w", step.Op, aerr))
+						continue
+					}
+					if verr := cand.validate(); verr != nil {
+						joinFail(fmt.Errorf("integration adapter snapshot after failed %s: %w", step.Op, verr))
+						continue
+					}
+					after = cand
+					observedOK = true
+					break
+				}
+				if observedOK {
 					updateLive(after)
-					observed, observedPresent := lookupItem(after, key)
-					attribute := false
-					switch step.Op {
-					case StepCreate:
-						if observedPresent {
-							if attested || observed == step.Item {
-								attribute = true
-							} else {
-								delete(working, key)
-								reportConflict(i, step, CodeUnownedItem, "an item with an unattributed value appeared during a failed create; it is preserved and not claimed")
-							}
-						}
-					case StepUpdate:
-						switch {
-						case !observedPresent:
-							delete(working, key)
-							reportConflict(i, step, CodeOwnedItemMissing, "the item disappeared during a failed update; ownership was released and the conflict is preserved")
-						case step.Expected != nil && observed == *step.Expected:
-							// Still in the pre-state: keep the existing claim.
-						case step.Expected != nil && (attested || observed == step.Item):
-							attribute = true
-						default:
-							delete(working, key)
-							reportConflict(i, step, CodeOwnershipChanged, "the item changed to an unattributed value during a failed update; it is preserved, not overwritten and not claimed")
-						}
-					case StepDelete:
-						switch {
-						case !observedPresent:
-							// Absence is the strict intended result of a delete.
-							attribute = true
-						case observed == step.Item:
-							// Still in the pre-state: keep the existing claim.
-						default:
-							delete(working, key)
-							reportConflict(i, step, CodeOwnershipChanged, "the item changed to an unattributed value during a failed delete; it is preserved and not claimed")
-						}
-					}
-					if attribute {
-						if kind == PlanApply {
-							switch step.Op {
-							case StepCreate:
-								// The observed value is attested as this step's
-								// residual, or equals the strict intended target.
-								prev, had := working[key]
-								working[key] = ownedEntry{Component: observed.Component, ID: observed.ID, Fingerprint: itemFingerprint(observed)}
-								applied = append(applied, appliedStep{
-									idx:       i,
-									step:      Step{Op: StepCreate, Item: observed},
-									prev:      prev,
-									hadPrev:   had,
-									synthetic: true,
-								})
-							case StepUpdate:
-								expected := *step.Expected
-								prev, had := working[key]
-								working[key] = ownedEntry{Component: observed.Component, ID: observed.ID, Fingerprint: itemFingerprint(observed)}
-								applied = append(applied, appliedStep{
-									idx:       i,
-									step:      Step{Op: StepUpdate, Item: observed, Expected: &expected},
-									prev:      prev,
-									hadPrev:   had,
-									synthetic: true,
-								})
-							case StepDelete:
-								// A failed delete may already have removed the
-								// item. Record it as tentatively deleted so Apply
-								// restores the pre-state on rollback.
-								item := step.Item
-								if step.Expected != nil {
-									item = *step.Expected
-								}
-								expected := item
-								prev, had := working[key]
-								applied = append(applied, appliedStep{
-									idx:       i,
-									step:      Step{Op: StepDelete, Item: item, Expected: &expected},
-									prev:      prev,
-									hadPrev:   had,
-									synthetic: true,
-								})
-							}
-						} else if step.Op == StepDelete {
-							delete(working, key)
-						}
-					}
+					resolveFailedResidual(i, step, proof, after)
+				} else {
+					// Keep the failed step, its original error, and its
+					// attribution proof for a later successful observation. If
+					// observations stay unavailable, report unknown and make no
+					// write or claim.
+					pendingFailures = append(pendingFailures, pendingMutationFailure{
+						idx:   i,
+						step:  step,
+						proof: proof,
+					})
 				}
 			}
 			if stateDirErr != nil {
@@ -725,7 +769,18 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 		updateLive(after)
 		liveUnknown = false
 	}
+	resolvePending := func() {
+		if liveUnknown || len(pendingFailures) == 0 {
+			return
+		}
+		pending := pendingFailures
+		pendingFailures = nil
+		for _, p := range pending {
+			resolveFailedResidual(p.idx, p.step, p.proof, lastLive)
+		}
+	}
 	inspectAfterOperation()
+	resolvePending()
 	// A state directory replaced during the final observation must not be
 	// mistaken for the lock-holding directory when deciding to persist.
 	checkStateDir()
@@ -840,10 +895,19 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 			return
 		}
 		rolledBack = true
-		if rbErr := rollback(); rbErr != nil {
-			failErr = errors.Join(failErr, rbErr)
+		for {
+			if rbErr := rollback(); rbErr != nil {
+				failErr = errors.Join(failErr, rbErr)
+			}
+			inspectAfterOperation()
+			before := len(applied)
+			resolvePending()
+			if liveUnknown || len(applied) == before {
+				break
+			}
+			// A pending failed mutation was attributed from the post-rollback
+			// observation and added a synthetic step; compensate it too.
 		}
-		inspectAfterOperation()
 	}
 
 	if kind == PlanApply && failErr != nil {
@@ -853,6 +917,28 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 	if kind == PlanApply && !rolledBack && failErr != nil {
 		doRollback()
 		checkStateDir()
+	}
+	if len(pendingFailures) > 0 {
+		for _, p := range pendingFailures {
+			msg := "residual state is unknown after bounded post-failure observations and final inspection; no additional write or ownership claim was made; manual inspection required"
+			joinFail(fmt.Errorf("integration %s %s: %s", p.step.Op, p.step.Item.ID, msg))
+			code := CodeOwnershipChanged
+			if p.step.Op == StepCreate {
+				code = CodeUnownedItem
+			}
+			result.Blockers = append(result.Blockers, Finding{
+				Code:      code,
+				Component: p.step.Item.Component,
+				ItemID:    p.step.Item.ID,
+				Message:   msg,
+			})
+			if outcomes[p.idx].Error != "" {
+				outcomes[p.idx].Error += "; " + msg
+			} else {
+				outcomes[p.idx].Error = msg
+			}
+		}
+		pendingFailures = nil
 	}
 
 	// Reconcile ownership claims with the observed live state. A claim is

@@ -20,6 +20,14 @@ import (
 // state. Attestation is not an authorization or a sandbox.
 type PartialMutationError struct {
 	Err error
+	// Residual optionally binds this attestation to the exact item left by
+	// the adapter's failed mutation. When non-nil, the core attributes a
+	// post-failure observation only if it exactly matches this snapshot.
+	// Without it, a bool attestation binds only the first successful
+	// observation after the failed mutation and never a later changed value;
+	// adapters that cannot rule out a replacement before that first successful
+	// observation must bind Residual (or report unknown as a plain error).
+	Residual *Item
 }
 
 func (e *PartialMutationError) Error() string {
@@ -39,6 +47,17 @@ func (e *PartialMutationError) Unwrap() error {
 // MutationResidual reports that the adapter's own mutation changed the item.
 func (e *PartialMutationError) MutationResidual() bool { return true }
 
+// MutationResidualSnapshot returns the exact item snapshot bound to the
+// attestation, when the adapter recorded one. The core compares a later
+// observation with this snapshot by exact item identity and value before
+// attributing or conditionally compensating it.
+func (e *PartialMutationError) MutationResidualSnapshot() (Item, bool) {
+	if e == nil || e.Residual == nil {
+		return Item{}, false
+	}
+	return *e.Residual, true
+}
+
 // MutationResidualReporter is implemented by adapter errors that attest the
 // adapter's Mutate call changed the item before failing. Returning true is a
 // trusted metadata claim from Go adapter code about the adapter's own write,
@@ -50,18 +69,49 @@ type MutationResidualReporter interface {
 	MutationResidual() bool
 }
 
+// MutationResidualSnapshotReporter is optionally implemented by a
+// MutationResidualReporter that can bind its attestation to the exact item
+// left by the failed mutation. The snapshot is the adapter's metadata claim
+// about its own result, never a value from user input. If a later live
+// observation differs from the bound snapshot, the core preserves it as
+// third-party state instead of attributing it to the earlier mutation.
+type MutationResidualSnapshotReporter interface {
+	MutationResidualReporter
+	MutationResidualSnapshot() (Item, bool)
+}
+
+// mutationResidualEvidence captures the attribution proof carried by an
+// adapter error. ErrPrecondition always wins: it promises no change.
+type mutationResidualEvidence struct {
+	attested    bool
+	snapshot    Item
+	hasSnapshot bool
+}
+
+func mutationResidualEvidenceFromError(err error) mutationResidualEvidence {
+	if err == nil || errors.Is(err, ErrPrecondition) {
+		return mutationResidualEvidence{}
+	}
+	var reporter MutationResidualReporter
+	if !errors.As(err, &reporter) || !reporter.MutationResidual() {
+		return mutationResidualEvidence{}
+	}
+	ev := mutationResidualEvidence{attested: true}
+	var snapshotReporter MutationResidualSnapshotReporter
+	if errors.As(err, &snapshotReporter) {
+		if item, ok := snapshotReporter.MutationResidualSnapshot(); ok {
+			ev.snapshot = item
+			ev.hasSnapshot = true
+		}
+	}
+	return ev
+}
+
 // mutationResidualAttested reports whether err carries the adapter's explicit
 // attestation that its mutation changed the item. ErrPrecondition always wins:
 // it promises the item was untouched.
 func mutationResidualAttested(err error) bool {
-	if err == nil || errors.Is(err, ErrPrecondition) {
-		return false
-	}
-	var reporter MutationResidualReporter
-	if errors.As(err, &reporter) {
-		return reporter.MutationResidual()
-	}
-	return false
+	return mutationResidualEvidenceFromError(err).attested
 }
 
 // Adapter is the typed platform boundary implemented by the Windows and
@@ -98,6 +148,26 @@ func mutationResidualAttested(err error) bool {
 // conditionally compensates that exact observed value with its compare-and-set
 // precondition; if compensation fails it records a retryable claim for that
 // exact value.
+//
+// An attestation may bind the exact residual item snapshot (see
+// MutationResidualSnapshotReporter). When a snapshot is bound, a later live
+// observation is attributed only if it exactly equals that snapshot. Without
+// a snapshot, a bool attestation can bind only the first successful
+// observation after the failed mutation; it never authorizes attributing a
+// later different value to the mutation. A bool-only attestation also cannot
+// distinguish its own residual from a replacement made before that first
+// successful observation; adapters that cannot rule out such a race must
+// bind Residual (or report unknown as a plain error). A strict intended match
+// is always compared exactly against the step's intended item (or intended
+// absence for a delete).
+//
+// If the observation right after a failed mutation fails transiently, the
+// core performs a small bounded retry and keeps the failed step's attribution
+// conditions so that a later successful observation (including the final
+// operation observation) can attribute and conditionally compensate or record
+// a retryable claim under the same rules. Persistent observation failure is
+// reported as unknown/incomplete and never writes or claims an unobserved
+// value.
 //
 // An unattested change that matches neither the pre-state nor the intended
 // result is treated as an external/third-party change: the core never writes,

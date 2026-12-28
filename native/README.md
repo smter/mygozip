@@ -88,9 +88,11 @@ checkout is committed.
 ## Build and test (macOS arm64)
 
 ```sh
-# optional: use an existing local mirror of the upstream commit
-NANAZIP_LOCAL_REPO=/private/tmp/nanazip-upstream sh native/scripts/build-macos.sh
-NANAZIP_LOCAL_REPO=/private/tmp/nanazip-upstream sh native/scripts/test-macos.sh
+# optional: point NANAZIP_LOCAL_REPO at an existing clone of NanaZip that
+# contains the pinned commit; omit it to let fetch-sources.sh fetch the pinned
+# tag from upstream instead.
+NANAZIP_LOCAL_REPO=/path/to/NanaZip sh native/scripts/build-macos.sh
+NANAZIP_LOCAL_REPO=/path/to/NanaZip sh native/scripts/test-macos.sh
 ```
 
 Outputs are under `tmp/native-engine-worker/build/darwin-arm64/`:
@@ -105,6 +107,17 @@ default `/opt/homebrew/bin/7zz`). Every archive used as test input is created
 by that oracle, and archives created by the engine are tested and extracted by
 the oracle and compared byte-for-byte with the input tree. The engine is never
 the only judge of its own output.
+
+The extended-codec interop script requires a real 7-Zip ZS oracle, set
+explicitly through `MYGOZIP_ORACLE_7ZZ_ZS`; there is no default and the
+ordinary `7zz` oracle is rejected. An ELF ZS oracle runs through Docker and a
+native ZS build runs directly; oracle paths may contain spaces. The script
+checks the oracle's reported codecs before building, so a missing or wrong
+oracle fails fast instead of passing only a subset of the interop cases.
+The Go native-write oracle tests (`internal/enginehost/native_write_test.go`)
+use the same `MYGOZIP_ORACLE_7ZZ_ZS` setting; they skip with an explicit message
+when it is unset or is not a real ZS oracle, and never fall back to a baked-in
+path.
 
 `native/worker` is a nested Go module so the repository root `go test ./...`
 does not compile it or its cgo dependencies. Worker unit tests need the cgo
@@ -238,7 +251,9 @@ worker never derives or writes an internal Zstd level.
   tag commit, patch hashes, toolchain, artifact hashes and live capabilities.
 - **ZS codec extension (author evidence; independent task-95 in progress).**
   `native/scripts/test-extended-codecs.sh` builds `NanaZip.ZS.Codecs.so` and
-  runs the private worker against the Docker ZS 7zz oracle (issue 47). The
+  runs the private worker against the ZS 7zz oracle configured by
+  `MYGOZIP_ORACLE_7ZZ_ZS` (issue 47; an ELF oracle runs through Docker, a
+  native build directly). The
   live snapshot is 67 formats / 36 codecs / 17 hashers. `.zst/.br/.lz4/.lz5/
   .liz` and 7z external BROTLI/LZ4/LZ5/LIZARD/ZSTD pass bidirectional oracle
   interop, including Brotli 11, LZ4 12, LZ5 15 and Lizard 49 boundary checks;

@@ -96,38 +96,125 @@ func nativeOracleScratch(t *testing.T, label string) string {
 	return dir
 }
 
-// nativeZSOracleRun runs the independent 7-Zip ZS oracle inside the pinned
-// debian:stable-slim image. It skips only oracle-specific tests when Docker or
-// the oracle binary is unavailable; host/Core tests never depend on it.
+// nativeZSOracleSetup resolves the explicit ZS oracle once. An ELF oracle is
+// run inside the pinned Docker image; a native oracle runs directly. The
+// oracle must be executable and report the ZS codecs, so an ordinary 7zz
+// oracle is not accepted as a substitute.
+var (
+	nativeZSOracleOnce sync.Once
+	nativeZSOracle     struct{ mode, oracle, docker, image string }
+	nativeZSOracleErr  error
+)
+
+func nativeZSOracleSetup() (string, string, string, string, error) {
+	nativeZSOracleOnce.Do(func() {
+		path := os.Getenv("MYGOZIP_ORACLE_7ZZ_ZS")
+		if path == "" {
+			nativeZSOracleErr = errors.New("MYGOZIP_ORACLE_7ZZ_ZS is not set; set it to a real 7-Zip ZS executable (an ELF binary runs through Docker, a native binary runs directly)")
+			return
+		}
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			nativeZSOracleErr = fmt.Errorf("MYGOZIP_ORACLE_7ZZ_ZS=%s: %w", path, err)
+			return
+		}
+		st, err := os.Stat(abs)
+		if err != nil {
+			nativeZSOracleErr = fmt.Errorf("MYGOZIP_ORACLE_7ZZ_ZS=%s is unavailable: %w", abs, err)
+			return
+		}
+		if st.IsDir() || st.Mode()&0o111 == 0 {
+			nativeZSOracleErr = fmt.Errorf("MYGOZIP_ORACLE_7ZZ_ZS=%s is not an executable file", abs)
+			return
+		}
+		mode := "native"
+		f, err := os.Open(abs)
+		if err != nil {
+			nativeZSOracleErr = fmt.Errorf("MYGOZIP_ORACLE_7ZZ_ZS=%s: %w", abs, err)
+			return
+		}
+		var magic [4]byte
+		n, _ := f.Read(magic[:])
+		_ = f.Close()
+		if n == 4 && string(magic[:]) == "\x7fELF" {
+			mode = "docker"
+		}
+		image := os.Getenv("MYGOZIP_DOCKER_IMAGE")
+		if image == "" {
+			image = "debian:stable-slim"
+		}
+		docker := ""
+		if mode == "docker" {
+			docker, err = exec.LookPath("docker")
+			if err != nil {
+				nativeZSOracleErr = fmt.Errorf("docker is required to run the ELF ZS oracle %s: %w", abs, err)
+				return
+			}
+			if out, err := exec.Command(docker, "info").CombinedOutput(); err != nil {
+				nativeZSOracleErr = fmt.Errorf("docker daemon is not available for the ZS oracle: %v\n%s", err, out)
+				return
+			}
+		}
+		info, err := nativeZSOracleOutput(mode, abs, docker, image, "", "i")
+		if err != nil {
+			nativeZSOracleErr = fmt.Errorf("cannot run ZS oracle %s: %w", abs, err)
+			return
+		}
+		for _, codec := range []string{"brotli", "lz4", "lz5", "lizard", "zstd"} {
+			if !nativeZSOracleHasCodec(info, codec) {
+				nativeZSOracleErr = fmt.Errorf("MYGOZIP_ORACLE_7ZZ_ZS=%s is not a 7-Zip ZS oracle: codec %q missing from its i output; the ordinary 7zz oracle is not a substitute", abs, codec)
+				return
+			}
+		}
+		nativeZSOracle.mode, nativeZSOracle.oracle, nativeZSOracle.docker, nativeZSOracle.image = mode, abs, docker, image
+	})
+	return nativeZSOracle.mode, nativeZSOracle.oracle, nativeZSOracle.docker, nativeZSOracle.image, nativeZSOracleErr
+}
+
+func nativeZSOracleHasCodec(out, codec string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[1] == codec {
+			return true
+		}
+	}
+	return false
+}
+
+func nativeZSOracleOutput(mode, oracle, docker, image, dir string, args ...string) (string, error) {
+	var cmd *exec.Cmd
+	if mode == "docker" {
+		argv := []string{"run", "--rm", "-v", oracle + ":/oracle-7zz:ro"}
+		if dir != "" {
+			argv = append(argv, "-v", dir+":/data", "-w", "/data")
+		}
+		argv = append(argv, image, "/oracle-7zz")
+		argv = append(argv, args...)
+		cmd = exec.Command(docker, argv...)
+	} else {
+		cmd = exec.Command(oracle, args...)
+		if dir != "" {
+			cmd.Dir = dir
+		}
+	}
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// nativeZSOracleRun runs the independent 7-Zip ZS oracle. It skips only
+// oracle-specific tests when the oracle is not configured or unavailable;
+// host/Core tests never depend on it.
 func nativeZSOracleRun(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	docker, err := exec.LookPath("docker")
+	mode, oracle, docker, image, err := nativeZSOracleSetup()
 	if err != nil {
-		t.Skipf("docker is required for the independent ZS oracle: %v", err)
+		t.Skipf("%v", err)
 	}
-	oracle := os.Getenv("MYGOZIP_ZS_ORACLE_7ZZ")
-	if oracle == "" {
-		oracle = "/Users/smterc/Project/7zz"
-	}
-	absOracle, err := filepath.Abs(oracle)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(absOracle); err != nil {
-		t.Skipf("ZS oracle binary %s is unavailable: %v", absOracle, err)
-	}
-	image := os.Getenv("MYGOZIP_ZS_ORACLE_IMAGE")
-	if image == "" {
-		image = "debian:stable-slim"
-	}
-	argv := []string{"run", "--rm", "-v", absOracle + ":/oracle-7zz:ro", "-v", dir + ":/data", "-w", "/data", image, "/oracle-7zz"}
-	argv = append(argv, args...)
-	cmd := exec.Command(docker, argv...)
-	out, err := cmd.CombinedOutput()
+	out, err := nativeZSOracleOutput(mode, oracle, docker, image, dir, args...)
 	if err != nil {
 		t.Fatalf("ZS oracle %v failed: %v\n%s", args, err, out)
 	}
-	return string(out)
+	return out
 }
 
 func nativeSHA256File(t *testing.T, path string) string {

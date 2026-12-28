@@ -11,7 +11,7 @@ WORK=${MYGOZIP_EXTENDED_WORK:-$ROOT/tmp/native-extended-codecs/work}
 OUT="$WORK/build/darwin-arm64"
 JOBS=${JOBS:-8}
 ORACLE_7ZZ=${MYGOZIP_ORACLE_7ZZ:-/opt/homebrew/bin/7zz}
-ZS_ORACLE=${MYGOZIP_ORACLE_7ZZ_ZS:-/Users/smterc/Project/7zz}
+ZS_ORACLE=${MYGOZIP_ORACLE_7ZZ_ZS:-}
 DOCKER_IMAGE=${MYGOZIP_DOCKER_IMAGE:-debian:stable-slim}
 DRIVER="$NATIVE/extensions/tests/worker-driver.mjs"
 FIXTURE="$NATIVE/extensions/tests/make-fixture.mjs"
@@ -19,18 +19,39 @@ FIXTURE="$NATIVE/extensions/tests/make-fixture.mjs"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 [ -x "$ORACLE_7ZZ" ] || fail "7zz oracle not executable: $ORACLE_7ZZ"
-[ -x "$ZS_ORACLE" ] || fail "7-Zip ZS oracle not executable: $ZS_ORACLE"
+[ -n "$ZS_ORACLE" ] || fail "MYGOZIP_ORACLE_7ZZ_ZS is required: set it to a real 7-Zip ZS executable (an ELF binary to run through Docker, or a native binary to run directly); the ordinary 7zz oracle is not a substitute"
+[ -f "$ZS_ORACLE" ] && [ -x "$ZS_ORACLE" ] || fail "MYGOZIP_ORACLE_7ZZ_ZS is not an executable file: $ZS_ORACLE"
 case "$ZS_ORACLE" in /*) ;; *) ZS_ORACLE="$PWD/$ZS_ORACLE" ;; esac
 case "$(file -b "$ZS_ORACLE" 2>/dev/null || true)" in
   *ELF*) ZS_ORACLE_MODE=docker ;;
   *) ZS_ORACLE_MODE=native ;;
 esac
 if [ "$ZS_ORACLE_MODE" = docker ]; then
-  command -v docker >/dev/null 2>&1 || fail "docker is required to run the ELF ZS oracle"
+  command -v docker >/dev/null 2>&1 || fail "docker is required to run the ELF ZS oracle: $ZS_ORACLE"
   docker info >/dev/null 2>&1 || fail "docker daemon is not available for the ZS oracle"
 fi
 
 mkdir -p "$WORK/logs" "$WORK/fixtures" "$WORK/oracle" "$WORK/stages"
+
+run_zs() {
+  dir=$1; shift
+  if [ "$ZS_ORACLE_MODE" = docker ]; then
+    docker run --rm -v "$ZS_ORACLE:/oracle-7zz:ro" -v "$dir:/data" -w /data "$DOCKER_IMAGE" /oracle-7zz "$@"
+  else
+    ( cd "$dir" && "$ZS_ORACLE" "$@" )
+  fi
+}
+
+# The ordinary 7zz oracle lacks the ZS codecs used below; prove the configured
+# oracle really is the ZS build before spending build time on interop tests.
+if ! ZS_INFO=$(run_zs "$WORK/oracle" i 2>&1); then
+  printf '%s\n' "$ZS_INFO" >&2
+  fail "cannot run ZS oracle: $ZS_ORACLE (mode $ZS_ORACLE_MODE)"
+fi
+for codec in brotli lz4 lz5 lizard zstd; do
+  printf '%s\n' "$ZS_INFO" | grep -Eiq "^[[:space:]]+[A-Za-z.]+[[:space:]]+${codec}[[:space:]]" \
+    || fail "MYGOZIP_ORACLE_7ZZ_ZS is not a 7-Zip ZS oracle: codec '$codec' missing from its 'i' output; the ordinary 7zz oracle is not a substitute"
+done
 
 PREP="$ROOT/tmp/native-engine-worker"
 if [ ! -f "$PREP/src/.mygozip-prepared" ]; then
@@ -71,15 +92,6 @@ echo "== existing worker suite (AES/read/test/stage regressions)"
 
 node "$FIXTURE" "$WORK/fixtures/input.bin"
 INPUT="$WORK/fixtures/input.bin"
-
-run_zs() {
-  dir=$1; shift
-  if [ "$ZS_ORACLE_MODE" = docker ]; then
-    docker run --rm -v "$ZS_ORACLE:/oracle-7zz:ro" -v "$dir:/data" -w /data "$DOCKER_IMAGE" /oracle-7zz "$@"
-  else
-    ( cd "$dir" && "$ZS_ORACLE" "$@" )
-  fi
-}
 
 zs_run() {
   _zs_dir=$1; _zs_log=$2; shift 2

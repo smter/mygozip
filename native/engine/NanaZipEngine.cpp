@@ -33,6 +33,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <vector>
 
 #include "NanaZipEngine.h"
@@ -1648,4 +1649,159 @@ NZResult nz_extract_to_output(NZArchive *archive, const uint32_t *indices, uint3
     else if (cb->FailureCount)
         result.status = NZStatusFailed;
     return result;
+}
+
+namespace {
+
+bool HashAlgorithmEquals(const char *a, const char *b)
+{
+    if (!a || !b)
+        return false;
+    for (;; a++, b++)
+    {
+        unsigned char ca = (unsigned char)*a;
+        unsigned char cb = (unsigned char)*b;
+        if (ca >= 'A' && ca <= 'Z')
+            ca = (unsigned char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z')
+            cb = (unsigned char)(cb - 'A' + 'a');
+        if (ca != cb)
+            return false;
+        if (ca == 0)
+            return true;
+    }
+}
+
+void SetHashMessage(char **message, const char *text)
+{
+    if (message)
+        *message = text ? strdup(text) : nullptr;
+}
+
+}
+
+struct NZHasher
+{
+    IHasher *Hasher = nullptr;
+};
+
+NZStatus nz_hash_create(const char *algorithm, NZHasher **outHasher, char **message)
+{
+    if (message)
+        *message = nullptr;
+    if (!outHasher)
+    {
+        SetHashMessage(message, "hasher output is required");
+        return NZStatusFailed;
+    }
+    *outHasher = nullptr;
+    if (!algorithm || algorithm[0] == 0)
+    {
+        SetHashMessage(message, "hash algorithm is required");
+        return NZStatusFailed;
+    }
+    if (!g_Codecs)
+    {
+        SetHashMessage(message, "engine is not initialized");
+        return NZStatusUnsupported;
+    }
+    IHashers *hashers = g_Codecs;
+    const UInt32 count = hashers->GetNumHashers();
+    for (UInt32 i = 0; i < count; i++)
+    {
+        AString name = g_Codecs->GetHasherName(i);
+        if (!HashAlgorithmEquals(name.Ptr(), algorithm))
+            continue;
+        IHasher *hasher = nullptr;
+        const HRESULT hr = hashers->CreateHasher(i, &hasher);
+        if (hr != S_OK || !hasher)
+        {
+            if (hasher)
+                hasher->Release();
+            SetHashMessage(message, "can't create the hasher from the loaded modules");
+            return NZStatusFailed;
+        }
+        hasher->Init();
+        NZHasher *wrapper = new (std::nothrow) NZHasher();
+        if (!wrapper)
+        {
+            hasher->Release();
+            SetHashMessage(message, "out of memory");
+            return NZStatusOutOfMemory;
+        }
+        wrapper->Hasher = hasher;
+        *outHasher = wrapper;
+        return NZStatusOK;
+    }
+    SetHashMessage(message, "hash algorithm is not available in the loaded modules");
+    return NZStatusUnsupported;
+}
+
+NZStatus nz_hash_update(NZHasher *hasher, const uint8_t *data, uint64_t size, char **message)
+{
+    if (message)
+        *message = nullptr;
+    if (!hasher || !hasher->Hasher)
+    {
+        SetHashMessage(message, "hash algorithm is not created");
+        return NZStatusFailed;
+    }
+    if (size > 0 && !data)
+    {
+        SetHashMessage(message, "hash data is missing");
+        return NZStatusFailed;
+    }
+    // IHasher::Update takes UInt32; split large updates without buffering.
+    const uint64_t kChunk = (uint64_t)1 << 30;
+    uint64_t offset = 0;
+    while (offset < size)
+    {
+        const uint64_t remaining = size - offset;
+        const uint32_t chunk = remaining < kChunk ? (uint32_t)remaining : (uint32_t)kChunk;
+        hasher->Hasher->Update(data + offset, chunk);
+        offset += chunk;
+    }
+    return NZStatusOK;
+}
+
+NZStatus nz_hash_final(NZHasher *hasher, uint8_t *digest, uint32_t digestCapacity,
+                       uint32_t *digestSize, char **message)
+{
+    if (message)
+        *message = nullptr;
+    if (digestSize)
+        *digestSize = 0;
+    if (!hasher || !hasher->Hasher)
+    {
+        SetHashMessage(message, "hash algorithm is not created");
+        return NZStatusFailed;
+    }
+    if (!digestSize)
+    {
+        SetHashMessage(message, "digest size output is required");
+        return NZStatusFailed;
+    }
+    const UInt32 needed = hasher->Hasher->GetDigestSize();
+    *digestSize = (uint32_t)needed;
+    if (digestCapacity < needed)
+    {
+        SetHashMessage(message, "digest buffer is too small");
+        return NZStatusFailed;
+    }
+    if (needed > 0 && !digest)
+    {
+        SetHashMessage(message, "digest buffer is missing");
+        return NZStatusFailed;
+    }
+    hasher->Hasher->Final(digest);
+    return NZStatusOK;
+}
+
+void nz_hash_destroy(NZHasher *hasher)
+{
+    if (!hasher)
+        return;
+    if (hasher->Hasher)
+        hasher->Hasher->Release();
+    delete hasher;
 }

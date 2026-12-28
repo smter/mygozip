@@ -483,6 +483,14 @@ func hashAlgorithmFor(id ID) (archive.HashAlgorithm, bool) {
 	return "", false
 }
 
+func hashCommandSpec(id ID) (archive.HashSpec, bool) {
+	algorithm, ok := hashAlgorithmFor(id)
+	if !ok {
+		return archive.HashSpec{}, false
+	}
+	return archive.DefaultCatalog().HashSpec(algorithm)
+}
+
 func findOpenType(value string) (archive.OpenType, bool) {
 	for _, openType := range archive.OpenTypes() {
 		if openType.Value == value {
@@ -493,6 +501,26 @@ func findOpenType(value string) (archive.OpenType, bool) {
 }
 
 func requestFor(id ID, params Params) (*archive.Request, archive.Operation) {
+	if isHashCommand(id) {
+		spec, ok := hashCommandSpec(id)
+		if !ok {
+			return nil, ""
+		}
+		h := &archive.HashOptions{Mode: spec.Mode}
+		switch spec.Mode {
+		case archive.HashModeDigest:
+			if spec.All {
+				h.Algorithms = []archive.HashName{archive.HashAllName}
+			} else {
+				h.Algorithms = append([]archive.HashName(nil), spec.Algorithms...)
+			}
+			h.Recursive = true
+		case archive.HashModeChecksumFile:
+			h.Algorithms = append([]archive.HashName(nil), spec.Algorithms...)
+		case archive.HashModeVerifyChecksum:
+		}
+		return &archive.Request{Operation: archive.OperationHash, Hash: h}, archive.OperationHash
+	}
 	switch id {
 	case IDArchiveOpenWith:
 		openType, ok := findOpenType(params.OpenType)
@@ -518,10 +546,6 @@ func requestFor(id ID, params Params) (*archive.Request, archive.Operation) {
 		return &archive.Request{Operation: archive.OperationCreate, Format: archive.FormatZip}, archive.OperationCreate
 	case IDArchiveCreateAndShare:
 		return &archive.Request{Operation: archive.OperationCreate}, archive.OperationCreate
-	case IDArchiveHashCRC32, IDArchiveHashCRC64, IDArchiveHashSHA1, IDArchiveHashSHA256, IDArchiveHashAll, IDArchiveHashSHA256ToFile:
-		return &archive.Request{Operation: archive.OperationHash}, archive.OperationHash
-	case IDArchiveTestChecksum:
-		return &archive.Request{Operation: archive.OperationTest}, archive.OperationTest
 	case IDArchiveModifyAdd, IDArchiveModifyDelete, IDArchiveModifyRename, IDArchiveModifyCopy, IDArchiveModifyMove, IDArchiveModifyComment:
 		return &archive.Request{Operation: archive.OperationModify}, archive.OperationModify
 	}
@@ -878,17 +902,46 @@ func resolveAvailability(inv *Invocation, entry Entry, ctx Context) {
 		}
 		availableInv(inv, entry.Stage)
 	case isHashCommand(entry.ID):
-		format, reason := archiveContext(sel)
-		if reason != "" {
-			unavailableInv(inv, reason, entry.Stage)
+		spec, ok := hashCommandSpec(entry.ID)
+		if !ok {
+			unavailableInv(inv, ReasonSelection, entry.Stage)
+			return
+		}
+		if sel.Location != LocationFS {
+			unavailableInv(inv, ReasonSelection, entry.Stage)
+			return
+		}
+		switch spec.Mode {
+		case archive.HashModeDigest:
+			if sel.Count == 0 {
+				unavailableInv(inv, ReasonSelection, entry.Stage)
+				return
+			}
+		case archive.HashModeChecksumFile, archive.HashModeVerifyChecksum:
+			if sel.Count != 1 || !sel.AllFiles || sel.SingleFileIsDir {
+				unavailableInv(inv, ReasonSelection, entry.Stage)
+				return
+			}
+		default:
+			unavailableInv(inv, ReasonSelection, entry.Stage)
 			return
 		}
 		if !engineReady(inv, entry, ctx) || !gatesReady(inv, entry, ctx) {
 			return
 		}
-		if !readableInCaps(ctx.Capabilities, format) {
-			unavailableInv(inv, ReasonCodecNotPorted, entry.Stage)
-			return
+		caps := ctx.Capabilities
+		if spec.Mode == archive.HashModeVerifyChecksum || spec.All {
+			if len(caps.Hashers) == 0 {
+				unavailableInv(inv, ReasonCodecNotPorted, entry.Stage)
+				return
+			}
+		} else {
+			for _, name := range spec.Algorithms {
+				if !caps.HasHasher(string(name)) {
+					unavailableInv(inv, ReasonCodecNotPorted, entry.Stage)
+					return
+				}
+			}
 		}
 		availableInv(inv, entry.Stage)
 	case entry.ID == IDArchiveInfo:
@@ -1173,13 +1226,13 @@ var commandTable = []Entry{
 	{ID: IDArchiveCreateAndShare, Kind: KindArchive, Owner: OwnerArchiveEngine, Stage: archive.StageP2, Gates: []archive.Gate{archive.GateCreate, archive.GateShare}, FollowUps: shareFollowUps, Menu: true, Note: "Replaces Compress and email; success shares all successful artifacts through system share only."},
 	{ID: IDArchiveCreate7zAndShare, Kind: KindArchive, Owner: OwnerArchiveEngine, Stage: archive.StageP2, Gates: []archive.Gate{archive.GateCreate, archive.GateShare}, FollowUps: shareFollowUps, Menu: true, Note: "Replaces Compress to .7z and email; no MAPI/SMTP/account path."},
 	{ID: IDArchiveCreateZipAndShare, Kind: KindArchive, Owner: OwnerArchiveEngine, Stage: archive.StageP2, Gates: []archive.Gate{archive.GateCreate, archive.GateShare}, FollowUps: shareFollowUps, Menu: true, Note: "Replaces Compress to .zip and email; no MAPI/SMTP/account path."},
-	{ID: IDArchiveHashCRC32, Kind: KindArchive, Owner: OwnerArchiveEngine, Stage: archive.StageP2, Gates: []archive.Gate{archive.GateRead, archive.GateHash}, Menu: true},
-	{ID: IDArchiveHashCRC64, Kind: KindArchive, Owner: OwnerArchiveEngine, Stage: archive.StageP2, Gates: []archive.Gate{archive.GateRead, archive.GateHash}, Menu: true},
-	{ID: IDArchiveHashSHA1, Kind: KindArchive, Owner: OwnerArchiveEngine, Stage: archive.StageP2, Gates: []archive.Gate{archive.GateRead, archive.GateHash}, Menu: true},
-	{ID: IDArchiveHashSHA256, Kind: KindArchive, Owner: OwnerArchiveEngine, Stage: archive.StageP2, Gates: []archive.Gate{archive.GateRead, archive.GateHash}, Menu: true},
-	{ID: IDArchiveHashAll, Kind: KindArchive, Owner: OwnerArchiveEngine, Stage: archive.StageP2, Gates: []archive.Gate{archive.GateRead, archive.GateHash}, Menu: true, Note: "Original * hash item."},
-	{ID: IDArchiveHashSHA256ToFile, Kind: KindArchive, Owner: OwnerArchiveEngine, Stage: archive.StageP2, Gates: []archive.Gate{archive.GateRead, archive.GateHash}, Menu: true, Note: "Legacy SHA-256 to <file>.sha256."},
-	{ID: IDArchiveTestChecksum, Kind: KindArchive, Owner: OwnerArchiveEngine, Stage: archive.StageP2, Gates: []archive.Gate{archive.GateRead, archive.GateHash}, Menu: true, Note: "Legacy Checksum: Test (hash-mode test)."},
+	{ID: IDArchiveHashCRC32, Kind: KindArchive, Owner: OwnerArchiveEngine, Stage: archive.StageP2, Gates: []archive.Gate{archive.GateHash}, Menu: true},
+	{ID: IDArchiveHashCRC64, Kind: KindArchive, Owner: OwnerArchiveEngine, Stage: archive.StageP2, Gates: []archive.Gate{archive.GateHash}, Menu: true},
+	{ID: IDArchiveHashSHA1, Kind: KindArchive, Owner: OwnerArchiveEngine, Stage: archive.StageP2, Gates: []archive.Gate{archive.GateHash}, Menu: true},
+	{ID: IDArchiveHashSHA256, Kind: KindArchive, Owner: OwnerArchiveEngine, Stage: archive.StageP2, Gates: []archive.Gate{archive.GateHash}, Menu: true},
+	{ID: IDArchiveHashAll, Kind: KindArchive, Owner: OwnerArchiveEngine, Stage: archive.StageP2, Gates: []archive.Gate{archive.GateHash}, Menu: true, Note: "Original * hash item."},
+	{ID: IDArchiveHashSHA256ToFile, Kind: KindArchive, Owner: OwnerArchiveEngine, Stage: archive.StageP2, Gates: []archive.Gate{archive.GateHash}, Menu: true, Note: "Legacy SHA-256 to <file>.sha256; filesystem single regular file only."},
+	{ID: IDArchiveTestChecksum, Kind: KindArchive, Owner: OwnerArchiveEngine, Stage: archive.StageP2, Gates: []archive.Gate{archive.GateHash}, Menu: true, Note: "Legacy Checksum: Test (hash-mode test); filesystem single checksum file only."},
 	{ID: IDArchiveInfo, Kind: KindArchive, Owner: OwnerArchiveEngine, Stage: archive.StageP1, Gates: []archive.Gate{archive.GateRead}, Menu: true, Note: "Archive info/properties from Inspect; distinct from file.properties."},
 	{ID: IDArchiveModifyAdd, Kind: KindArchive, Owner: OwnerArchiveEngine, Stage: archive.StageP3, Gates: []archive.Gate{archive.GateModify}, Menu: true, Note: "True archive-internal add/update with updateMode addAndReplace/updateAndAdd/freshen/synchronize; not a new-archive create."},
 	{ID: IDArchiveModifyDelete, Kind: KindArchive, Owner: OwnerArchiveEngine, Stage: archive.StageP3, Gates: []archive.Gate{archive.GateModify}, Menu: true, Note: "Archive-internal delete rewrites the archive; not an OS trash operation."},

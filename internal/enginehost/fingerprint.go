@@ -243,13 +243,99 @@ func firstFingerprintDifference(old, cur *fingerprintData) string {
 	return ""
 }
 
+// buildHashFingerprint pins every regular file a hash plan will read, plus each
+// walked directory identity and (for checksum file generation) the target root
+// identity. File content is bound by size, mtime and file identity; the worker
+// re-checks identity/size/mtime before and after reading each file. A changed
+// file set makes the plan stale instead of silently hashing different bytes.
+func buildHashFingerprint(h *archive.HashOptions, inputs []string, targetRoot, targetID string, run bool) (*fingerprintData, *Error) {
+	data := &fingerprintData{Version: fingerprintVersion}
+	fail := func(path, what string) *Error {
+		if run {
+			return &Error{Code: CodePlanStale, Stage: "run", Path: path, Message: "plan is stale: " + what + " changed or disappeared (SourceChanged); re-plan", ExitCode: -1}
+		}
+		return &Error{Code: CodeSourceUnavailable, Stage: "source", Path: path, Message: what + " is unavailable", ExitCode: -1}
+	}
+	addFile := func(path string, info os.FileInfo) {
+		data.Entries = append(data.Entries, fingerprintEntry{Kind: "hash-file", Path: path, Size: info.Size(), MTime: info.ModTime().UnixNano(), ID: fileID(info)})
+	}
+	var walk func(dir string) *Error
+	walk = func(dir string) *Error {
+		info, err := os.Lstat(dir)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fail(dir, "hash input directory")
+		}
+		data.Entries = append(data.Entries, fingerprintEntry{Kind: "hash-dir", Path: dir, ID: fileID(info)})
+		children, rerr := os.ReadDir(dir)
+		if rerr != nil {
+			return fail(dir, "hash input directory")
+		}
+		for _, child := range children {
+			path := filepath.Join(dir, child.Name())
+			ci, ierr := child.Info()
+			if ierr != nil {
+				return fail(path, "hash input")
+			}
+			switch {
+			case ci.Mode()&os.ModeSymlink != 0:
+				// Never followed; the worker reports it as an unsafe item instead.
+			case ci.IsDir():
+				if e := walk(path); e != nil {
+					return e
+				}
+			case ci.Mode().IsRegular():
+				addFile(path, ci)
+			default:
+				// Special files are reported and skipped by the worker.
+			}
+		}
+		return nil
+	}
+	for _, path := range inputs {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return nil, fail(path, "hash input")
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fail(path, "hash input")
+		}
+		switch {
+		case info.Mode().IsRegular():
+			addFile(path, info)
+		case info.IsDir():
+			if h == nil || h.Mode != archive.HashModeDigest || !h.Recursive {
+				return nil, fail(path, "hash input directory")
+			}
+			if e := walk(path); e != nil {
+				return nil, e
+			}
+		default:
+			return nil, fail(path, "hash input")
+		}
+	}
+	if h != nil && h.Mode == archive.HashModeChecksumFile && targetRoot != "" {
+		data.Entries = append(data.Entries, fingerprintEntry{Kind: "target-root", Path: targetRoot, ID: targetID})
+	}
+	return data, nil
+}
+
 // verifyPlanFingerprint recomputes every source/target identity from the plan
 // and rejects a mismatch as PlanStale before any operation is attempted. It
 // uses the plan's own Source/Target, so a plan from another Engine instance
 // with the same build/snapshot is still checked.
 func verifyPlanFingerprint(e *Engine, plan archive.OperationPlan) *Error {
 	var targetID string
-	if plan.Operation == archive.OperationExtract || plan.Operation == archive.OperationCreate {
+	switch {
+	case plan.Operation == archive.OperationExtract || plan.Operation == archive.OperationCreate:
+		id, handle, terr := targetRootState(plan.Target.Root, false)
+		if handle != nil {
+			_ = handle.Close()
+		}
+		if terr != nil {
+			return terr
+		}
+		targetID = id
+	case plan.Operation == archive.OperationHash && plan.Hash != nil && plan.Hash.Mode == archive.HashModeChecksumFile:
 		id, handle, terr := targetRootState(plan.Target.Root, false)
 		if handle != nil {
 			_ = handle.Close()
@@ -259,7 +345,17 @@ func verifyPlanFingerprint(e *Engine, plan archive.OperationPlan) *Error {
 		}
 		targetID = id
 	}
-	actual, ferr := buildFingerprint(plan.Operation, plan.Source.Archive, plan.Source.Inputs, plan.Target.Root, targetID, true)
+	var actual *fingerprintData
+	var ferr *Error
+	if plan.Operation == archive.OperationHash && plan.Hash != nil {
+		hashInputs := plan.Source.Inputs
+		if plan.Source.Archive != nil {
+			hashInputs = []string{plan.Source.Archive.Path}
+		}
+		actual, ferr = buildHashFingerprint(plan.Hash, hashInputs, plan.Target.Root, targetID, true)
+	} else {
+		actual, ferr = buildFingerprint(plan.Operation, plan.Source.Archive, plan.Source.Inputs, plan.Target.Root, targetID, true)
+	}
 	if ferr != nil {
 		return ferr
 	}

@@ -89,6 +89,18 @@ type testMsg struct {
 	Path string `json:"path"`
 }
 
+// hashMsg asks for streaming hashes of regular files. Inputs are absolute
+// paths; directories are walked only when recursive is true and symbolic links
+// are never followed. Algorithms are runtime hasher names; an empty list or an
+// unknown name is rejected instead of selecting a default.
+type hashMsg struct {
+	Type       string   `json:"type"`
+	ID         uint64   `json:"id"`
+	Inputs     []string `json:"inputs"`
+	Algorithms []string `json:"algorithms"`
+	Recursive  bool     `json:"recursive,omitempty"`
+}
+
 type extractMsg struct {
 	Type        string `json:"type"`
 	ID          uint64 `json:"id"`
@@ -173,6 +185,7 @@ var allowedKeys = map[string]map[string]bool{
 	"extractApproved": {"type": true, "id": true, "path": true, "stageFd": true, "stageIdentity": true, "entries": true, "limits": true},
 	"createToStage":   {"type": true, "id": true, "stageFd": true, "stageIdentity": true, "archive": true, "format": true, "inputs": true, "properties": true, "needsPassword": true, "limits": true},
 	"create":          {"type": true, "id": true, "archive": true, "format": true, "inputs": true, "properties": true, "needsPassword": true},
+	"hash":            {"type": true, "id": true, "inputs": true, "algorithms": true, "recursive": true},
 	"capabilities":    {"type": true, "id": true},
 	"answer":          {"type": true, "promptId": true, "value": true},
 	"cancel":          {"type": true, "id": true},
@@ -227,6 +240,8 @@ func decodeInbound(payload []byte) (any, *protoError) {
 		target = &createToStageMsg{}
 	case "create":
 		target = &createMsg{}
+	case "hash":
+		target = &hashMsg{}
 	case "capabilities":
 		target = &capabilitiesMsg{}
 	case "answer":
@@ -273,6 +288,8 @@ func requestID(m any) uint64 {
 	case *createToStageMsg:
 		return v.ID
 	case *createMsg:
+		return v.ID
+	case *hashMsg:
 		return v.ID
 	case *capabilitiesMsg:
 		return v.ID
@@ -326,6 +343,10 @@ type doneMsg struct {
 	FailureCount *uint64      `json:"failureCount,omitempty"`
 	Archive      *archiveInfo `json:"archive,omitempty"`
 	Capabilities *engineCaps  `json:"capabilities,omitempty"`
+	// Hashes and HashFailures are the typed hash result. A per-item failure keeps
+	// status ok so partial honest results are not mistaken for a protocol error.
+	Hashes       []hashFileResult `json:"hashes,omitempty"`
+	HashFailures []hashFailure    `json:"hashFailures,omitempty"`
 }
 
 type errorMsg struct {

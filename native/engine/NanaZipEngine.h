@@ -195,6 +195,24 @@ NZStatus nz_initialize(const char *moduleDirectory, char **message);
 // Returns NULL before a successful nz_initialize.
 const NZCapabilities *nz_capabilities(void);
 
+// Streaming hasher over the hashers reported by nz_capabilities(). The
+// algorithm is a runtime hasher name (for example "CRC32" or "SHA256"); it is
+// resolved against the loaded modules' IHashers, never a built-in list. The
+// digest is raw IHasher output; text formatting follows NanaZip's HashHexToString.
+typedef struct NZHasher NZHasher;
+
+// On failure *hasher is NULL and *message is a malloc'd description the caller
+// frees. Unknown algorithms return NZStatusUnsupported; no default is chosen.
+NZStatus nz_hash_create(const char *algorithm, NZHasher **hasher, char **message);
+// Updates the running hash. size may span several UInt32-sized chunks.
+NZStatus nz_hash_update(NZHasher *hasher, const uint8_t *data, uint64_t size, char **message);
+// Finalizes once. Sets *digestSize to the required size; if digestCapacity is
+// too small the call fails with NZStatusFailed and *digestSize reports the need.
+NZStatus nz_hash_final(NZHasher *hasher, uint8_t *digest, uint32_t digestCapacity,
+                       uint32_t *digestSize, char **message);
+// Releases a hasher. NULL is ignored. After final the hasher may be destroyed.
+void nz_hash_destroy(NZHasher *hasher);
+
 // On failure returns NULL, sets *status, and sets *message to a malloc'd
 // description the caller frees.
 NZArchive *nz_open(const char *path, const NZCallbacks *callbacks, NZStatus *status, char **message);

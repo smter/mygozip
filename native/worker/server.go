@@ -204,6 +204,8 @@ func (s *server) handle(req request) {
 		s.handleCreateToStage(se, m)
 	case *createMsg:
 		s.handleCreate(se, m)
+	case *hashMsg:
+		s.handleHash(se, m)
 	case *capabilitiesMsg:
 		s.respond(se, doneMsg{Type: "done", ID: m.ID, Status: "ok", Capabilities: &s.caps})
 	default:

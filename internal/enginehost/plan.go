@@ -252,6 +252,9 @@ func (e *Engine) Plan(ctx context.Context, req archive.Request) (archive.Operati
 	if !overwrite.Valid() {
 		return archive.OperationPlan{}, invalidPlan("unknown overwrite policy")
 	}
+	if req.Operation != archive.OperationHash && req.Hash != nil {
+		return archive.OperationPlan{}, invalidPlan("hash options apply only to hash operations")
+	}
 	switch req.Operation {
 	case archive.OperationTest:
 		return e.planTest(ctx, req, overwrite)
@@ -259,7 +262,15 @@ func (e *Engine) Plan(ctx context.Context, req archive.Request) (archive.Operati
 		return e.planExtract(ctx, req, overwrite)
 	case archive.OperationCreate:
 		return e.planCreate(req, overwrite)
-	case archive.OperationHash, archive.OperationModify:
+	case archive.OperationHash:
+		if req.Hash == nil {
+			return archive.OperationPlan{}, &Error{
+				Code: CodeUnsupported, Stage: "plan", ExitCode: -1,
+				Message: "hash planning requires typed hash options; a bare hash request has no algorithm or mode and no legacy bridge exists",
+			}
+		}
+		return e.planHash(ctx, req, overwrite)
+	case archive.OperationModify:
 		return archive.OperationPlan{}, &Error{
 			Code: CodeUnsupported, Stage: "plan", ExitCode: -1,
 			Message: fmt.Sprintf("%s planning is not available in this build: the request model has no hash algorithm or update-mode field and no engine bridge exists", req.Operation),

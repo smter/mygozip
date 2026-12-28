@@ -731,6 +731,9 @@ type Capabilities struct {
 	SnapshotID string             `json:"snapshotId"`
 	Build      BuildInfo          `json:"build"`
 	Formats    []FormatCapability `json:"formats"`
+	// Hashers is the live set of hashers reported by the compiled runtime for
+	// this build. It is projected from the worker snapshot, not a static table.
+	Hashers []RuntimeHasher `json:"hashers,omitempty"`
 	// SupportsSafeExtract reports that the live build can run the verified safe
 	// extraction path: the runtime can extract at least one format and both the
 	// read and safe-extraction gates are verified. ProjectCapabilities is its
@@ -755,6 +758,20 @@ func (c Capabilities) Validate() error {
 			return fmt.Errorf("%w: duplicate format %q", ErrInvalid, fc.Format)
 		}
 		seen[fc.Format] = struct{}{}
+	}
+	seenHashers := make(map[string]struct{}, len(c.Hashers))
+	for _, h := range c.Hashers {
+		if !HashName(h.Name).Valid() {
+			return fmt.Errorf("%w: invalid hasher name %q", ErrInvalid, h.Name)
+		}
+		if h.DigestSize == 0 || h.DigestSize > 128 {
+			return fmt.Errorf("%w: hasher %q has invalid digest size %d", ErrInvalid, h.Name, h.DigestSize)
+		}
+		key := strings.ToLower(h.Name)
+		if _, dup := seenHashers[key]; dup {
+			return fmt.Errorf("%w: duplicate hasher %q", ErrInvalid, h.Name)
+		}
+		seenHashers[key] = struct{}{}
 	}
 	return nil
 }
@@ -877,7 +894,7 @@ func (s Source) validateFor(op Operation) error {
 			return fmt.Errorf("%w: create takes inputs, not an archive source", ErrInvalid)
 		}
 		return validateInputs(s.Inputs)
-	case OperationExtract, OperationTest, OperationHash:
+	case OperationExtract, OperationTest:
 		if s.Archive == nil {
 			return fmt.Errorf("%w: %s needs an archive source", ErrInvalid, op)
 		}
@@ -888,6 +905,20 @@ func (s Source) validateFor(op Operation) error {
 			return fmt.Errorf("%w: %s takes only an archive source", ErrInvalid, op)
 		}
 		return nil
+	case OperationHash:
+		if s.Archive != nil && len(s.Inputs) > 0 {
+			return fmt.Errorf("%w: hash takes an archive file or keyed inputs, not both", ErrInvalid)
+		}
+		if s.Archive == nil && len(s.Inputs) == 0 {
+			return fmt.Errorf("%w: hash needs an archive file or inputs", ErrInvalid)
+		}
+		if s.Archive != nil {
+			if err := s.Archive.Validate(); err != nil {
+				return err
+			}
+			return nil
+		}
+		return validateInputs(s.Inputs)
 	case OperationModify:
 		if s.Archive == nil {
 			return fmt.Errorf("%w: modify needs an archive source", ErrInvalid)
@@ -1004,8 +1035,12 @@ type OperationPlan struct {
 	// Modify may carry compression parameters or omit them, and Hash never
 	// carries them.
 	Parameters *ResolvedParameters `json:"parameters,omitempty"`
-	Overwrite  OverwritePolicy     `json:"overwrite"`
-	Warnings   []Warning           `json:"warnings,omitempty"`
+	// Hash is the typed hashing selection. It is required for a hash plan that
+	// hashes keyed inputs and absent for every other operation; an old
+	// archive-source-only hash plan remains valid without it.
+	Hash      *HashOptions    `json:"hash,omitempty"`
+	Overwrite OverwritePolicy `json:"overwrite"`
+	Warnings  []Warning       `json:"warnings,omitempty"`
 }
 
 // Validate checks the plan's own invariants without consulting a capability
@@ -1024,7 +1059,7 @@ func (p OperationPlan) Validate() error {
 	if !p.Operation.Valid() {
 		return fmt.Errorf("%w: unknown operation %q", ErrInvalid, p.Operation)
 	}
-	if !p.Format.Valid() {
+	if (p.Operation != OperationHash || p.Format != "") && !p.Format.Valid() {
 		return fmt.Errorf("%w: invalid format %q", ErrInvalid, p.Format)
 	}
 	if !p.Overwrite.Valid() {
@@ -1042,14 +1077,29 @@ func (p OperationPlan) Validate() error {
 		}
 	}
 	switch p.Operation {
-	case OperationExtract, OperationTest, OperationHash:
+	case OperationExtract, OperationTest:
 		if p.Parameters != nil {
 			return fmt.Errorf("%w: %s plan must not carry compression parameters", ErrInvalid, p.Operation)
+		}
+	case OperationHash:
+		if p.Parameters != nil {
+			return fmt.Errorf("%w: hash plan must not carry compression parameters", ErrInvalid)
+		}
+		if p.Hash != nil {
+			if err := p.Hash.Validate(); err != nil {
+				return err
+			}
+		}
+		if len(p.Source.Inputs) > 0 && p.Hash == nil {
+			return fmt.Errorf("%w: hash plan has no typed hash options", ErrInvalid)
 		}
 	case OperationCreate:
 		if p.Parameters == nil {
 			return fmt.Errorf("%w: create plan has no resolved parameters", ErrInvalid)
 		}
+	}
+	if p.Operation != OperationHash && p.Hash != nil {
+		return fmt.Errorf("%w: %s plan must not carry hash options", ErrInvalid, p.Operation)
 	}
 	if p.Parameters != nil {
 		if err := p.Parameters.Validate(); err != nil {
@@ -1077,6 +1127,9 @@ func (p OperationPlan) ValidateAgainst(c Capabilities) error {
 	}
 	if p.Build != c.Build {
 		return fmt.Errorf("%w: plan build does not match the capability build", ErrUnsupported)
+	}
+	if p.Operation == OperationHash && p.Hash != nil {
+		return validateHashAgainst(*p.Hash, c)
 	}
 	fc, ok := c.Format(p.Format)
 	if !ok {
@@ -1146,6 +1199,9 @@ type Request struct {
 	// absent so Plan resolves their omit or sendDefault behaviour from the schema.
 	CustomParameters []Property      `json:"customParameters,omitempty"`
 	Overwrite        OverwritePolicy `json:"overwrite"`
+	// Hash is the typed hashing selection for OperationHash. It never carries
+	// raw engine properties, credentials or a default algorithm.
+	Hash *HashOptions `json:"hash,omitempty"`
 }
 
 // validateCustomParameters applies the same rules to request overrides that
@@ -1354,6 +1410,10 @@ type RunResult struct {
 	Failures    []ItemFailure `json:"failures,omitempty"`
 	Artifacts   []string      `json:"artifacts,omitempty"`
 	Warnings    []Warning     `json:"warnings,omitempty"`
+	// Hashes carries typed digest results for hash operations. Checksum is the
+	// typed verification report; neither ever contains a password or file bytes.
+	Hashes   []FileHash      `json:"hashes,omitempty"`
+	Checksum *ChecksumReport `json:"checksum,omitempty"`
 }
 
 // Validate checks status/count agreement, failures, warnings and artifact paths.
@@ -1377,6 +1437,16 @@ func (r RunResult) Validate() error {
 	}
 	for _, warning := range r.Warnings {
 		if err := warning.Validate(); err != nil {
+			return err
+		}
+	}
+	for _, h := range r.Hashes {
+		if err := h.Validate(); err != nil {
+			return err
+		}
+	}
+	if r.Checksum != nil {
+		if err := r.Checksum.Validate(); err != nil {
 			return err
 		}
 	}

@@ -428,6 +428,43 @@ const (
 	HashChecksumTest HashAlgorithm = "checksumTest"
 )
 
+// Valid reports whether a is one of the seven legacy hash command targets.
+func (a HashAlgorithm) Valid() bool {
+	_, ok := hashCommandSpecs[a]
+	return ok
+}
+
+// HashSpec is the catalog's single mapping from a legacy hash command to its
+// typed hash mode and runtime hasher names. Hashers are never hard-coded: the
+// names below are the runtime names that must exist in the live snapshot.
+type HashSpec struct {
+	Algorithm  HashAlgorithm
+	Mode       HashMode
+	Algorithms []HashName // explicit runtime names; empty for All or verification
+	All        bool       // digest every hasher present in the live snapshot
+}
+
+var hashCommandSpecs = map[HashAlgorithm]HashSpec{
+	HashCRC32:        {Algorithm: HashCRC32, Mode: HashModeDigest, Algorithms: []HashName{"CRC32"}},
+	HashCRC64:        {Algorithm: HashCRC64, Mode: HashModeDigest, Algorithms: []HashName{"CRC64"}},
+	HashSHA1:         {Algorithm: HashSHA1, Mode: HashModeDigest, Algorithms: []HashName{"SHA1"}},
+	HashSHA256:       {Algorithm: HashSHA256, Mode: HashModeDigest, Algorithms: []HashName{"SHA256"}},
+	HashAll:          {Algorithm: HashAll, Mode: HashModeDigest, All: true},
+	HashSHA256ToFile: {Algorithm: HashSHA256ToFile, Mode: HashModeChecksumFile, Algorithms: []HashName{"SHA256"}},
+	HashChecksumTest: {Algorithm: HashChecksumTest, Mode: HashModeVerifyChecksum},
+}
+
+// HashSpec returns the catalog mapping for one legacy hash command target.
+// The returned slice is a copy; callers cannot mutate catalog data.
+func (c *Catalog) HashSpec(algorithm HashAlgorithm) (HashSpec, bool) {
+	spec, ok := hashCommandSpecs[algorithm]
+	if !ok {
+		return HashSpec{}, false
+	}
+	spec.Algorithms = append([]HashName(nil), spec.Algorithms...)
+	return spec, true
+}
+
 // UpdateMode is one of the original four archive update modes.
 type UpdateMode string
 
@@ -716,7 +753,31 @@ func ProjectCapabilities(in ProjectInput) (Capabilities, error) {
 		formats = append(formats, *fc)
 	}
 	sort.Slice(formats, func(i, j int) bool { return formats[i].Format < formats[j].Format })
-	result := Capabilities{SnapshotID: in.SnapshotID, Build: build, Formats: formats, SupportsSafeExtract: supportsSafeExtract}
+	// Hashers are the live runtime's compiled hashers, projected without a static
+	// table. Extra modules can raise the count later, so no 17/47 constant is
+	// assumed here; malformed or duplicate records are ignored rather than
+	// fabricating support.
+	hashers := make([]RuntimeHasher, 0, len(in.Runtime.Hashers))
+	seenHashers := make(map[string]struct{}, len(in.Runtime.Hashers))
+	for _, h := range in.Runtime.Hashers {
+		if !HashName(h.Name).Valid() || h.DigestSize == 0 || h.DigestSize > 128 {
+			continue
+		}
+		key := strings.ToLower(h.Name)
+		if _, dup := seenHashers[key]; dup {
+			continue
+		}
+		seenHashers[key] = struct{}{}
+		hashers = append(hashers, RuntimeHasher{Name: h.Name, DigestSize: h.DigestSize})
+	}
+	sort.Slice(hashers, func(i, j int) bool {
+		a, b := strings.ToLower(hashers[i].Name), strings.ToLower(hashers[j].Name)
+		if a != b {
+			return a < b
+		}
+		return hashers[i].Name < hashers[j].Name
+	})
+	result := Capabilities{SnapshotID: in.SnapshotID, Build: build, Formats: formats, Hashers: hashers, SupportsSafeExtract: supportsSafeExtract}
 	if err := result.Validate(); err != nil {
 		return Capabilities{}, fmt.Errorf("project capabilities: %w", err)
 	}

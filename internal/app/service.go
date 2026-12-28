@@ -144,6 +144,7 @@ func copyCapabilities(c archive.Capabilities) archive.Capabilities {
 		fc.WriteEncryption = append([]archive.EncryptionSupport(nil), fc.WriteEncryption...)
 		out.Formats[i] = fc
 	}
+	out.Hashers = append([]archive.RuntimeHasher(nil), c.Hashers...)
 	return out
 }
 

@@ -37,7 +37,7 @@ func (e *Engine) Run(ctx context.Context, plan archive.OperationPlan, opts archi
 		return archive.RunResult{}, &Error{Code: CodePlanStale, Stage: "run", Path: path, Message: "plan is stale: engine build or capability snapshot changed; re-plan", ExitCode: -1}
 	}
 	switch plan.Operation {
-	case archive.OperationTest, archive.OperationExtract:
+	case archive.OperationTest, archive.OperationExtract, archive.OperationHash:
 		if err := plan.ValidateAgainst(e.caps); err != nil {
 			return archive.RunResult{}, archivePlanError("run", path, err)
 		}
@@ -71,6 +71,11 @@ func (e *Engine) Run(ctx context.Context, plan archive.OperationPlan, opts archi
 			return archive.RunResult{}, stagedFormatUnsupported("archive creation", plan.Format, plan.Target.Root)
 		}
 		return e.runCreate(ctx, plan, opts)
+	case archive.OperationHash:
+		if !e.gates.Verified(archive.GateHash) {
+			return archive.RunResult{}, unsupportedRun("hashing", plan)
+		}
+		return e.runHash(ctx, plan, opts)
 	}
 	return archive.RunResult{}, &Error{Code: CodeUnsupported, Stage: "run", Path: path, Message: "operation is not available in this build", ExitCode: -1}
 }

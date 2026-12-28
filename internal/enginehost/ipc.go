@@ -116,15 +116,17 @@ type helloAckWire struct {
 }
 
 type doneWire struct {
-	Type         string           `json:"type"`
-	ID           *uint64          `json:"id"`
-	Status       *string          `json:"status"`
-	Message      string           `json:"message"`
-	FileCount    *uint64          `json:"fileCount"`
-	FolderCount  *uint64          `json:"folderCount"`
-	FailureCount *uint64          `json:"failureCount"`
-	Archive      *archiveWire     `json:"archive"`
-	Capabilities *RawCapabilities `json:"capabilities"`
+	Type         string            `json:"type"`
+	ID           *uint64           `json:"id"`
+	Status       *string           `json:"status"`
+	Message      string            `json:"message"`
+	FileCount    *uint64           `json:"fileCount"`
+	FolderCount  *uint64           `json:"folderCount"`
+	FailureCount *uint64           `json:"failureCount"`
+	Archive      *archiveWire      `json:"archive"`
+	Capabilities *RawCapabilities  `json:"capabilities"`
+	Hashes       []hashFileWire    `json:"hashes"`
+	HashFailures []hashFailureWire `json:"hashFailures"`
 }
 
 type errorWire struct {
@@ -196,7 +198,7 @@ func validRawStatus(s RawStatus) bool {
 
 var frameFields = map[string]map[string]bool{
 	"helloAck":    {"type": true, "protocol": true, "abiVersion": true, "manifest": true, "capabilities": true, "limits": true},
-	"done":        {"type": true, "id": true, "status": true, "message": true, "fileCount": true, "folderCount": true, "failureCount": true, "archive": true, "capabilities": true},
+	"done":        {"type": true, "id": true, "status": true, "message": true, "fileCount": true, "folderCount": true, "failureCount": true, "archive": true, "capabilities": true, "hashes": true, "hashFailures": true},
 	"error":       {"type": true, "id": true, "code": true, "message": true},
 	"prompt":      {"type": true, "id": true, "promptId": true, "kind": true, "message": true},
 	"progress":    {"type": true, "id": true, "completed": true, "total": true, "path": true},

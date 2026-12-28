@@ -223,6 +223,7 @@ func copyCapabilities(c archive.Capabilities) archive.Capabilities {
 		}
 		out.Formats[i] = fc
 	}
+	out.Hashers = append([]archive.RuntimeHasher(nil), c.Hashers...)
 	return out
 }
 

@@ -73,6 +73,13 @@ type Pane struct {
 	// both keep a cancelled or superseded auto refresh from applying its result.
 	autoLoadRun int
 	loadAuto    bool
+
+	// autoPending identifies the automatic archive reload this pane has in
+	// flight (its location, metadata fingerprint and load token). The watcher
+	// compares it so a slow Inspect is not restarted every poll tick, while a
+	// newer fingerprint can still cancel it. Maintained on the UI thread by
+	// auto_refresh.go.
+	autoPending autoPending
 }
 
 func newPane(c *Controller, idx int, loc location) *Pane {

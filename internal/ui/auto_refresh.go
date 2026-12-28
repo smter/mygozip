@@ -69,6 +69,17 @@ type watchResult struct {
 	changed bool
 }
 
+// autoPending identifies the one automatic archive reload the watcher has in
+// flight for a pane. The token, location key and fingerprint are compared on
+// the UI thread so a late completion from an older load can never clear or
+// replace a newer request's pending state.
+type autoPending struct {
+	active bool
+	token  int
+	locKey string
+	fp     string
+}
+
 // startAutoRefresh starts (or restarts) the poll loop with an immediate probe.
 // It is called when the window's first work starts and when the user turns
 // Auto Refresh back on, so changes missed while it was off are picked up at
@@ -103,7 +114,11 @@ func (c *Controller) stopAutoRefresh() {
 	// in the engine; cancel it too, and the generation bump makes its late
 	// result a no-op.
 	for _, p := range c.panes {
-		if p != nil && p.loadAuto {
+		if p == nil {
+			continue
+		}
+		p.autoPending = autoPending{}
+		if p.loadAuto {
 			p.cancelLoad()
 			p.loadAuto = false
 		}
@@ -299,7 +314,7 @@ func (c *Controller) probeWatch(ctx context.Context, targets []watchTarget) []wa
 // (turning Auto Refresh off) does not silently swallow the external change.
 func (c *Controller) applyWatchResults(results []watchResult) {
 	for _, r := range results {
-		if !r.changed || r.idx < 0 || r.idx >= len(c.panes) {
+		if r.idx < 0 || r.idx >= len(c.panes) {
 			continue
 		}
 		p := c.panes[r.idx]
@@ -307,14 +322,64 @@ func (c *Controller) applyWatchResults(results []watchResult) {
 		if p.token != r.token || snap.Loc.key() != r.locKey || !snap.Loaded || snap.Loading {
 			continue
 		}
-		if snap.Loc.kind == locArchive {
-			// Never serve the cached listing of an archive whose file changed.
-			delete(c.archives, snap.Loc.archivePath)
-		} else {
+		if snap.Loc.kind != locArchive {
+			if !r.changed {
+				continue
+			}
 			p.watchFP = r.fp
+			p.autoLoadRun = c.autoRun
+			c.startLoad(p, snap.Loc, loadAuto, nil)
+			continue
 		}
+		// Archive pane: an automatic reload may take a long time inside Inspect.
+		// Track the exact request (location, fingerprint, load token) so a poll
+		// tick for the same fingerprint leaves it alone, while a newer
+		// fingerprint can still cancel it and start over.
+		if p.loadAuto {
+			pending := p.autoPending
+			if pending.active && pending.token == p.token && pending.locKey == r.locKey && pending.fp == r.fp {
+				// Same path and fingerprint already in flight: let it finish.
+				continue
+			}
+			// The source changed again while the request was running (or the
+			// in-flight request has no matching pending state). Cancel it and
+			// invalidate its late completion, then either start over for the new
+			// fingerprint or drop the request if the source reverted to what is
+			// already shown.
+			p.cancelLoad()
+			p.loadAuto = false
+			p.token++
+			p.autoPending = autoPending{}
+			if r.fp == p.watchFP {
+				continue
+			}
+		} else {
+			pending := p.autoPending
+			forced := false
+			if pending.active {
+				if pending.token != p.token || pending.locKey != r.locKey {
+					// Navigation or a manual load superseded the request; forget it.
+					p.autoPending = autoPending{}
+				} else if pending.fp == p.watchFP {
+					// The request completed for exactly the fingerprint it asked for.
+					p.autoPending = autoPending{}
+				} else {
+					// The load settled on different metadata than it was started
+					// for: the source moved during the Inspect, so the result cannot
+					// be trusted as current. Load again for the current source.
+					p.autoPending = autoPending{}
+					forced = true
+				}
+			}
+			if !r.changed && !forced {
+				continue
+			}
+		}
+		// Never serve the cached listing of an archive whose file changed.
+		delete(c.archives, snap.Loc.archivePath)
 		p.autoLoadRun = c.autoRun
 		c.startLoad(p, snap.Loc, loadAuto, nil)
+		p.autoPending = autoPending{active: true, token: p.token, locKey: r.locKey, fp: r.fp}
 	}
 }
 
@@ -330,6 +395,9 @@ func (c *Controller) autoArchiveStale(p *Pane, prev paneSnap, token int, key, fp
 	}
 	p.watchFP = fp
 	p.loadAuto = false
+	if p.autoPending.active && p.autoPending.token == token && p.autoPending.locKey == prev.Loc.key() {
+		p.autoPending = autoPending{}
+	}
 	p.cancel = nil
 	prev.Loading = false
 	p.snap.Set(prev)

@@ -24,9 +24,13 @@ func batchKindConflict(batch *batchState, kind taskKind, id task.BatchID) error 
 	return nil
 }
 
-// archiveLocks returns the coordination paths for an archive plan: its target
-// root, or for a read-only plan without a target, the archive's directory.
+// archiveLocks returns the coordination paths for an archive or hash plan.
+// Hash plans are routed to their typed sources below; every other archive
+// plan keeps the original target-root / archive-directory rule.
 func archiveLocks(plan archive.OperationPlan) ([]task.TargetKey, error) {
+	if plan.Operation == archive.OperationHash && plan.Hash != nil {
+		return hashLocks(plan)
+	}
 	var raw string
 	switch {
 	case plan.Target.Root != "":
@@ -41,6 +45,69 @@ func archiveLocks(plan archive.OperationPlan) ([]task.TargetKey, error) {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidIntent, err)
 	}
 	return []task.TargetKey{key}, nil
+}
+
+// hashLocks returns the coordination paths for a hash plan. Hash plans carry
+// no archive target for digest or verify, so the paths come from the typed
+// plan only: each source input root as written, never stat'ed or rewritten.
+//
+//   - digest: every input root itself. An archive-bytes digest locks the
+//     archive file path itself. Sibling input directories stay independent,
+//     so hashing /base/a and /base/b can run in parallel.
+//   - checksumFile: the target root plus every source input; minimalLocks
+//     keeps the ancestor, so a source in the target directory is covered by
+//     the same directory lock.
+//   - verifyChecksum: the checksum file's parent directory. Every strict
+//     relative entry the plan accepted lives under that parent, so the
+//     parent lock covers the whole referenced subtree.
+//
+// FileOps plans lock their sources and source/target parent directories, so
+// any rename, delete, trash or source mutation still overlaps these locks
+// through the shared ancestor and case/NFC folding rules.
+func hashLocks(plan archive.OperationPlan) ([]task.TargetKey, error) {
+	if plan.Hash == nil {
+		return nil, fmt.Errorf("%w: hash plan has no typed hash options to coordinate on", ErrInvalidIntent)
+	}
+	var raw []string
+	add := func(p string) {
+		if p != "" {
+			raw = append(raw, p)
+		}
+	}
+	switch plan.Hash.Mode {
+	case archive.HashModeDigest:
+		if plan.Source.Archive != nil {
+			add(plan.Source.Archive.Path)
+		}
+		for _, input := range plan.Source.Inputs {
+			add(input)
+		}
+	case archive.HashModeChecksumFile:
+		add(plan.Target.Root)
+		for _, input := range plan.Source.Inputs {
+			add(input)
+		}
+	case archive.HashModeVerifyChecksum:
+		for _, input := range plan.Source.Inputs {
+			if input != "" {
+				add(filepath.Dir(input))
+			}
+		}
+	default:
+		return nil, fmt.Errorf("%w: unknown hash mode %q", ErrInvalidIntent, plan.Hash.Mode)
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("%w: hash plan has no input to coordinate on", ErrInvalidIntent)
+	}
+	keys := make([]task.TargetKey, 0, len(raw))
+	for _, p := range raw {
+		key, err := task.NewTargetKey(p)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidIntent, err)
+		}
+		keys = append(keys, key)
+	}
+	return minimalLocks(keys), nil
 }
 
 // fileLocks returns the coordination paths for a file plan. It covers every

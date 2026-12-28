@@ -321,16 +321,17 @@ func TestPlannedLinkChainCannotBypassTargetGuard(t *testing.T) {
 		if !errors.Is(err, ErrPathChanged) {
 			t.Fatalf("Commit = %v, want ErrPathChanged", err)
 		}
-		if res.Links != 1 {
-			t.Fatalf("Commit result = %+v, want only the earlier planned link", res)
+		if res.Links != 0 {
+			t.Fatalf("Commit result = %+v, want no links published before whole-graph validation", res)
 		}
 		assertHostAbsent(t, filepath.Join(dir, "escape-link"))
-		if got := readHost(t, filepath.Join(dir, "planned")+"/../secret.txt"); got != "OUTSIDE" {
-			t.Fatalf("chain sanity: got %q, want OUTSIDE; planned->root plus .. must be the escape the guard blocks", got)
+		assertHostAbsent(t, filepath.Join(dir, "planned"))
+		if got := readHost(t, filepath.Join(dir, "secret.txt")); got != "INSIDE" {
+			t.Fatalf("in-root secret = %q, want INSIDE", got)
 		}
 		if _, err := root.Cleanup(stage); err != nil {
 			t.Fatalf("Cleanup: %v", err)
 		}
-		assertTargets(t, dir, "planned", "secret.txt")
+		assertTargets(t, dir, "secret.txt")
 	})
 }

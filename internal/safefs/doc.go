@@ -21,13 +21,21 @@
 // immediately before the atomic replace and returns [ErrPathChanged] when the
 // target is missing, is no longer a regular file, or has a different identity.
 //
-// A symbolic link target is checked in its raw traversal order against the
-// current target tree. Each existing component before the final one must be a
-// real directory opened without following links, and an existing final entry
-// may not be a link or reparse point. A missing component makes the link
-// dangling, except that a later ".." is rejected when it would depend on how
-// the missing path is created (for example by a link published later in the
-// same commit); the stored target text is never rewritten.
+// A symbolic link target is resolved in raw traversal order against the
+// existing target tree plus an immutable index of every approved link in the
+// same commit. Existing components are inspected and opened without following
+// links; an existing component may not be a link or reparse point. When the
+// walk reaches an approved link path, that link's raw target is resolved from
+// the link's parent and the remaining components continue from the result.
+// Missing components make the link dangling unless followed by ".."; a missing
+// component that a later ".." would depend on fails closed. Planned link
+// cycles, chains deeper than 31 links, or resolutions beyond the per-link or
+// per-batch expansion budget are rejected. All approved links are validated as
+// one batch before any link is published, so archive order cannot make a link
+// look safe only until a later link is created; links are then published with
+// dependencies first. Planned link paths that already exist, existing links or
+// reparse points in a parent or target position, and files used as parent
+// components reject the batch. The stored target text is never rewritten.
 //
 // This is application-layer protection, not an OS sandbox. A same-user
 // process can still write anywhere that user can write. Three limits follow
@@ -39,9 +47,9 @@
 //   - Identity verification of an overwritten target happens before the
 //     atomic rename. A replacement in the final instant between that check
 //     and rename cannot be made conditional by these platform APIs.
-//   - A symlink commit rejects a target path that currently resolves through
-//     or to a link or reparse point, but a same-user process can replace a
-//     target component after that check.
+//   - The link graph is validated once before any link is published and links
+//     are then published in dependency order, but a same-user process can
+//     replace target components or create entries after that check.
 //
 // # Platform support
 //

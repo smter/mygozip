@@ -7,10 +7,14 @@ import (
 )
 
 // Commit validates the staged tree against files and publishes each entry into
-// the target root with handle-relative operations. On error it stops before
-// the failing entry; earlier entries remain published and the result counts
-// them. Commit does not remove the staging directory; call [Root.Cleanup]
-// afterwards, including after an error or cancellation.
+// the target root with handle-relative operations. Directories and regular
+// files are published first; the complete approved symlink graph is then
+// validated against the current target tree and the immutable planned index
+// before any symlink is published, and links are published in dependency order.
+// On error it stops before the failing entry; earlier directories, files, or
+// links already published remain and the result counts them. A rejected link
+// graph publishes no links. Commit does not remove the staging directory; call
+// [Root.Cleanup] afterwards, including after an error or cancellation.
 func (r *Root) Commit(stage *Stage, files []OutputMappingFile) (CommitResult, error) {
 	var res CommitResult
 	if stage == nil {
@@ -81,10 +85,12 @@ func (r *Root) Commit(stage *Stage, files []OutputMappingFile) (CommitResult, er
 		}
 		res.Files++
 	}
-	for _, m := range files {
-		if m.Kind != OutputSymlink {
-			continue
-		}
+	links, err := validatePlannedLinks(r.dir, files)
+	if err != nil {
+		return res, err
+	}
+	for _, link := range links {
+		m := OutputMappingFile{Path: link.path, Kind: OutputSymlink, LinkTarget: link.target}
 		created, cerr := commitLink(r.dir, stage.dir, m)
 		res.Dirs += created
 		if cerr != nil {
@@ -200,9 +206,6 @@ func commitLink(rootDir, stageDir dirHandle, m OutputMappingFile) (int, error) {
 	if target != m.LinkTarget {
 		return 0, failf("commit", path, ErrStageMismatch, "staged link target %q differs from approved %q", target, m.LinkTarget)
 	}
-	if err := ensureLinkTargetPath(rootDir, m.Path, m.LinkTarget); err != nil {
-		return 0, err
-	}
 
 	parent, name, created, oerr := openParentWrite(rootDir, m.Path)
 	if oerr != nil {
@@ -220,137 +223,4 @@ func commitLink(rootDir, stageDir dirHandle, m OutputMappingFile) (int, error) {
 		return created, fail("commit", path, nil, err)
 	}
 	return created, nil
-}
-
-// ensureLinkTargetPath verifies a link's raw target against the current target
-// tree. It walks from the link's parent in OS traversal order: every existing
-// component before the final one must be a real directory opened without
-// following links, and an existing final entry may not be a link or reparse
-// point. A missing component makes the link dangling; when a later ".." would
-// depend on how that missing path is created (for example by a link published
-// later in this commit), the target is rejected instead of guessed.
-func ensureLinkTargetPath(rootDir dirHandle, linkPath RelativePath, target string) error {
-	parts, err := linkTargetComponents(linkPath, target)
-	if err != nil {
-		return err
-	}
-	linkComps := linkPath.components()
-	walk := &linkTargetWalk{path: linkPath.String(), frames: []dirHandle{rootDir}}
-	defer walk.close()
-	if err := walk.openParents(linkComps[:len(linkComps)-1]); err != nil {
-		return err
-	}
-	return walk.apply(parts)
-}
-
-// linkTargetWalk holds the raw target traversal state: the stack of processed
-// directories (frames[0] is the pinned root, nil marks a directory that does
-// not exist yet and will be created as a real directory) and the link path for
-// errors.
-type linkTargetWalk struct {
-	path   string
-	frames []dirHandle
-}
-
-func (w *linkTargetWalk) close() {
-	for _, d := range w.frames[1:] {
-		if d != nil {
-			d.close()
-		}
-	}
-	w.frames = nil
-}
-
-func (w *linkTargetWalk) top() dirHandle { return w.frames[len(w.frames)-1] }
-
-func (w *linkTargetWalk) openParents(comps []string) error {
-	for _, comp := range comps {
-		top := w.top()
-		if top == nil {
-			w.frames = append(w.frames, nil)
-			continue
-		}
-		next, err := top.openDir(comp)
-		if err != nil {
-			if errors.Is(err, ErrNotFound) {
-				w.frames = append(w.frames, nil)
-				continue
-			}
-			return fail("validate link target path", w.path, ErrPathChanged, err)
-		}
-		w.frames = append(w.frames, next)
-	}
-	return nil
-}
-
-func (w *linkTargetWalk) apply(parts []string) error {
-	for i, comp := range parts {
-		switch comp {
-		case ".":
-			continue
-		case "..":
-			if len(w.frames) == 1 {
-				return failf("validate link target path", w.path, ErrInvalidPath, "link target escapes the root")
-			}
-			popped := w.frames[len(w.frames)-1]
-			w.frames = w.frames[:len(w.frames)-1]
-			if popped != nil {
-				popped.close()
-			}
-		default:
-			if err := w.descend(parts, i, comp); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// descend processes one regular component. A parent step after a missing
-// component is unverifiable: the missing path may be created as a link later.
-func (w *linkTargetWalk) descend(parts []string, i int, comp string) error {
-	last := i == len(parts)-1
-	top := w.top()
-	if top == nil {
-		if hasParentStep(parts[i+1:]) {
-			return failf("validate link target path", w.path, ErrPathChanged, "link target has a parent step after missing component %q; cannot verify it stays inside the root", comp)
-		}
-		w.frames = append(w.frames, nil)
-		return nil
-	}
-	if last {
-		info, err := top.inspect(comp)
-		if err != nil {
-			if errors.Is(err, ErrNotFound) {
-				return nil
-			}
-			return fail("validate link target path", w.path, nil, err)
-		}
-		if info.Kind == OutputSymlink || info.Kind == OutputOther {
-			return failf("validate link target path", w.path, ErrPathChanged, "link target resolves through or to a link or reparse entry")
-		}
-		return nil
-	}
-	next, err := top.openDir(comp)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			if hasParentStep(parts[i+1:]) {
-				return failf("validate link target path", w.path, ErrPathChanged, "link target has a parent step after missing component %q; cannot verify it stays inside the root", comp)
-			}
-			w.frames = append(w.frames, nil)
-			return nil
-		}
-		return fail("validate link target path", w.path, ErrPathChanged, err)
-	}
-	w.frames = append(w.frames, next)
-	return nil
-}
-
-func hasParentStep(comps []string) bool {
-	for _, comp := range comps {
-		if comp == ".." {
-			return true
-		}
-	}
-	return false
 }

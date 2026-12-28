@@ -364,3 +364,72 @@ func TestWinArchiveCommentDeclarationGateSkipsGetArchiveProperty(t *testing.T) {
 		t.Fatalf("archive seen-before-failure declared=%v state=%q value=%q", declared, state, value)
 	}
 }
+
+// A declaration-table read failure before a later kpidComment entry must stay
+// unknown: winAdvertisesProp returns false at the first failed info call, the
+// comment getter is never invoked, and a later retry after the table recovers
+// can report declared again (no unknown result is cached).
+func TestWinCommentDeclarationFailureOrder(t *testing.T) {
+	defer winFakeCommentReset()
+	fake, cleanup := winFakeCommentArchive(t)
+	defer cleanup()
+
+	// Item: index 0 info fails, index 1 would be kpidComment.
+	winFakeCommentReset()
+	winFakeComment.path = "file.txt"
+	winFakeComment.itemTable = []uint32{winKpidPath, winKpidComment}
+	winFakeComment.failItemInfoAt = 0
+	winFakeComment.itemCommentOK = true
+	winFakeComment.itemComment = "stray-value"
+	declared := winAdvertisesProp(fake, winKpidComment, false)
+	if declared {
+		t.Fatal("failed item info entry before later kpidComment reported declared")
+	}
+	it, err := winItemMetadata(fake, 0, declared)
+	if err != nil {
+		t.Fatalf("winItemMetadata failed-before-comment: %v", err)
+	}
+	if it.CommentState != metadataCommentUnsupported || it.Comment != "" || winFakeComment.itemCommentCalls != 0 {
+		t.Fatalf("failed-before-comment item = %q/%q calls=%d", it.CommentState, it.Comment, winFakeComment.itemCommentCalls)
+	}
+
+	// Retry after the declaration table recovers: unknown was not cached.
+	winFakeComment.failItemInfoAt = -1
+	declared = winAdvertisesProp(fake, winKpidComment, false)
+	if !declared {
+		t.Fatal("item declaration retry should report declared")
+	}
+	it, err = winItemMetadata(fake, 0, declared)
+	if err != nil {
+		t.Fatalf("winItemMetadata retry: %v", err)
+	}
+	if it.CommentState != metadataCommentPresent || it.Comment != "stray-value" || winFakeComment.itemCommentCalls != 1 {
+		t.Fatalf("retry item = %q/%q calls=%d", it.CommentState, it.Comment, winFakeComment.itemCommentCalls)
+	}
+
+	// Archive: index 0 info fails, index 1 would be kpidComment.
+	winFakeCommentReset()
+	winFakeComment.archiveTable = []uint32{winKpidPath, winKpidComment}
+	winFakeComment.failArchiveInfoAt = 0
+	winFakeComment.archiveCommentOK = true
+	winFakeComment.archiveComment = "stray-archive"
+	declared = winAdvertisesProp(fake, winKpidComment, true)
+	if declared {
+		t.Fatal("failed archive info entry before later kpidComment reported declared")
+	}
+	state, value := winReadArchiveComment(fake, declared)
+	if state != metadataCommentUnsupported || value != "" || winFakeComment.archiveCommentCalls != 0 {
+		t.Fatalf("failed-before-comment archive = %q/%q calls=%d", state, value, winFakeComment.archiveCommentCalls)
+	}
+
+	// Retry after the archive table recovers.
+	winFakeComment.failArchiveInfoAt = -1
+	declared = winAdvertisesProp(fake, winKpidComment, true)
+	if !declared {
+		t.Fatal("archive declaration retry should report declared")
+	}
+	state, value = winReadArchiveComment(fake, declared)
+	if state != metadataCommentPresent || value != "stray-archive" || winFakeComment.archiveCommentCalls != 1 {
+		t.Fatalf("retry archive = %q/%q calls=%d", state, value, winFakeComment.archiveCommentCalls)
+	}
+}

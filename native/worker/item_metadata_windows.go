@@ -21,12 +21,13 @@ const (
 var procSysFreeString = oleaut32.NewProc("SysFreeString")
 
 // winAdvertisesProp checks the handler's declared property table. ZIP lists
-// kpidComment for items and archives; 7z does not. A failed count/info call
-// leaves support unknown and yields false (fail closed -> unsupported). If a
-// matching entry was already seen before a later failure, it still yields
-// true. Callers must pass this result to the comment readers rather than
-// probing GetProperty/GetArchiveProperty first; an undeclared or unknown
-// comment property is unsupported even if the handler would return a BSTR.
+// kpidComment for items and archives; 7z does not. The first failed count or
+// info call leaves support unknown and returns false immediately (fail closed
+// -> unsupported); entries after that failure are never consulted. A match
+// found before any failure returns true at once. Callers must pass this result
+// to the comment readers rather than probing GetProperty/GetArchiveProperty
+// first; an undeclared or unknown comment property is unsupported even if the
+// handler would return a BSTR.
 func winAdvertisesProp(archive uintptr, propID uint32, archiveLevel bool) bool {
 	countVtbl := int(winVtblInArchiveGetNumberOfProperties)
 	infoVtbl := int(winVtblInArchiveGetPropertyInfo)
@@ -52,7 +53,10 @@ func winAdvertisesProp(archive uintptr, propID uint32, archiveLevel bool) bool {
 		if name != 0 {
 			procSysFreeString.Call(name)
 		}
-		if hr == winSOK && id == propID {
+		if hr != winSOK {
+			return false
+		}
+		if id == propID {
 			return true
 		}
 	}

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+
+	"mygozip/internal/resourcebudget"
 )
 
 const (
@@ -117,27 +119,29 @@ type approvedEntryMsg struct {
 }
 
 type extractApprovedMsg struct {
-	Type          string             `json:"type"`
-	ID            uint64             `json:"id"`
-	Path          string             `json:"path"`
-	StageFD       int                `json:"stageFd"`
-	StageIdentity string             `json:"stageIdentity"`
-	Entries       []approvedEntryMsg `json:"entries"`
+	Type          string                 `json:"type"`
+	ID            uint64                 `json:"id"`
+	Path          string                 `json:"path"`
+	StageFD       int                    `json:"stageFd"`
+	StageIdentity string                 `json:"stageIdentity"`
+	Entries       []approvedEntryMsg     `json:"entries"`
+	Limits        *resourcebudget.Limits `json:"limits,omitempty"`
 }
 
 // createToStageMsg asks the worker to create a new archive inside the
 // inherited stage. Archive is a relative path inside that stage; the request
 // never carries a filesystem destination for the worker to open.
 type createToStageMsg struct {
-	Type          string        `json:"type"`
-	ID            uint64        `json:"id"`
-	StageFD       int           `json:"stageFd"`
-	StageIdentity string        `json:"stageIdentity"`
-	Archive       string        `json:"archive"`
-	Format        string        `json:"format"`
-	Inputs        []string      `json:"inputs"`
-	Properties    []propertyMsg `json:"properties"`
-	NeedsPassword bool          `json:"needsPassword,omitempty"`
+	Type          string                 `json:"type"`
+	ID            uint64                 `json:"id"`
+	StageFD       int                    `json:"stageFd"`
+	StageIdentity string                 `json:"stageIdentity"`
+	Archive       string                 `json:"archive"`
+	Format        string                 `json:"format"`
+	Inputs        []string               `json:"inputs"`
+	Properties    []propertyMsg          `json:"properties"`
+	NeedsPassword bool                   `json:"needsPassword,omitempty"`
+	Limits        *resourcebudget.Limits `json:"limits,omitempty"`
 }
 
 type capabilitiesMsg struct {
@@ -166,8 +170,8 @@ var allowedKeys = map[string]map[string]bool{
 	"inspect":         {"type": true, "id": true, "path": true},
 	"test":            {"type": true, "id": true, "path": true},
 	"extract":         {"type": true, "id": true, "path": true, "destination": true},
-	"extractApproved": {"type": true, "id": true, "path": true, "stageFd": true, "stageIdentity": true, "entries": true},
-	"createToStage":   {"type": true, "id": true, "stageFd": true, "stageIdentity": true, "archive": true, "format": true, "inputs": true, "properties": true, "needsPassword": true},
+	"extractApproved": {"type": true, "id": true, "path": true, "stageFd": true, "stageIdentity": true, "entries": true, "limits": true},
+	"createToStage":   {"type": true, "id": true, "stageFd": true, "stageIdentity": true, "archive": true, "format": true, "inputs": true, "properties": true, "needsPassword": true, "limits": true},
 	"create":          {"type": true, "id": true, "archive": true, "format": true, "inputs": true, "properties": true, "needsPassword": true},
 	"capabilities":    {"type": true, "id": true},
 	"answer":          {"type": true, "promptId": true, "value": true},

@@ -58,6 +58,10 @@ const (
 	// before writing anything (duplicate index/path, unsafe path, kind/link
 	// target mismatch, or an invalid mapping).
 	CodeInvalidApprovedMap ErrorCode = "InvalidApprovedMap"
+	// CodeQuotaExceeded reports that a staged write would exceed the explicit
+	// per-request stage byte budget. No receipt is returned and nothing may be
+	// committed; the stage is cleaned up by its owner.
+	CodeQuotaExceeded ErrorCode = "QuotaExceeded"
 )
 
 // RawStatus is a status value reported by a worker done frame.

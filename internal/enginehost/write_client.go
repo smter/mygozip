@@ -49,6 +49,9 @@ type ExtractApprovedInput struct {
 	Source          FileSource
 	StageIdentifier safefs.FileIdentity
 	Map             []ApprovedEntry
+	// Limits is an optional logical byte budget for this stage output. Nil
+	// keeps the legacy unlimited behavior and an unchanged request frame.
+	Limits *StageLimits
 }
 
 // CreateToStageInput is the typed input for CreateToStage. OutputName is a
@@ -65,6 +68,9 @@ type CreateToStageInput struct {
 	InputPaths      []string
 	Properties      []archive.Property
 	NeedsPwd        bool
+	// Limits is an optional logical byte budget for this stage output. Nil
+	// keeps the legacy unlimited behavior and an unchanged request frame.
+	Limits *StageLimits
 }
 
 // StageItemCounts is the closed set of worker-reported item counts. All three
@@ -193,6 +199,7 @@ type extractApprovedWire struct {
 	StageFD       int                 `json:"stageFd"`
 	StageIdentity string              `json:"stageIdentity"`
 	Entries       []approvedEntryWire `json:"entries"`
+	Limits        *StageLimits        `json:"limits,omitempty"`
 }
 
 type propertyWire struct {
@@ -210,6 +217,7 @@ type createToStageWire struct {
 	Inputs        []string       `json:"inputs"`
 	Properties    []propertyWire `json:"properties"`
 	NeedsPassword bool           `json:"needsPassword,omitempty"`
+	Limits        *StageLimits   `json:"limits,omitempty"`
 }
 
 func (c *Client) writePreflight(stageID safefs.FileIdentity, stage, path string) *Error {
@@ -336,6 +344,9 @@ func (c *Client) ExtractApproved(ctx context.Context, in ExtractApprovedInput, o
 	fail := func(err *Error) (StageResult, *Error) {
 		return writeFailureResult(err, op, exp.total), err
 	}
+	if verr := validateStageLimits(in.Limits); verr != nil {
+		return fail(fmtError(CodeInvalidRequest, op, path, verr.Error()))
+	}
 	if err := c.writePreflight(in.StageIdentifier, op, path); err != nil {
 		return fail(err)
 	}
@@ -352,6 +363,7 @@ func (c *Client) ExtractApproved(ctx context.Context, in ExtractApprovedInput, o
 	res, rerr := c.roundTrip(ctx, op, id, true, path, onProgress, func() error {
 		return c.writeJSON(extractApprovedWire{
 			Type: op, ID: id, Path: path, StageFD: c.stageFD, StageIdentity: c.stageIdentity.String(), Entries: entries,
+			Limits: stageLimitsWire(in.Limits),
 		})
 	})
 	if rerr != nil {
@@ -447,6 +459,9 @@ func (c *Client) CreateToStage(ctx context.Context, in CreateToStageInput, onPro
 	fail := func(err *Error) (StageResult, *Error) {
 		return writeFailureResult(err, op, 0), err
 	}
+	if verr := validateStageLimits(in.Limits); verr != nil {
+		return fail(fmtError(CodeInvalidRequest, op, path, verr.Error()))
+	}
 	if err := c.writePreflight(in.StageIdentifier, op, path); err != nil {
 		return fail(err)
 	}
@@ -464,6 +479,7 @@ func (c *Client) CreateToStage(ctx context.Context, in CreateToStageInput, onPro
 		return c.writeJSON(createToStageWire{
 			Type: op, ID: id, StageFD: c.stageFD, StageIdentity: c.stageIdentity.String(),
 			Archive: path, Format: formatName, Inputs: inputs, Properties: props, NeedsPassword: in.NeedsPwd,
+			Limits: stageLimitsWire(in.Limits),
 		})
 	})
 	if rerr != nil {

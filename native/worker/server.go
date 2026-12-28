@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"mygozip/internal/resourcebudget"
 	"mygozip/internal/safefs"
 )
 
@@ -18,6 +19,13 @@ var (
 	errPromptMismatch  = errors.New("answer promptId does not match the pending prompt")
 	errDuplicateAnswer = errors.New("another answer is already queued for the pending prompt")
 )
+
+func newStageLedger(limits *resourcebudget.Limits) (*resourcebudget.Ledger, error) {
+	if limits == nil {
+		return nil, nil
+	}
+	return resourcebudget.NewLedger(*limits)
+}
 
 type server struct {
 	in           *bufio.Reader
@@ -421,6 +429,11 @@ func (s *server) handleExtractApproved(se *session, m *extractApprovedMsg) {
 		s.reject(m.ID, "invalidApprovedMap", err.Error())
 		return
 	}
+	ledger, lerr := newStageLedger(m.Limits)
+	if lerr != nil {
+		s.reject(m.ID, "invalidRequest", "stage byte limits are invalid")
+		return
+	}
 	if se.cancelled() {
 		s.respond(se, doneMsg{Type: "done", ID: m.ID, Status: "cancelled"})
 		return
@@ -432,10 +445,14 @@ func (s *server) handleExtractApproved(se *session, m *extractApprovedMsg) {
 	}
 	defer stage.Close()
 
-	out := newStageOutput(stage, entries)
+	out := newStageOutput(stage, entries, ledger)
 	res, oerr := ExtractApproved(m.Path, indices, se, out)
+	completedAll, activeAborted := out.Finish()
+	if code, msg := outputFailureCode(out.Failure()); code != "" {
+		s.reject(m.ID, code, msg)
+		return
+	}
 	if oerr != nil {
-		out.Finish()
 		var oe *OpenError
 		if errors.As(oerr, &oe) {
 			s.respond(se, doneMsg{Type: "done", ID: m.ID, Status: oe.Status.Name(), Message: oe.Message})
@@ -444,7 +461,6 @@ func (s *server) handleExtractApproved(se *session, m *extractApprovedMsg) {
 		}
 		return
 	}
-	completedAll, activeAborted := out.Finish()
 	if res.Status == StatusOK && !completedAll {
 		res.Status = StatusFailed
 		res.FailureCount++
@@ -494,6 +510,11 @@ func (s *server) handleCreateToStage(se *session, m *createToStageMsg) {
 			return
 		}
 	}
+	ledger, lerr := newStageLedger(m.Limits)
+	if lerr != nil {
+		reject("invalidRequest", "stage byte limits are invalid")
+		return
+	}
 	if se.cancelled() {
 		s.respond(se, doneMsg{Type: "done", ID: m.ID, Status: "cancelled"})
 		return
@@ -518,7 +539,7 @@ func (s *server) handleCreateToStage(se *session, m *createToStageMsg) {
 	for i, p := range m.Properties {
 		props[i] = Property{Name: p.Name, Value: p.Value}
 	}
-	out := newStageArchiveOutput(stage, rel)
+	out := newStageArchiveOutput(stage, rel, ledger)
 	opts := CreateOptions{
 		Archive:  rel.String(),
 		Format:   m.Format,
@@ -527,6 +548,11 @@ func (s *server) handleCreateToStage(se *session, m *createToStageMsg) {
 		Password: password,
 	}
 	res, oerr := CreateToStage(path.Base(rel.String()), opts, se, out)
+	if code, msg := outputFailureCode(out.Failure()); code != "" {
+		out.Abort()
+		s.reject(m.ID, code, msg)
+		return
+	}
 	if oerr != nil {
 		out.Abort()
 		var oe *OpenError

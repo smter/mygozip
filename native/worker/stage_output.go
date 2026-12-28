@@ -3,9 +3,11 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"sync/atomic"
 
+	"mygozip/internal/resourcebudget"
 	"mygozip/internal/safefs"
 )
 
@@ -82,97 +84,161 @@ func kindFromWire(kind uint32) (safefs.OutputKind, bool) {
 // handle. Directories and symlinks are created in EndItem so a failed item
 // leaves no staged entry behind.
 type stageOutput struct {
-	stage     *safefs.Stage
-	entries   map[uint32]*approvedEntry
-	visited   map[uint32]bool
-	completed map[uint32]bool
-	current   *safefs.StageFile
-	entry     *approvedEntry
-	active    bool
+	stage      *safefs.Stage
+	entries    map[uint32]*approvedEntry
+	visited    map[uint32]bool
+	completed  map[uint32]bool
+	current    *safefs.StageFile
+	ledger     *resourcebudget.Ledger
+	ledgerFile *resourcebudget.File
+	entry      *approvedEntry
+	active     bool
+	failed     error
 }
 
-func newStageOutput(stage *safefs.Stage, entries map[uint32]*approvedEntry) *stageOutput {
+func newStageOutput(stage *safefs.Stage, entries map[uint32]*approvedEntry, ledgers ...*resourcebudget.Ledger) *stageOutput {
+	var ledger *resourcebudget.Ledger
+	if len(ledgers) > 0 {
+		ledger = ledgers[0]
+	}
 	return &stageOutput{
 		stage:     stage,
 		entries:   entries,
 		visited:   make(map[uint32]bool, len(entries)),
 		completed: make(map[uint32]bool, len(entries)),
+		ledger:    ledger,
 	}
 }
 
 func (o *stageOutput) BeginItem(index uint32, kind OutputKind, linkTarget string) error {
+	if err := o.stickyErr(); err != nil {
+		return o.fail(err)
+	}
 	if o.active {
-		return fmt.Errorf("item %d started while item %d is still open", index, o.entry.index)
+		return o.fail(fmt.Errorf("item %d started while item %d is still open", index, o.entry.index))
 	}
 	e := o.entries[index]
 	if e == nil {
-		return fmt.Errorf("archive item %d is not in the approved mapping", index)
+		return o.fail(fmt.Errorf("archive item %d is not in the approved mapping", index))
 	}
 	wireKind, ok := kindFromWire(uint32(kind))
 	if !ok {
-		return fmt.Errorf("archive item %d has unsupported kind %d", index, kind)
+		return o.fail(fmt.Errorf("archive item %d has unsupported kind %d", index, kind))
 	}
 	if wireKind != e.kind {
-		return fmt.Errorf("archive item %d kind %s does not match approved kind %s", index, wireKind, e.kind)
+		return o.fail(fmt.Errorf("archive item %d kind %s does not match approved kind %s", index, wireKind, e.kind))
 	}
 	if e.kind == safefs.OutputSymlink {
 		if linkTarget != e.linkTarget {
-			return fmt.Errorf("archive item %d link target does not match the approved mapping", index)
+			return o.fail(fmt.Errorf("archive item %d link target does not match the approved mapping", index))
 		}
 	} else if linkTarget != "" {
-		return fmt.Errorf("archive item %d unexpectedly reported a link target", index)
+		return o.fail(fmt.Errorf("archive item %d unexpectedly reported a link target", index))
 	}
 	if o.visited[index] {
-		return fmt.Errorf("archive item %d was visited twice", index)
+		return o.fail(fmt.Errorf("archive item %d was visited twice", index))
 	}
 	o.visited[index] = true
 	o.entry = e
 	o.active = true
 	if e.kind == safefs.OutputFile {
+		var lf *resourcebudget.File
+		if o.ledger != nil {
+			f, err := o.ledger.Open(e.path.String())
+			if err != nil {
+				o.active = false
+				o.entry = nil
+				return o.fail(err)
+			}
+			lf = f
+		}
 		f, err := o.stage.OpenWrite(e.path)
 		if err != nil {
 			o.active = false
 			o.entry = nil
-			return err
+			if o.ledger != nil {
+				o.ledger.Fail(err)
+			}
+			return o.fail(err)
 		}
 		o.current = f
+		o.ledgerFile = lf
 	}
 	return nil
 }
 
 func (o *stageOutput) WriteItem(data []byte) error {
-	if !o.active || o.current == nil {
-		return errors.New("no staged file is open for writing")
+	if err := o.stickyErr(); err != nil {
+		return o.fail(err)
 	}
-	_, err := o.current.Write(data)
-	return err
+	if !o.active || o.current == nil {
+		return o.fail(errors.New("no staged file is open for writing"))
+	}
+	if o.ledgerFile != nil {
+		if err := o.ledgerFile.Write(int64(len(data))); err != nil {
+			return o.fail(err)
+		}
+	}
+	n, err := o.current.Write(data)
+	if err != nil {
+		if o.ledger != nil {
+			o.ledger.Fail(err)
+		}
+		return o.fail(err)
+	}
+	if n != len(data) {
+		err := io.ErrShortWrite
+		if o.ledger != nil {
+			o.ledger.Fail(err)
+		}
+		return o.fail(err)
+	}
+	return nil
 }
 
 func (o *stageOutput) EndItem(index uint32) error {
+	if err := o.stickyErr(); err != nil {
+		if o.active && o.entry != nil && o.entry.index == index {
+			o.abortCurrent()
+		}
+		return o.fail(err)
+	}
 	if !o.active || o.entry == nil || o.entry.index != index {
-		return fmt.Errorf("end_item %d does not match the open item", index)
+		return o.fail(fmt.Errorf("end_item %d does not match the open item", index))
 	}
 	e := o.entry
 	file := o.current
+	ledgerFile := o.ledgerFile
 	o.active = false
 	o.entry = nil
 	o.current = nil
+	o.ledgerFile = nil
 	var err error
 	switch e.kind {
 	case safefs.OutputFile:
 		if file == nil {
-			return fmt.Errorf("item %d has no staged file handle", index)
+			return o.fail(fmt.Errorf("item %d has no staged file handle", index))
 		}
 		err = file.Close()
+		if err == nil && ledgerFile != nil {
+			err = ledgerFile.Close()
+		}
+		if err != nil && o.ledger != nil {
+			o.ledger.Fail(err)
+		}
 	case safefs.OutputDir:
-		err = o.stage.Mkdir(e.path)
+		if err = o.stage.Mkdir(e.path); err != nil && o.ledger != nil {
+			o.ledger.Fail(err)
+		}
 	case safefs.OutputSymlink:
-		err = o.stage.Symlink(e.path, e.linkTarget)
+		if err = o.stage.Symlink(e.path, e.linkTarget); err != nil && o.ledger != nil {
+			o.ledger.Fail(err)
+		}
 	default:
 		err = fmt.Errorf("item %d has unsupported approved kind %s", index, e.kind)
 	}
 	if err != nil {
-		return err
+		return o.fail(err)
 	}
 	o.completed[index] = true
 	return nil
@@ -182,22 +248,99 @@ func (o *stageOutput) AbortItem(index uint32) {
 	if !o.active || o.entry == nil || o.entry.index != index {
 		return
 	}
-	if o.current != nil {
-		o.current.Abort()
-	}
+	o.abortCurrent()
+}
+
+// abortCurrent aborts the open staged file, if any. The ledger reservation is
+// released only when the underlying abort reports success, which is the only
+// proof StageFile provides that the file was unlinked (or already absent). A
+// failed unlink keeps the reservation and records a sticky failure.
+func (o *stageOutput) abortCurrent() {
+	file := o.current
+	ledgerFile := o.ledgerFile
 	o.active = false
 	o.entry = nil
 	o.current = nil
+	o.ledgerFile = nil
+	if file == nil {
+		return
+	}
+	if err := file.Abort(); err != nil {
+		if o.ledger != nil {
+			o.ledger.Fail(err)
+		}
+		o.fail(err)
+		return
+	}
+	if ledgerFile != nil {
+		if err := ledgerFile.Release(); err != nil {
+			o.fail(err)
+		}
+	}
+}
+
+func (o *stageOutput) fail(err error) error {
+	if err == nil {
+		err = errors.New("staged output failed")
+	}
+	if o.failed == nil {
+		o.failed = err
+	}
+	// I/O sites record their own error with Ledger.Fail before calling fail.
+	// With a ledger active, any remaining failure is an invalid output
+	// operation, recorded as ErrInvalid rather than a quota or I/O error.
+	if o.ledger != nil && o.ledger.Err() == nil {
+		o.ledger.Fail(fmt.Errorf("%w: %s", resourcebudget.ErrInvalid, err.Error()))
+	}
+	return err
+}
+
+func (o *stageOutput) stickyErr() error {
+	if o.ledger != nil {
+		if err := o.ledger.Err(); err != nil {
+			return err
+		}
+	}
+	return o.failed
+}
+
+// Failure returns the classified ledger or stage failure when limits are
+// active. Without limits it returns nil and the engine's terminal status path
+// remains the source of truth for output errors.
+func (o *stageOutput) Failure() error {
+	if o.ledger == nil {
+		return nil
+	}
+	return o.ledger.Err()
 }
 
 // Finish aborts any item still open and reports whether every approved entry
-// was both visited and completed.
+// was both visited and completed without a sticky output failure.
 func (o *stageOutput) Finish() (completedAll bool, activeAborted bool) {
 	if o.active && o.entry != nil {
 		o.AbortItem(o.entry.index)
 		activeAborted = true
 	}
-	return len(o.visited) == len(o.entries) && len(o.completed) == len(o.entries), activeAborted
+	ok := o.failed == nil && (o.ledger == nil || o.ledger.Err() == nil)
+	return len(o.visited) == len(o.entries) && len(o.completed) == len(o.entries) && ok, activeAborted
+}
+
+// outputFailureCode maps a classified ledger or stage failure to a stable
+// worker error frame code and a fixed, non-sensitive message. Engine failures
+// and failures without limits keep the existing done-frame path.
+func outputFailureCode(err error) (string, string) {
+	switch {
+	case err == nil:
+		return "", ""
+	case errors.Is(err, resourcebudget.ErrLimit):
+		return "quotaExceeded", "the staged output exceeded its byte budget"
+	case errors.Is(err, resourcebudget.ErrInvalid):
+		return "invalidRequest", "the staged output refused an invalid operation"
+	case errors.Is(err, safefs.ErrUnsupported):
+		return "unsupported", "the staged output operation is not supported"
+	default:
+		return "io", "the staged output could not be written"
+	}
 }
 
 // OutputKind mirrors NZItemKind from the engine C ABI.
@@ -296,49 +439,107 @@ func CreateToStage(archiveName string, opts CreateOptions, bridge Bridge, output
 // through the stage, WriteItem appends archive bytes, EndItem closes it for
 // commit, and AbortItem removes the partial file.
 type stageArchiveOutput struct {
-	stage   *safefs.Stage
-	path    safefs.RelativePath
-	file    *safefs.StageFile
-	started bool
-	closed  bool
+	stage      *safefs.Stage
+	path       safefs.RelativePath
+	file       *safefs.StageFile
+	ledger     *resourcebudget.Ledger
+	ledgerFile *resourcebudget.File
+	started    bool
+	closed     bool
+	failed     error
 }
 
-func newStageArchiveOutput(stage *safefs.Stage, path safefs.RelativePath) *stageArchiveOutput {
-	return &stageArchiveOutput{stage: stage, path: path}
+func newStageArchiveOutput(stage *safefs.Stage, path safefs.RelativePath, ledgers ...*resourcebudget.Ledger) *stageArchiveOutput {
+	var ledger *resourcebudget.Ledger
+	if len(ledgers) > 0 {
+		ledger = ledgers[0]
+	}
+	return &stageArchiveOutput{stage: stage, path: path, ledger: ledger}
 }
 
 func (o *stageArchiveOutput) BeginItem(index uint32, kind OutputKind, linkTarget string) error {
+	if err := o.stickyErr(); err != nil {
+		return o.fail(err)
+	}
 	if o.started || o.closed {
-		return errors.New("archive output is already open or finished")
+		return o.fail(errors.New("archive output is already open or finished"))
 	}
 	if index != 0 || kind != OutputKindFile || linkTarget != "" {
-		return fmt.Errorf("archive output must be one regular-file item (index 0), got index %d kind %d", index, kind)
+		return o.fail(fmt.Errorf("archive output must be one regular-file item (index 0), got index %d kind %d", index, kind))
+	}
+	var lf *resourcebudget.File
+	if o.ledger != nil {
+		f, err := o.ledger.Open(o.path.String())
+		if err != nil {
+			return o.fail(err)
+		}
+		lf = f
 	}
 	f, err := o.stage.OpenWrite(o.path)
 	if err != nil {
-		return err
+		if o.ledger != nil {
+			o.ledger.Fail(err)
+		}
+		return o.fail(err)
 	}
 	o.file = f
+	o.ledgerFile = lf
 	o.started = true
 	return nil
 }
 
 func (o *stageArchiveOutput) WriteItem(data []byte) error {
-	if o.file == nil {
-		return errors.New("archive output is not open")
+	if err := o.stickyErr(); err != nil {
+		return o.fail(err)
 	}
-	_, err := o.file.Write(data)
-	return err
+	if o.file == nil {
+		return o.fail(errors.New("archive output is not open"))
+	}
+	if o.ledgerFile != nil {
+		if err := o.ledgerFile.Write(int64(len(data))); err != nil {
+			return o.fail(err)
+		}
+	}
+	n, err := o.file.Write(data)
+	if err != nil {
+		if o.ledger != nil {
+			o.ledger.Fail(err)
+		}
+		return o.fail(err)
+	}
+	if n != len(data) {
+		err := io.ErrShortWrite
+		if o.ledger != nil {
+			o.ledger.Fail(err)
+		}
+		return o.fail(err)
+	}
+	return nil
 }
 
 func (o *stageArchiveOutput) EndItem(index uint32) error {
+	if err := o.stickyErr(); err != nil {
+		if o.file != nil {
+			o.abortFile()
+		}
+		return o.fail(err)
+	}
 	if index != 0 || o.file == nil {
-		return errors.New("archive output is not open")
+		return o.fail(errors.New("archive output is not open"))
 	}
 	f := o.file
+	lf := o.ledgerFile
 	o.file = nil
-	if err := f.Close(); err != nil {
-		return err
+	o.ledgerFile = nil
+	err := f.Close()
+	if err == nil && lf != nil {
+		err = lf.Close()
+	}
+	if err != nil {
+		if o.ledger != nil {
+			o.ledger.Fail(err)
+		}
+		return o.fail(err)
 	}
 	o.closed = true
 	return nil
@@ -347,39 +548,131 @@ func (o *stageArchiveOutput) EndItem(index uint32) error {
 // SeekItem moves the staged archive handle; whence uses the stream constants
 // 0=start, 1=current, 2=end, which match io.SeekStart/SeekCurrent/SeekEnd.
 func (o *stageArchiveOutput) SeekItem(offset int64, whence int) (int64, error) {
+	if err := o.stickyErr(); err != nil {
+		return 0, o.fail(err)
+	}
 	if o.file == nil {
-		return 0, errors.New("archive output is not open")
+		return 0, o.fail(errors.New("archive output is not open"))
 	}
 	if whence < 0 || whence > 2 {
-		return 0, fmt.Errorf("invalid seek origin %d", whence)
+		return 0, o.fail(fmt.Errorf("invalid seek origin %d", whence))
 	}
-	return o.file.Seek(offset, whence)
+	var target int64
+	if o.ledgerFile != nil {
+		pos, err := o.ledgerFile.Seek(offset, whence)
+		if err != nil {
+			return 0, o.fail(err)
+		}
+		target = pos
+	}
+	pos, err := o.file.Seek(offset, whence)
+	if err != nil {
+		if o.ledger != nil {
+			o.ledger.Fail(err)
+		}
+		return 0, o.fail(err)
+	}
+	if o.ledgerFile != nil && pos != target {
+		err := fmt.Errorf("%w: staged seek position disagrees with the ledger", resourcebudget.ErrInvalid)
+		o.ledger.Fail(err)
+		return 0, o.fail(err)
+	}
+	return pos, nil
 }
 
 func (o *stageArchiveOutput) TruncateItem(size int64) error {
+	if err := o.stickyErr(); err != nil {
+		return o.fail(err)
+	}
 	if o.file == nil {
-		return errors.New("archive output is not open")
+		return o.fail(errors.New("archive output is not open"))
 	}
-	if size < 0 {
-		return errors.New("archive output size must not be negative")
+	if o.ledgerFile != nil {
+		if err := o.ledgerFile.Truncate(size); err != nil {
+			return o.fail(err)
+		}
+	} else if size < 0 {
+		return o.fail(errors.New("archive output size must not be negative"))
 	}
-	return o.file.Truncate(size)
+	if err := o.file.Truncate(size); err != nil {
+		if o.ledger != nil {
+			o.ledger.Fail(err)
+		}
+		return o.fail(err)
+	}
+	return nil
 }
 
 func (o *stageArchiveOutput) AbortItem(index uint32) {
 	if o.file != nil {
-		_ = o.file.Abort()
-		o.file = nil
+		o.abortFile()
 	}
 }
 
-// Finish reports whether EndItem closed the staged archive for commit.
-func (o *stageArchiveOutput) Finish() bool { return o.closed }
+// abortFile aborts the open staged archive and releases its ledger reservation
+// only when the abort reports success. A failed unlink keeps the reservation.
+func (o *stageArchiveOutput) abortFile() {
+	f := o.file
+	lf := o.ledgerFile
+	o.file = nil
+	o.ledgerFile = nil
+	if f == nil {
+		return
+	}
+	if err := f.Abort(); err != nil {
+		if o.ledger != nil {
+			o.ledger.Fail(err)
+		}
+		o.fail(err)
+		return
+	}
+	if lf != nil {
+		if err := lf.Release(); err != nil {
+			o.fail(err)
+		}
+	}
+}
+
+func (o *stageArchiveOutput) fail(err error) error {
+	if err == nil {
+		err = errors.New("staged archive output failed")
+	}
+	if o.failed == nil {
+		o.failed = err
+	}
+	if o.ledger != nil && o.ledger.Err() == nil {
+		o.ledger.Fail(fmt.Errorf("%w: %s", resourcebudget.ErrInvalid, err.Error()))
+	}
+	return err
+}
+
+func (o *stageArchiveOutput) stickyErr() error {
+	if o.ledger != nil {
+		if err := o.ledger.Err(); err != nil {
+			return err
+		}
+	}
+	return o.failed
+}
+
+// Failure returns the classified ledger or stage failure when limits are
+// active. Without limits it returns nil and the engine status path applies.
+func (o *stageArchiveOutput) Failure() error {
+	if o.ledger == nil {
+		return nil
+	}
+	return o.ledger.Err()
+}
+
+// Finish reports whether EndItem closed the staged archive for commit without a
+// sticky output failure.
+func (o *stageArchiveOutput) Finish() bool {
+	return o.closed && o.failed == nil && (o.ledger == nil || o.ledger.Err() == nil)
+}
 
 // Abort removes an unfinished archive file after an engine or protocol error.
 func (o *stageArchiveOutput) Abort() {
 	if o.file != nil {
-		_ = o.file.Abort()
-		o.file = nil
+		o.abortFile()
 	}
 }

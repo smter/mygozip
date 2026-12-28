@@ -891,6 +891,10 @@ func (c *Client) workerFrameError(w *errorWire, stage, path string) *Error {
 		e.Code = CodeStageUnavailable
 	case "engineUnavailable":
 		e.Code = CodeEngineUnavailable
+	case "quotaExceeded":
+		e.Code = CodeQuotaExceeded
+	case "io":
+		e.Code = CodeIO
 	case "frameTooLarge", "truncatedFrame", "badFrame", "badField", "unknownField", "unknownMessage", "protocolMismatch", "badHandshake", "unexpectedAnswer", "requestQueueFull":
 		e.Code = CodeEngineProtocol
 	case "destinationExists", "archiveExists", "destinationCheckFailed", "archiveCheckFailed":

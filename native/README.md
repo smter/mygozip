@@ -77,16 +77,19 @@ checkout is committed.
   `TestEmbeddedSourceManifestMatchesFiles` and the build script.
 - `engine-build.json` records the prepared source commit, patch hashes,
   toolchain, compile/link flags, hashes and sizes of every artifact, the live
-  capability snapshot (base Core: 63 formats, 26 codecs, 17 hashers; with
-  `NanaZip.ZS.Codecs.so` loaded: 67 formats, 36 codecs, 17 hashers), and
-  license text hashes. The worker refuses a mismatched build manifest at
-  startup.
-- `NanaZip.ZS.Codecs` is built and loaded when present; the manifest's
-  `flags.notBuilt` still lists `NanaZip.Codecs`, not the ZS module. Not
-  built or ported: `NanaZip.Codecs` (18 additional read-only archivers and
-  30 hashers; task-100) and the console front end. Only handlers/codecs
-  present in the loaded modules are reported. `Capabilities` comes from
-  `nz_capabilities()`, not from parsing CLI `i` output.
+  capability snapshot (base Core alone: 63 formats, 26 codecs, 17 hashers;
+  Core + `NanaZip.ZS.Codecs.so` only: 67 formats, 36 codecs, 17 hashers;
+  production with `NanaZip.Codecs.so` also loaded: 82 formats, 36 codecs,
+  47 hashers), and license text hashes. The worker refuses a mismatched build
+  manifest at startup.
+- `NanaZip.ZS.Codecs.so` and `NanaZip.Codecs.so` are built and loaded from the
+  module directory in production on macOS arm64; the manifest's
+  `flags.notBuilt` lists only the console front end. `NanaZip.Codecs` provides
+  15 enabled fixture-verified read-only handlers and 30 hashers (18-name
+  upstream target; WOF and Windows Storage Spaces are compiled out of the
+  production registration, SxS excluded). Only handlers/codecs present in the
+  loaded modules are reported. `Capabilities` comes from `nz_capabilities()`,
+  not from parsing CLI `i` output.
 
 ## Build and test (macOS arm64)
 
@@ -233,10 +236,11 @@ archive_info/get_item/extract/create` surface and adds `NZ_ABI_VERSION 2` plus
   handlers report `CanExtract` because they implement the in-archive
   interface via Core's `CreateObject` export (their `CreateInArchive`
   function pointer is not populated by the loader); `CanUpdate` comes from
-  the handler's `kUpdate` property. The base Core alone reports 63
-  formats, 26 codecs and 17 hashers; with the ZS extension loaded the same
-  build reports 67 formats, 36 codecs and 17 hashers. The list is a
-  build-specific fact, not a hard-coded product catalog.
+  the handler's `kUpdate` property. The base Core alone reports 63 formats,
+  26 codecs and 17 hashers; a build with only the ZS extension reports 67
+  formats, 36 codecs and 17 hashers; the production build with ZS and Codecs
+  loaded reports 82 formats, 36 codecs and 47 hashers. These are build-specific
+  facts, not a hard-coded product catalog.
 
 Approved output is a pure additive extension to ABI 2; the existing
 `NZCallbacks`, `NZCreateOptions` and other layouts are unchanged:
@@ -269,20 +273,24 @@ worker never derives or writes an internal Zstd level.
 - **Build provenance.** `native/scripts/build-macos.sh` exit 0; generated
   `Mile.Project.Version.h` is `7.0.1935.0`; `engine-build.json` records the
   tag commit, patch hashes, toolchain, artifact hashes and live capabilities.
-- **ZS codec extension (author evidence; independent task-95 in progress).**
+- **ZS codec extension (independently verified; issues 50, 57, 61 and 73).**
   `native/scripts/test-extended-codecs.sh` builds `NanaZip.ZS.Codecs.so` and
   runs the private worker against the ZS 7zz oracle configured by
   `MYGOZIP_ORACLE_7ZZ_ZS` (issue 47; an ELF oracle runs through Docker, a
-  native build directly). The
-  live snapshot is 67 formats / 36 codecs / 17 hashers. `.zst/.br/.lz4/.lz5/
+  native build directly). The ZS-only runtime snapshot is 67 formats / 36
+  codecs / 17 hashers; the production snapshot with `NanaZip.Codecs` also
+  loaded is 82 formats / 36 codecs / 47 hashers (see the current capability
+  facts table below). `.zst/.br/.lz4/.lz5/
   .liz` and 7z external BROTLI/LZ4/LZ5/LIZARD/ZSTD pass bidirectional oracle
   interop, including Brotli 11, LZ4 12, LZ5 15 and Lizard 49 boundary checks;
   Kanzi has only engine roundtrip evidence because the oracle has no KANZI
-  codec. This is author evidence: task-95 is not yet PASS (its interim run
-  found a host canonical-alias mismatch and a follow-up fix is pending), and
-  `GateNativeExtension` is still false. Even after task-95, opening the gate
-  needs a host extension write bridge and actual-profile verification; the
-  host write profile is currently only 7z/ZIP/TAR.
+  codec. Task-95 verified the build, registration and interop matrix; the host
+  read canonicalization must-fix it reported was fixed and independently
+  verified by tasks 103, 107 and 119 (issues 57, 61 and 73).
+  `GateNativeExtension` remains off in the product composition, and the actual
+  App write profile stays 7z/ZIP/TAR; the engine/host supports further formats
+  under explicit gates, which is not a claim that a new App profile has been
+  deployed.
 - **Oracle create/extract.** Oracle-created 7z and zip: worker `inspect`
   reports the right format/items/sizes/CRC flags; `test` and `extract` return
   ok with 5 files / 2 folders; extracted trees match the input byte-for-byte
@@ -325,6 +333,32 @@ worker never derives or writes an internal Zstd level.
   top-level tests (29 PASS / 0 FAIL / 0 SKIP) covering protocol strictness,
   manifest/file hash alignment, the existing create/extract probes, and all
   staged-output cases above. See `tmp/native-engine-worker/test-verbose.log`.
+
+### Current capability facts
+
+On macOS arm64, the table is the current status; the isolated-build numbers in
+the checkpoint notes above are retained as build-specific history.
+
+| Fact | Current status | Evidence |
+| --- | --- | --- |
+| Production capability snapshot | **82 formats / 36 codecs / 47 hashers** with Core + `NanaZip.ZS.Codecs.so` + `NanaZip.Codecs.so`; `NanaZip.Codecs` provides 15 fixture-verified read-only handlers and 30 hashers; registration 18 final target / 15 enabled / 3 notYet | issue 88 / task-134; issue 71 / task-117; issue 73 / task-119 |
+| Isolated-build snapshots (not the production capability) | Core only: 63 formats / 26 codecs / 17 hashers; Core + ZS only: 67 formats / 36 codecs / 17 hashers | issue 61 / task-107; issue 88 / task-134 |
+| WOF / Storage Spaces / SxS | WOF and Windows Storage Spaces are compiled out of the production registration (only the private experimental-flag build reports 84/36/47); SxS is excluded; no production runtime registers any of the three | issue 88 / task-134; issue 73 / task-119 |
+| Host native read / canonical names | Five native formats (`.br/.lz4/.lz5/.liz/.zst`) canonicalized and verified for Inspect/Plan(Test)/Plan(Extract)/Run(Test); the 15 Codecs handlers pass Inspect/Plan(Test)/Run(Test) and worker read of 17 oracle fixtures / 51 files | issue 57 / task-103; issue 73 / task-119 |
+| Host safe create/extract | Verified gzip, bzip2, xz and WIM under GateCreate, plus `.zst/.br/.lz4/.lz5/.liz` only with an explicitly verified `GateNativeExtension`; RAR/RAR5 remain read-only. This verification used base63/ZS67 runtimes, not the 82 CodecsPort runtime | issue 61 / task-107 |
+| Product composition (`main.go`) gates | `GateNativeExtension` is false and `GateHash` is false; the actual App write profile remains 7z/ZIP/TAR. Native hash/checksum core exists and task-127 passed, but hash commands are not enabled in the App | issue 61 / task-107; issue 81 / task-127 |
+| Platform | Only macOS arm64 is runtime-verified; Windows has Wine-only probes (no real Windows/ARM64), and Intel x86_64 is not runtime-verified | issue 71 / task-117; issue 61 / task-107; issue 88 / task-134 |
+| Developer package | Ad-hoc-signed macOS arm64 developer package at `dd9c98be40c9b346727f8635f247f3462aed2519`; no formal signing/notarization, installer, Windows package or published release | issue 71 / task-117 |
+
+Records: [issue 47](../.scratch/mygozip-implementation/issues/47-native-extended-codecs.md),
+[issue 50](../.scratch/mygozip-implementation/issues/50-native-extended-codecs-verification.md),
+[issue 54](../.scratch/mygozip-implementation/issues/54-extra-read-formats-hashers.md),
+[issue 57](../.scratch/mygozip-implementation/issues/57-runtime-format-canonicalization-verification.md),
+[issue 61](../.scratch/mygozip-implementation/issues/61-native-safe-write-verification.md),
+[issue 71](../.scratch/mygozip-implementation/issues/71-native-artifact-packaging-verification.md),
+[issue 73](../.scratch/mygozip-implementation/issues/73-codecs-friendly-format-aliases-verification.md),
+[issue 81](../.scratch/mygozip-implementation/issues/81-hash-snapshot-capability-verification.md) and
+[issue 88](../.scratch/mygozip-implementation/issues/88-codecs-cold-portability-verification.md).
 
 ### Platform split and staged output seam
 

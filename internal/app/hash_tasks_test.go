@@ -446,7 +446,10 @@ func TestAppHashChecksumFileAtomicConflictReplaceAndCancelThroughQueue(t *testin
 	second := "second version\n"
 	appWrite(t, src, second)
 	wantSecond := appSHA256Hex([]byte(second)) + "  data.txt\n"
-	replaceView := appSubmitHash(t, svc, "app-checksum-replace", command.IDArchiveHashSHA256ToFile, appHashPlan(t, svc, hashChecksumFileRequest(src, archive.OverwriteReplace)))
+	pinPlan := appHashPlan(t, svc, hashChecksumFileRequest(src, archive.OverwriteAsk))
+	replaceReq := hashChecksumFileRequest(src, archive.OverwriteReplace)
+	replaceReq.ExpectedTargetIdentity = pinPlan.Target.ExistingIdentity
+	replaceView := appSubmitHash(t, svc, "app-checksum-replace", command.IDArchiveHashSHA256ToFile, appHashPlan(t, svc, replaceReq))
 	if replaceView.State != task.Completed || replaceView.Result == nil || replaceView.Error != nil {
 		t.Fatalf("replace view = %+v", replaceView)
 	}

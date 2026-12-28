@@ -1211,6 +1211,83 @@ func TestCreateAndModifyParameterRules(t *testing.T) {
 	}
 }
 
+// TestHashTargetIdentityModel covers the hash-only target identity fields on
+// the plan and the caller's expected-target fields on Request. Identity text is
+// opaque to this package; the engine validates its exact format.
+func TestHashTargetIdentityModel(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "data.txt")
+	hashOptions := &archive.HashOptions{Mode: archive.HashModeChecksumFile, Algorithms: []archive.HashName{"SHA256"}}
+	base := func() archive.OperationPlan {
+		return archive.OperationPlan{
+			PlanID: "plan-hash-identity", SnapshotID: testSnapshot, Build: testBuild(),
+			Operation: archive.OperationHash,
+			Source:    archive.Source{Inputs: []string{src}, Fingerprint: "fp1:sha256:source"},
+			Target:    archive.Target{Root: dir, Name: "data.txt.sha256", ExistingIdentity: "v1:0000000000000001:0123456789abcdef0123456789abcdef"},
+			Hash:      hashOptions, Overwrite: archive.OverwriteReplace,
+		}
+	}
+	valid := base()
+	must(t, valid.Validate())
+	validPlan, err := json.Marshal(valid)
+	must(t, err)
+	if !strings.Contains(string(validPlan), `"existingIdentity":"v1:0000000000000001:0123456789abcdef0123456789abcdef"`) {
+		t.Fatalf("plan JSON omitted existingIdentity: %s", validPlan)
+	}
+
+	badIdentity := base()
+	badIdentity.Target.ExistingIdentity = "v1:\x00"
+	if err := badIdentity.Validate(); !errors.Is(err, archive.ErrInvalid) {
+		t.Fatalf("control-character identity: Validate() = %v, want ErrInvalid", err)
+	}
+
+	// The pin is a hash-plan field only: create/extract/other operations reject
+	// it rather than silently ignoring it.
+	other := extractPlan(t, archive.Format7z)
+	other.Target.ExistingIdentity = "v1:0000000000000001:0123456789abcdef0123456789abcdef"
+	if err := other.Validate(); !errors.Is(err, archive.ErrInvalid) {
+		t.Fatalf("extract with identity pin: Validate() = %v, want ErrInvalid", err)
+	}
+	create := createPlan(t, archive.Format7z, resolved7zParameters(t, selection(t, archive.LevelMaximum)))
+	create.Target.ExistingIdentity = "v1:0000000000000001:0123456789abcdef0123456789abcdef"
+	if err := create.Validate(); !errors.Is(err, archive.ErrInvalid) {
+		t.Fatalf("create with identity pin: Validate() = %v, want ErrInvalid", err)
+	}
+
+	// Request expectations round-trip as values and stay out of plans until the
+	// engine pins the observed target identity. Non-hash requests keep the zero
+	// values (the engine does not read them there).
+	req := archive.Request{
+		Operation: archive.OperationHash, Inputs: []string{src}, Hash: hashOptions,
+		Overwrite:              archive.OverwriteReplace,
+		ExpectedTargetIdentity: "v1:0000000000000001:0123456789abcdef0123456789abcdef",
+	}
+	raw, err := json.Marshal(req)
+	must(t, err)
+	if !strings.Contains(string(raw), `"expectedTargetIdentity":"v1:`) {
+		t.Fatalf("request JSON omitted expectedTargetIdentity: %s", raw)
+	}
+	var decoded archive.Request
+	must(t, json.Unmarshal(raw, &decoded))
+	if decoded.ExpectedTargetIdentity != req.ExpectedTargetIdentity || decoded.ExpectedAbsent {
+		t.Fatalf("request round-trip = %+v, want identity %q and no absent flag", decoded, req.ExpectedTargetIdentity)
+	}
+	absReq := archive.Request{
+		Operation: archive.OperationHash, Inputs: []string{src}, Hash: hashOptions,
+		Overwrite: archive.OverwriteReplace, ExpectedAbsent: true,
+	}
+	raw, err = json.Marshal(absReq)
+	must(t, err)
+	if !strings.Contains(string(raw), `"expectedAbsent":true`) || strings.Contains(string(raw), "expectedTargetIdentity") {
+		t.Fatalf("request JSON expectedAbsent = %s", raw)
+	}
+	var decodedAbsent archive.Request
+	must(t, json.Unmarshal(raw, &decodedAbsent))
+	if !decodedAbsent.ExpectedAbsent || decodedAbsent.ExpectedTargetIdentity != "" {
+		t.Fatalf("expectedAbsent round-trip = %+v", decodedAbsent)
+	}
+}
+
 func TestPlanRejectsCredentialParametersWithoutLeakingValue(t *testing.T) {
 	const secret = "hunter2-secret-value"
 	for _, key := range []string{"password", "passwd", "pwd", "secret", "p"} {

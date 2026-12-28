@@ -250,6 +250,13 @@ func (e *Engine) planHash(ctx context.Context, req archive.Request, overwrite ar
 	if err := h.Validate(); err != nil {
 		return archive.OperationPlan{}, archivePlanError("plan", hashRequestSourcePath(req), err)
 	}
+	if h.Mode != archive.HashModeChecksumFile {
+		if req.ExpectedTargetIdentity != "" || req.ExpectedAbsent {
+			return archive.OperationPlan{}, invalidPlan("expected target identity or expected absence applies only to checksum file generation")
+		}
+	} else if overwrite != archive.OverwriteReplace && (req.ExpectedTargetIdentity != "" || req.ExpectedAbsent) {
+		return archive.OperationPlan{}, invalidPlan("expected target identity or expected absence requires the replace overwrite policy")
+	}
 	if req.Format != "" || req.FormatHint != "" || req.Codec != "" || !req.Level.IsAuto() || !noEncryption(req.Encryption) || len(req.CustomParameters) > 0 || req.Layout != "" {
 		return archive.OperationPlan{}, invalidPlan("hash takes no format, method, level, encryption, layout or custom parameters")
 	}
@@ -413,9 +420,46 @@ func (e *Engine) planHashChecksumFile(ctx context.Context, req archive.Request, 
 	if root == nil || rootID == "absent" {
 		return archive.OperationPlan{}, &Error{Code: CodeUnsafeTarget, Stage: "target", Path: dir, Message: "target directory does not exist", ExitCode: -1}
 	}
-	warnings, werr := targetConflicts(root, []string{name})
-	if werr != nil {
-		return archive.OperationPlan{}, werr
+	rel, relErr := safefs.ParseRelativePath(name)
+	if relErr != nil {
+		return archive.OperationPlan{}, invalidPlan("the source file name cannot form a safe checksum file name")
+	}
+	finalTarget := finalTargetPath(dir, name)
+	var warnings []archive.Warning
+	var pin string
+	existing, inspectErr := root.Inspect(rel)
+	switch {
+	case inspectErr == nil:
+		warnings = append(warnings, targetExistsWarning(name))
+		if existing.Kind == safefs.OutputFile {
+			switch overwrite {
+			case archive.OverwriteAsk:
+				pin = existing.Identity.String()
+			case archive.OverwriteReplace:
+				switch {
+				case req.ExpectedAbsent:
+					return archive.OperationPlan{}, conflictFailure(finalTarget, "the checksum file target exists; the expected-absent confirmation no longer matches; review the target and confirm replace again")
+				case req.ExpectedTargetIdentity == "":
+					return archive.OperationPlan{}, conflictFailure(finalTarget, "the existing checksum file identity was not confirmed; review the target and confirm replace again")
+				case req.ExpectedTargetIdentity != existing.Identity.String():
+					return archive.OperationPlan{}, conflictFailure(finalTarget, "the checksum file target changed since it was shown; review the target and confirm replace again")
+				}
+				pin = existing.Identity.String()
+			}
+		} else if overwrite == archive.OverwriteReplace {
+			return archive.OperationPlan{}, conflictFailure(finalTarget, "the checksum file target is not a regular file; it can not be replaced")
+		}
+	case errors.Is(inspectErr, safefs.ErrNotFound):
+		if overwrite == archive.OverwriteReplace {
+			switch {
+			case req.ExpectedTargetIdentity != "":
+				return archive.OperationPlan{}, conflictFailure(finalTarget, "the confirmed checksum file target no longer exists; re-plan to review the target")
+			case !req.ExpectedAbsent:
+				return archive.OperationPlan{}, conflictFailure(finalTarget, "replace requires the existing target identity or an explicit expected-absent confirmation; re-plan")
+			}
+		}
+	default:
+		return archive.OperationPlan{}, &Error{Code: CodeUnsafeTarget, Stage: "target", Path: name, Message: "target path can not be inspected safely", ExitCode: -1}
 	}
 	fp, ferr := buildHashFingerprint(&h, []string{src}, dir, rootID, false)
 	if ferr != nil {
@@ -424,7 +468,7 @@ func (e *Engine) planHashChecksumFile(ctx context.Context, req archive.Request, 
 	plan := archive.OperationPlan{
 		SnapshotID: e.snapshot, Build: e.build, Operation: archive.OperationHash,
 		Source: archive.Source{Inputs: []string{src}, Fingerprint: fp.digest()},
-		Target: archive.Target{Root: dir, Name: name}, Hash: &h, Overwrite: overwrite, Warnings: warnings,
+		Target: archive.Target{Root: dir, Name: name, ExistingIdentity: pin}, Hash: &h, Overwrite: overwrite, Warnings: warnings,
 	}
 	return e.finalizePlan(plan, &planState{fp: fp}, false)
 }
@@ -534,8 +578,9 @@ func (e *Engine) readAndResolveChecksum(path string, run bool) ([]hashservice.En
 }
 
 // preflightHashPublish resolves overwrite intent for the single checksum file
-// target. Ask refuses an existing target; Replace confirms the current regular
-// file identity so Commit rejects a target swapped after this check.
+// target. Ask refuses an existing target; Replace confirms only the identity
+// pinned by Plan (never re-authorizing a different current inode), so Commit
+// rejects a target swapped after this check.
 func preflightHashPublish(root *safefs.Root, plan archive.OperationPlan) (safefs.OverwriteIntent, *Error) {
 	rel, err := safefs.ParseRelativePath(plan.Target.Name)
 	if err != nil {
@@ -557,9 +602,23 @@ func preflightHashPublish(root *safefs.Root, plan archive.OperationPlan) (safefs
 			if existing.Kind != safefs.OutputFile {
 				return safefs.NoOverwrite(), conflictFailure(finalPath, "the target exists and is not a regular file; it was not overwritten")
 			}
-			return safefs.OverwriteConfirmed(existing.Identity), nil
+			pin := plan.Target.ExistingIdentity
+			if pin == "" {
+				return safefs.NoOverwrite(), conflictFailure(finalPath, "the target appeared after planning; it was not overwritten; re-plan to review the target")
+			}
+			if existing.Identity.String() != pin {
+				return safefs.NoOverwrite(), conflictFailure(finalPath, "the target changed after confirmation; it was not overwritten; re-plan to review the target")
+			}
+			expected, perr := safefs.ParseFileIdentity(pin)
+			if perr != nil {
+				return safefs.NoOverwrite(), conflictFailure(finalPath, "the planned target identity is not valid; re-plan to review the target")
+			}
+			return safefs.OverwriteConfirmed(expected), nil
 		}
 	case errors.Is(ierr, safefs.ErrNotFound):
+		if plan.Overwrite == archive.OverwriteReplace && plan.Target.ExistingIdentity != "" {
+			return safefs.NoOverwrite(), conflictFailure(finalPath, "the confirmed checksum file target no longer exists; it was not overwritten; re-plan to review the target")
+		}
 		return safefs.NoOverwrite(), nil
 	default:
 		return safefs.NoOverwrite(), conflictFailure(finalPath, "the target path can not be inspected safely")

@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 var (
@@ -837,6 +838,12 @@ func (l ExtractLayout) Valid() bool {
 type Target struct {
 	Root string `json:"root"`
 	Name string `json:"name,omitempty"`
+	// ExistingIdentity is the stable identity text of an existing regular
+	// target observed by Plan for a checksum-file overwrite. It is the pin the
+	// user is shown and the identity Request.ExpectedTargetIdentity must repeat
+	// when replacing through Plan(OverwriteReplace). It is empty when no regular
+	// target existed at Plan time and for every non-hash operation.
+	ExistingIdentity string `json:"existingIdentity,omitempty"`
 }
 
 // Validate checks that Root is absolute and clean and Name, when set, is one
@@ -854,6 +861,16 @@ func (t Target) Validate() error {
 }
 
 func (t Target) validateFor(op Operation) error {
+	if t.ExistingIdentity != "" {
+		if op != OperationHash {
+			return fmt.Errorf("%w: target existing identity applies only to hash plans", ErrInvalid)
+		}
+		for _, r := range t.ExistingIdentity {
+			if r == 0 || unicode.IsControl(r) {
+				return fmt.Errorf("%w: target existing identity contains a control character", ErrInvalid)
+			}
+		}
+	}
 	switch op {
 	case OperationExtract:
 		return t.Validate()
@@ -1202,6 +1219,17 @@ type Request struct {
 	// Hash is the typed hashing selection for OperationHash. It never carries
 	// raw engine properties, credentials or a default algorithm.
 	Hash *HashOptions `json:"hash,omitempty"`
+	// ExpectedTargetIdentity repeats the Target.ExistingIdentity of the plan
+	// the user reviewed. It is required for OperationHash checksum-file
+	// generation with OverwriteReplace when an existing regular target is
+	// present; only that mode reads it. Other operations keep their existing
+	// behaviour and ignore it.
+	ExpectedTargetIdentity string `json:"expectedTargetIdentity,omitempty"`
+	// ExpectedAbsent states that no target existed when a checksum-file
+	// Replace was confirmed. It is required for that mode when the target is
+	// absent, and is never valid with Ask. A valid Replace plan with an empty
+	// Target.ExistingIdentity therefore came from an explicit ExpectedAbsent.
+	ExpectedAbsent bool `json:"expectedAbsent,omitempty"`
 }
 
 // validateCustomParameters applies the same rules to request overrides that

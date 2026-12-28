@@ -452,7 +452,7 @@ func TestRealHashChecksumFilePublishAndVerify(t *testing.T) {
 	planReplace, err := e.Plan(ctx, archive.Request{
 		Operation: archive.OperationHash, Inputs: []string{src},
 		Hash:      &archive.HashOptions{Mode: archive.HashModeChecksumFile, Algorithms: []archive.HashName{"SHA256"}},
-		Overwrite: archive.OverwriteReplace,
+		Overwrite: archive.OverwriteReplace, ExpectedTargetIdentity: planAsk.Target.ExistingIdentity,
 	})
 	if err != nil {
 		t.Fatalf("Plan replace: %v", err)
@@ -527,7 +527,7 @@ func TestRealHashChecksumFilePublishAndVerify(t *testing.T) {
 	if _, err := e.Run(ctx, mustHashPlan(t, e, archive.Request{
 		Operation: archive.OperationHash, Inputs: []string{src2},
 		Hash:      &archive.HashOptions{Mode: archive.HashModeChecksumFile, Algorithms: []archive.HashName{"SHA256"}},
-		Overwrite: archive.OverwriteReplace,
+		Overwrite: archive.OverwriteReplace, ExpectedAbsent: true,
 	}), archive.RunOptions{}); err != nil {
 		t.Fatalf("initial checksum for replace scenario: %v", err)
 	}
@@ -538,15 +538,11 @@ func TestRealHashChecksumFilePublishAndVerify(t *testing.T) {
 	if err := os.Symlink(victim, targetPath); err != nil {
 		t.Fatal(err)
 	}
-	swapPlan, err := e.Plan(ctx, archive.Request{
+	_, err = e.Plan(ctx, archive.Request{
 		Operation: archive.OperationHash, Inputs: []string{src2},
 		Hash:      &archive.HashOptions{Mode: archive.HashModeChecksumFile, Algorithms: []archive.HashName{"SHA256"}},
 		Overwrite: archive.OverwriteReplace,
 	})
-	if err != nil {
-		t.Fatalf("Plan replace against symlink target: %v", err)
-	}
-	_, err = e.Run(ctx, swapPlan, archive.RunOptions{})
 	hashErrorCode(t, err, CodeConflict)
 	if got := hashRead(t, victim); !bytes.Equal(got, []byte("victim\n")) {
 		t.Fatalf("conflicting replace overwrote the symlink victim: %q", got)

@@ -72,9 +72,16 @@ type hashOverwriteForm struct {
 	sel       command.Selection
 	source    string
 	target    string
-	batch     task.BatchID
-	busy      *ui.Signal[bool]
-	err       *ui.Signal[string]
+	// targetIdentity is the Plan-observed identity of the regular target shown
+	// in this confirmation. Empty means the target is not a replaceable regular
+	// file (or disappeared after a refresh); it is never filled by UI lstat.
+	targetIdentity *ui.Signal[string]
+	// notice reports a refreshed target identity, a non-regular target or a
+	// target that disappeared. It is separate from the red error signal.
+	notice *ui.Signal[string]
+	batch  task.BatchID
+	busy   *ui.Signal[bool]
+	err    *ui.Signal[string]
 }
 
 // isHashCommand reports whether id is one of the catalog hash commands. New
@@ -171,6 +178,7 @@ func (c *Controller) startHashOperation(p *Pane, id command.ID, algorithm archiv
 				}
 				st.overwriteForm = &hashOverwriteForm{
 					commandID: id, p: p, req: req, sel: sel, source: source, target: target, batch: batch,
+					targetIdentity: ui.NewSignal(plan.Target.ExistingIdentity), notice: ui.NewSignal(""),
 					busy: ui.NewSignal(false), err: ui.NewSignal(""),
 				}
 				st.overwriteOpen.Set(true)
@@ -247,6 +255,11 @@ func (c *Controller) submitHashOverwrite(form *hashOverwriteForm) {
 	if st == nil {
 		return
 	}
+	expected := form.targetIdentity.Peek()
+	if expected == "" {
+		form.err.Set(c.hiPeek("hash.overwrite.notRegular"))
+		return
+	}
 	inv, err := c.resolveHashSelection(form.commandID, form.sel)
 	if err != nil || !inv.Present || !inv.Availability.Available {
 		form.err.Set(c.hashUnavailableText(inv, err))
@@ -254,6 +267,8 @@ func (c *Controller) submitHashOverwrite(form *hashOverwriteForm) {
 	}
 	req := form.req
 	req.Overwrite = archive.OverwriteReplace
+	req.ExpectedTargetIdentity = expected
+	req.ExpectedAbsent = false
 	form.err.Set("")
 	form.busy.Set(true)
 	go func() {
@@ -261,12 +276,29 @@ func (c *Controller) submitHashOverwrite(form *hashOverwriteForm) {
 		defer cancel()
 		plan, planErr := c.svc.Plan(ctx, req)
 		if planErr != nil {
+			askReq := form.req
+			askReq.Overwrite = archive.OverwriteAsk
+			askReq.ExpectedTargetIdentity = ""
+			askReq.ExpectedAbsent = false
+			askPlan, askErr := c.svc.Plan(ctx, askReq)
 			c.post(func() {
 				if st.overwriteForm != form {
 					return
 				}
 				form.busy.Set(false)
-				form.err.Set(c.hashErrorMessage(planErr))
+				c.finishHashReplaceFailure(form, expected, planErr, askPlan, askErr)
+			})
+			return
+		}
+		if plan.Target.ExistingIdentity == "" || plan.Target.ExistingIdentity != expected {
+			c.post(func() {
+				if st.overwriteForm != form {
+					return
+				}
+				form.busy.Set(false)
+				form.targetIdentity.Set(plan.Target.ExistingIdentity)
+				form.notice.Set(c.hiPeek("hash.overwrite.changed"))
+				form.err.Set("")
 			})
 			return
 		}
@@ -289,6 +321,42 @@ func (c *Controller) submitHashOverwrite(form *hashOverwriteForm) {
 			c.hashSubmitted(form.commandID)
 		})
 	}()
+}
+
+// finishHashReplaceFailure refreshes the target shown by the dialog after a
+// Replace Plan failed. It never submits: a changed regular target must be
+// reviewed and Replace clicked again by the user. A vanished target is only
+// reported (not auto-created), and a non-regular target disables Replace.
+func (c *Controller) finishHashReplaceFailure(form *hashOverwriteForm, expected string, planErr error, askPlan archive.OperationPlan, askErr error) {
+	if form == nil {
+		return
+	}
+	if askErr != nil {
+		form.notice.Set("")
+		form.err.Set(c.hashErrorMessage(planErr))
+		return
+	}
+	if !planHasWarning(askPlan, "targetExists") {
+		form.targetIdentity.Set("")
+		form.notice.Set(c.hiPeek("hash.overwrite.targetGone"))
+		form.err.Set("")
+		return
+	}
+	pin := askPlan.Target.ExistingIdentity
+	if pin == "" {
+		form.targetIdentity.Set("")
+		form.notice.Set(c.hiPeek("hash.overwrite.notRegular"))
+		form.err.Set("")
+		return
+	}
+	if pin != expected {
+		form.targetIdentity.Set(pin)
+		form.notice.Set(c.hiPeek("hash.overwrite.changed"))
+		form.err.Set("")
+		return
+	}
+	form.notice.Set("")
+	form.err.Set(c.hashErrorMessage(planErr))
 }
 
 // mountHashDialogs is called once from the main view. The dialogs read their
@@ -320,13 +388,23 @@ func (c *Controller) hashOverwriteDialog(st *hashState) {
 			ui.Text(form.target).Style(s.FontSize(12), s.SingleLine(true)).Tooltip(form.target)
 			ui.Text(c.hiPeek("hash.overwrite.source")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			ui.Text(form.source).Style(s.FontSize(12), s.SingleLine(true)).Tooltip(form.source)
+			ui.Show(func() bool { return form.targetIdentity.Get() != "" }, func() {
+				ui.Text(c.hiPeek("hash.overwrite.targetIdentity")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				ui.Text(func() string { return form.targetIdentity.Get() }).Style(s.FontSize(12), s.SingleLine(true)).TooltipTruncated()
+			})
 			ui.Text(c.hiPeek("hash.overwrite.explain")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			ui.Show(func() bool { return form.targetIdentity.Get() == "" && form.notice.Get() == "" }, func() {
+				ui.Text(c.hiPeek("hash.overwrite.notRegular")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			})
+			ui.Show(func() bool { return form.notice.Get() != "" }, func() {
+				ui.Text(func() string { return form.notice.Get() }).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			})
 			ui.Show(func() bool { return form.err.Get() != "" }, func() {
 				ui.Text(func() string { return form.err.Get() }).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
 			})
 			ui.Row().Style(s.Gap(8), s.Justify(s.End)).Children(func() {
 				ui.Button(c.tf("dlg.cancel")).Key("hash-overwrite-cancel").OnClick(func() { st.overwriteOpen.Set(false) })
-				ui.PrimaryButton(func() string { return c.hiTr("hash.overwrite.replace") }).Key("hash-overwrite-replace").Disabled(func() bool { return form.busy.Get() }).OnClick(func() { c.submitHashOverwrite(form) })
+				ui.PrimaryButton(func() string { return c.hiTr("hash.overwrite.replace") }).Key("hash-overwrite-replace").Disabled(func() bool { return form.busy.Get() || form.targetIdentity.Get() == "" }).OnClick(func() { c.submitHashOverwrite(form) })
 			})
 		})
 	})
@@ -698,42 +776,46 @@ func (c *Controller) hashTaskText(v app.TaskView) string {
 // hashMessages holds the hash dialog and result strings next to the UI that
 // uses them, so the shared messages table stays owned by its existing users.
 var hashMessages = map[string][2]string{
-	"hash.archiveEntryUnsupported": {"归档内条目暂不支持哈希", "Archive entries are not hashable yet"},
-	"hash.archiveGuard":            {"归档内条目不是文件系统路径，不能作为哈希输入；当前只支持文件系统文件、递归文件夹和归档文件原始字节，归档内条目哈希待后续实现。", "Archive entries are not filesystem paths and cannot be hashed. This build hashes filesystem files, recursive folders and raw archive bytes; hashing archive-internal entries is not implemented yet."},
-	"hash.overwrite.title":         {"校验和文件已存在", "Checksum file already exists"},
-	"hash.overwrite.target":        {"将替换的目标：", "Target to replace:"},
-	"hash.overwrite.source":        {"校验源文件：", "Source file:"},
-	"hash.overwrite.explain":       {"替换会用新计算的 SHA-256 校验和原子覆盖现有普通文件；源文件保持不变，也不会删除其他内容。如果目标不是普通文件（例如目录），不会被替换，任务会失败并保持原样。", "Replace atomically overwrites the existing regular file with the newly computed SHA-256 checksum. The source file is unchanged and nothing else is deleted. A target that is not a regular file (for example a folder) is never replaced; the task fails and leaves it untouched."},
-	"hash.overwrite.replace":       {"替换", "Replace"},
-	"hash.results.view":            {"查看结果", "View results"},
-	"hash.results.copy":            {"复制结果", "Copy results"},
-	"hash.results.title":           {"哈希与校验结果", "Hash and checksum results"},
-	"hash.results.gone":            {"任务结果已不可用。", "The task result is no longer available."},
-	"hash.results.checksumFile":    {"校验和文件", "Checksum file"},
-	"hash.results.failures":        {"失败项", "Failures"},
-	"hash.results.artifacts":       {"产物", "Artifacts"},
-	"hash.results.copyAll":         {"复制全部", "Copy all"},
-	"hash.results.copyPath":        {"复制路径", "Copy path"},
-	"hash.results.copyDigest":      {"复制", "Copy"},
-	"hash.results.file":            {"文件", "File"},
-	"hash.results.none":            {"没有可显示的哈希结果。", "No hash result to show."},
-	"hash.counts.ok":               {"成功 %d", "OK %d"},
-	"hash.counts.mismatch":         {"不匹配 %d", "Mismatch %d"},
-	"hash.counts.missing":          {"缺失 %d", "Missing %d"},
-	"hash.counts.changed":          {"已变化 %d", "Changed %d"},
-	"hash.counts.unsupported":      {"不支持 %d", "Unsupported %d"},
-	"hash.counts.failures":         {"失败项 %d", "Failures %d"},
-	"hash.counts.more":             {"另有 %d 项", "%d more"},
-	"hash.status.ok":               {"一致", "OK"},
-	"hash.status.mismatch":         {"不匹配", "Mismatch"},
-	"hash.status.missing":          {"缺失", "Missing"},
-	"hash.status.changed":          {"已变化", "Changed"},
-	"hash.status.unsupported":      {"不支持", "Unsupported"},
-	"hash.expected":                {"期望", "expected"},
-	"hash.actual":                  {"实际", "actual"},
-	"hash.weak.note":               {"弱校验算法（%s）只适合发现意外损坏，不能抵御有意篡改；安全场景请改用 SHA-256 或更强的哈希。", "Weak checksums (%s) only detect accidental corruption and are not safe against deliberate tampering; use SHA-256 or a stronger hash for security."},
-	"hash.err.unavailable":         {"当前不可用：%s", "Not available: %s"},
-	"hash.err.detail":              {"操作失败：%s", "The operation failed: %s"},
+	"hash.archiveEntryUnsupported":  {"归档内条目暂不支持哈希", "Archive entries are not hashable yet"},
+	"hash.archiveGuard":             {"归档内条目不是文件系统路径，不能作为哈希输入；当前只支持文件系统文件、递归文件夹和归档文件原始字节，归档内条目哈希待后续实现。", "Archive entries are not filesystem paths and cannot be hashed. This build hashes filesystem files, recursive folders and raw archive bytes; hashing archive-internal entries is not implemented yet."},
+	"hash.overwrite.title":          {"校验和文件已存在", "Checksum file already exists"},
+	"hash.overwrite.target":         {"将替换的目标：", "Target to replace:"},
+	"hash.overwrite.source":         {"校验源文件：", "Source file:"},
+	"hash.overwrite.targetIdentity": {"本次确认锁定的目标文件身份：", "Target file identity pinned for this confirmation:"},
+	"hash.overwrite.explain":        {"替换会用新计算的 SHA-256 校验和原子覆盖现有普通文件；本次确认锁定该目标文件的身份。若目标在确认后被换成另一个文件，则不会覆盖，你需要核对新文件后再次确认；源文件保持不变，也不会删除其他内容。在同一文件上原地修改内容不会改变其身份。", "Replace atomically overwrites the existing regular file with the newly computed SHA-256 checksum. This confirmation pins the target file's identity; if the target is replaced by a different file, nothing is overwritten and you must review the new file and confirm again. The source file is unchanged and nothing else is deleted. In-place changes to the same file do not change its identity."},
+	"hash.overwrite.changed":        {"目标在确认后发生了变化。请核对新的目标身份，再次点击“替换”以确认。", "The target changed after this dialog opened. Review the new target identity and click Replace again to confirm."},
+	"hash.overwrite.notRegular":     {"目标不是普通文件（例如文件夹或符号链接），不会被替换。", "The target is not a regular file (for example a folder or symbolic link) and will not be replaced."},
+	"hash.overwrite.targetGone":     {"目标文件已不存在；请取消并重新运行命令以生成新的校验和文件。", "The target file no longer exists; cancel and run the command again to create a new checksum file."},
+	"hash.overwrite.replace":        {"替换", "Replace"},
+	"hash.results.view":             {"查看结果", "View results"},
+	"hash.results.copy":             {"复制结果", "Copy results"},
+	"hash.results.title":            {"哈希与校验结果", "Hash and checksum results"},
+	"hash.results.gone":             {"任务结果已不可用。", "The task result is no longer available."},
+	"hash.results.checksumFile":     {"校验和文件", "Checksum file"},
+	"hash.results.failures":         {"失败项", "Failures"},
+	"hash.results.artifacts":        {"产物", "Artifacts"},
+	"hash.results.copyAll":          {"复制全部", "Copy all"},
+	"hash.results.copyPath":         {"复制路径", "Copy path"},
+	"hash.results.copyDigest":       {"复制", "Copy"},
+	"hash.results.file":             {"文件", "File"},
+	"hash.results.none":             {"没有可显示的哈希结果。", "No hash result to show."},
+	"hash.counts.ok":                {"成功 %d", "OK %d"},
+	"hash.counts.mismatch":          {"不匹配 %d", "Mismatch %d"},
+	"hash.counts.missing":           {"缺失 %d", "Missing %d"},
+	"hash.counts.changed":           {"已变化 %d", "Changed %d"},
+	"hash.counts.unsupported":       {"不支持 %d", "Unsupported %d"},
+	"hash.counts.failures":          {"失败项 %d", "Failures %d"},
+	"hash.counts.more":              {"另有 %d 项", "%d more"},
+	"hash.status.ok":                {"一致", "OK"},
+	"hash.status.mismatch":          {"不匹配", "Mismatch"},
+	"hash.status.missing":           {"缺失", "Missing"},
+	"hash.status.changed":           {"已变化", "Changed"},
+	"hash.status.unsupported":       {"不支持", "Unsupported"},
+	"hash.expected":                 {"期望", "expected"},
+	"hash.actual":                   {"实际", "actual"},
+	"hash.weak.note":                {"弱校验算法（%s）只适合发现意外损坏，不能抵御有意篡改；安全场景请改用 SHA-256 或更强的哈希。", "Weak checksums (%s) only detect accidental corruption and are not safe against deliberate tampering; use SHA-256 or a stronger hash for security."},
+	"hash.err.unavailable":          {"当前不可用：%s", "Not available: %s"},
+	"hash.err.detail":               {"操作失败：%s", "The operation failed: %s"},
 }
 
 func hiTranslate(lang, key string, args ...any) string {

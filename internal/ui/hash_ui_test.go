@@ -490,16 +490,19 @@ func TestHashChecksumGenerateAskReplaceVerifyReal(t *testing.T) {
 		t.Errorf("source after replace = %q", got)
 	}
 
-	// A directory named like the checksum target is never replaced: the task
-	// fails honestly and both the source and the directory stay intact.
+	// A directory named like the checksum target is never replaced: the
+	// confirmation disables Replace (no task) and both source and directory
+	// stay intact.
 	selectActiveRows(t, h, "plain.txt")
+	beforeDir := len(h.tasks())
 	h.ctrl.perform(command.IDArchiveHashSHA256ToFile, command.Params{})
 	h.waitText("Checksum file already exists")
-	h.click("Replace")
-	list = waitHashTerminal(t, h, 3)
-	v = list[len(list)-1]
-	if v.State != task.Failed {
-		t.Errorf("checksum over a directory state = %s, want Failed (task=%+v)", v.State, v)
+	h.waitText("not a regular file")
+	if st := h.ctrl.hashState(); st == nil || st.overwriteForm == nil || st.overwriteForm.targetIdentity.Peek() != "" {
+		t.Errorf("directory target should have no replaceable identity pin: st=%+v", st)
+	}
+	if got := len(h.tasks()); got != beforeDir {
+		t.Errorf("disabled Replace queued a task: %d, want %d", got, beforeDir)
 	}
 	if got := readText(t, filepath.Join(root, "plain.txt.sha256", "keep.bin")); got != "keep" {
 		t.Errorf("non-regular target directory was modified: %q", got)
@@ -507,13 +510,15 @@ func TestHashChecksumGenerateAskReplaceVerifyReal(t *testing.T) {
 	if got := readText(t, plain); got != "plain" {
 		t.Errorf("plain source changed: %q", got)
 	}
+	h.click("Cancel")
+	h.waitFor("directory target dialog cancelled", func() bool { return !h.ctrl.hashState().overwriteOpen.Peek() })
 
 	// Verify the generated checksum file through checksumTest.
 	h.ctrl.refresh(h.ctrl.activePane())
 	h.waitText("data.txt.sha256")
 	selectActiveRows(t, h, "data.txt.sha256")
 	h.ctrl.perform(command.IDArchiveTestChecksum, command.Params{})
-	list = waitHashTerminal(t, h, 4)
+	list = waitHashTerminal(t, h, 3)
 	v = list[len(list)-1]
 	if v.State != task.Completed || v.Result == nil || v.Result.Checksum == nil {
 		t.Fatalf("verify task = %+v", v)
@@ -543,7 +548,7 @@ func TestHashChecksumGenerateAskReplaceVerifyReal(t *testing.T) {
 	h.waitText("mixed.sha256")
 	selectActiveRows(t, h, "mixed.sha256")
 	h.ctrl.perform(command.IDArchiveTestChecksum, command.Params{})
-	list = waitHashTerminal(t, h, 5)
+	list = waitHashTerminal(t, h, 4)
 	v = list[len(list)-1]
 	if v.State != task.CompletedWithFailures || v.Result == nil || v.Result.Checksum == nil {
 		t.Fatalf("mixed verify task = %+v", v)
@@ -592,7 +597,7 @@ func TestHashChecksumGenerateAskReplaceVerifyReal(t *testing.T) {
 	h.ctrl.clearAlert()
 	h.ctrl.perform(command.IDArchiveTestChecksum, command.Params{})
 	h.waitFor("unsupported checksum alert", func() bool { return h.ctrl.alert.Peek().Key != "" })
-	if got := len(h.tasks()); got != 5 {
+	if got := len(h.tasks()); got != 4 {
 		t.Errorf("invalid checksum file queued a task: %d tasks", got)
 	}
 	if readText(t, note) != "not a checksum file\n" {

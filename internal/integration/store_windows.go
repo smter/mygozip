@@ -103,7 +103,12 @@ func openStateDir(path string, create bool) (stateDir, bool, error) {
 		windows.CloseHandle(h)
 		return nil, false, fmt.Errorf("%w: state path is not a directory", ErrStateUnsafe)
 	}
-	return &windowsStateDir{path: path, handle: h, id: id}, true, nil
+	d := &windowsStateDir{path: path, handle: h, id: id}
+	if err := d.verifyCanonical(); err != nil {
+		windows.CloseHandle(h)
+		return nil, false, err
+	}
+	return d, true, nil
 }
 
 func (d *windowsStateDir) close() error {
@@ -117,7 +122,7 @@ func (d *windowsStateDir) close() error {
 	return nil
 }
 
-func (d *windowsStateDir) verifyDir() error {
+func (d *windowsStateDir) verifyCanonical() error {
 	h, err := openWindowsHandle(d.path, windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS)
 	if err != nil {
 		return fmt.Errorf("%w: state directory unavailable", ErrStateChanged)
@@ -134,10 +139,16 @@ func (d *windowsStateDir) verifyDir() error {
 }
 
 func (d *windowsStateDir) readState() ([]byte, bool, safefs.FileIdentity, error) {
+	if err := d.verifyCanonical(); err != nil {
+		return nil, false, safefs.FileIdentity{}, err
+	}
 	target := filepath.Join(d.path, stateFileName)
 	h, err := openWindowsHandle(target, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS)
 	if err != nil {
 		if winIsMissing(err) {
+			if verr := d.verifyCanonical(); verr != nil {
+				return nil, false, safefs.FileIdentity{}, verr
+			}
 			return nil, false, safefs.FileIdentity{}, nil
 		}
 		return nil, false, safefs.FileIdentity{}, fmt.Errorf("open ownership state: %w", err)
@@ -160,6 +171,9 @@ func (d *windowsStateDir) readState() ([]byte, bool, safefs.FileIdentity, error)
 	if len(data) > MaxStateBytes {
 		return nil, false, safefs.FileIdentity{}, ErrStateTooLarge
 	}
+	if err := d.verifyCanonical(); err != nil {
+		return nil, false, safefs.FileIdentity{}, err
+	}
 	return data, true, id, nil
 }
 
@@ -167,7 +181,7 @@ func (d *windowsStateDir) saveState(data []byte, expectedExists bool, expectedID
 	if len(data) > MaxStateBytes {
 		return ErrStateTooLarge
 	}
-	if err := d.verifyDir(); err != nil {
+	if err := d.verifyCanonical(); err != nil {
 		return err
 	}
 	var suffix string
@@ -258,6 +272,9 @@ func (d *windowsStateDir) saveState(data []byte, expectedExists bool, expectedID
 	default:
 		return fmt.Errorf("verify ownership state: %w", terr)
 	}
+	if err := d.verifyCanonical(); err != nil {
+		return err
+	}
 	targetPtr, err := windows.UTF16PtrFromString(targetPath)
 	if err != nil {
 		return fmt.Errorf("invalid state path: %w", err)
@@ -282,11 +299,14 @@ func (d *windowsStateDir) saveState(data []byte, expectedExists bool, expectedID
 	if finalAttrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || finalAttrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
 		return fmt.Errorf("%w: ownership state after replace is not a regular file", ErrStateUnsafe)
 	}
+	if err := d.verifyCanonical(); err != nil {
+		return err
+	}
 	return nil
 }
 
 func (d *windowsStateDir) lock(ctx context.Context) (func(), error) {
-	if err := d.verifyDir(); err != nil {
+	if err := d.verifyCanonical(); err != nil {
 		return nil, err
 	}
 	lockPath := filepath.Join(d.path, lockFileName)
@@ -332,6 +352,11 @@ func (d *windowsStateDir) lock(ctx context.Context) (func(), error) {
 				backoff = 50 * time.Millisecond
 			}
 		}
+	}
+	if err := d.verifyCanonical(); err != nil {
+		_ = windows.UnlockFileEx(h, 0, 1, 0, &overlapped)
+		_ = windows.CloseHandle(h)
+		return nil, err
 	}
 	released := false
 	release := func() {

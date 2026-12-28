@@ -48,6 +48,10 @@ type stateDir interface {
 	lock(ctx context.Context) (func(), error)
 	readState() (data []byte, exists bool, id safefs.FileIdentity, err error)
 	saveState(data []byte, expectedExists bool, expectedID safefs.FileIdentity) error
+	// verifyCanonical confirms that the configured state directory path still
+	// names the exact directory opened for this operation. A replaced,
+	// re-created, missing, or symlinked path reports ErrStateChanged.
+	verifyCanonical() error
 }
 
 // loadOwnedState reads the ownership log without creating the state
@@ -61,12 +65,21 @@ func loadOwnedState(stateDirPath string) (ownedState, bool, error) {
 		return ownedState{}, false, nil
 	}
 	defer dir.close()
+	if err := dir.verifyCanonical(); err != nil {
+		return ownedState{}, false, err
+	}
 	data, fileExists, _, err := dir.readState()
 	if err != nil {
 		return ownedState{}, false, err
 	}
 	if !fileExists {
+		if err := dir.verifyCanonical(); err != nil {
+			return ownedState{}, false, err
+		}
 		return ownedState{}, false, nil
+	}
+	if err := dir.verifyCanonical(); err != nil {
+		return ownedState{}, false, err
 	}
 	st, err := parseOwnedState(data)
 	if err != nil {

@@ -1,6 +1,68 @@
 package integration
 
-import "context"
+import (
+	"context"
+	"errors"
+)
+
+// PartialMutationError wraps an adapter error and is the adapter's explicit
+// attestation that its Mutate call changed the item before returning the
+// error. It is optional: an adapter that cannot prove attribution should
+// return a plain error, and the core will preserve any observed value that
+// does not match the strict intended result as third-party state.
+//
+// Attestation is only a metadata claim from trusted Go adapter code. It must
+// never be derived from a shell token, request payload, path, or other user
+// input, and ordinary I/O or cancellation errors must not be wrapped unless
+// the adapter actually observed its own item change. Future OS adapters that
+// cannot determine whether their call changed the item must report unknown
+// (plain error); the core treats an unknown observed value as third-party
+// state. Attestation is not an authorization or a sandbox.
+type PartialMutationError struct {
+	Err error
+}
+
+func (e *PartialMutationError) Error() string {
+	if e == nil || e.Err == nil {
+		return "integration adapter partial mutation"
+	}
+	return e.Err.Error()
+}
+
+func (e *PartialMutationError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// MutationResidual reports that the adapter's own mutation changed the item.
+func (e *PartialMutationError) MutationResidual() bool { return true }
+
+// MutationResidualReporter is implemented by adapter errors that attest the
+// adapter's Mutate call changed the item before failing. Returning true is a
+// trusted metadata claim from Go adapter code about the adapter's own write,
+// never about a concurrent third-party change and never derived from user
+// input; the core still inspects the live item and compensates only the value
+// it actually observes. Uncertain OS outcomes must return a plain error.
+type MutationResidualReporter interface {
+	error
+	MutationResidual() bool
+}
+
+// mutationResidualAttested reports whether err carries the adapter's explicit
+// attestation that its mutation changed the item. ErrPrecondition always wins:
+// it promises the item was untouched.
+func mutationResidualAttested(err error) bool {
+	if err == nil || errors.Is(err, ErrPrecondition) {
+		return false
+	}
+	var reporter MutationResidualReporter
+	if errors.As(err, &reporter) {
+		return reporter.MutationResidual()
+	}
+	return false
+}
 
 // Adapter is the typed platform boundary implemented by the Windows and
 // macOS integration backends (or by a fake adapter in tests). The core owns
@@ -22,10 +84,28 @@ import "context"
 // Mutate must check mutation.Expect against the current live item immediately
 // before changing it and return an error wrapping ErrPrecondition without
 // changing anything when it does not match. A create expects absence; an
-// update or delete expects the exact current value. Mutate must be
-// all-or-nothing for that one item: either perform the requested change
-// completely or leave the item unchanged and return an error. The core
-// verifies every mutation with Inspect and compensates verified steps.
+// update or delete expects the exact current value. ErrPrecondition is the
+// adapter's promise that the item was not changed: the core preserves such an
+// item as third-party state and neither compensates nor claims it.
+//
+// Platform APIs are not all globally transactional, so an adapter may return
+// a non-nil error after its Mutate call changed the item. Such a change is
+// attributed to the mutation only when the error carries the adapter's
+// explicit attestation (see MutationResidualReporter and
+// PartialMutationError) or when the observed item exactly matches the strict
+// intended result of the step (the create/update target item, or absence
+// after a delete). The core still inspects the live item and only
+// conditionally compensates that exact observed value with its compare-and-set
+// precondition; if compensation fails it records a retryable claim for that
+// exact value.
+//
+// An unattested change that matches neither the pre-state nor the intended
+// result is treated as an external/third-party change: the core never writes,
+// deletes, restores, or claims it, releases any stale ownership claim, and
+// reports the conflict for manual inspection. ErrPrecondition always means
+// the adapter made no change and is handled the same way (preserve, no
+// claim). The core verifies every successful mutation with Inspect and
+// compensates verified steps.
 type Adapter interface {
 	// Info reports platform capabilities, component modes, read-only/static
 	// declarations, and blockers. It must be deterministic for a given build

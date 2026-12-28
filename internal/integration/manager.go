@@ -173,9 +173,11 @@ func (m *Manager) Cleanup(ctx context.Context, plan Plan, confirm Confirmation) 
 }
 
 type appliedStep struct {
-	idx     int
-	prev    ownedEntry
-	hadPrev bool
+	idx       int
+	step      Step
+	prev      ownedEntry
+	hadPrev   bool
+	synthetic bool
 }
 
 func checkStepPrecondition(step Step, cur Item, present bool) error {
@@ -373,13 +375,62 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 	updateLive := func(s Snapshot) { lastLive = cloneSnapshot(s) }
 	rollbackCtx := context.WithoutCancel(ctx)
 	var failErr error
+	joinFail := func(err error) {
+		if err == nil {
+			return
+		}
+		if failErr == nil {
+			failErr = err
+		} else {
+			failErr = errors.Join(failErr, err)
+		}
+	}
+	var stateDirErr error
+	stateDirJoined := false
+	rolledBack := false
+	checkStateDir := func() {
+		if stateDirErr == nil {
+			if derr := dir.verifyCanonical(); derr != nil {
+				stateDirErr = derr
+			}
+		}
+		if stateDirErr != nil && !stateDirJoined {
+			joinFail(stateDirErr)
+			stateDirJoined = true
+		}
+	}
+	reportConflict := func(idx int, step Step, code, message string) {
+		joinFail(fmt.Errorf("%w: %s", ErrPrecondition, message))
+		result.Blockers = append(result.Blockers, Finding{
+			Code:      code,
+			Component: step.Item.Component,
+			ItemID:    step.Item.ID,
+			Message:   message,
+		})
+		if outcomes[idx].Error != "" {
+			outcomes[idx].Error += "; " + message
+		} else {
+			outcomes[idx].Error = message
+		}
+	}
 
 	for i := range recomputed.Steps {
+		if stateDirErr != nil {
+			outcomes[i].Status = StepFailed
+			outcomes[i].Error = stateDirErr.Error()
+			break
+		}
 		if err := ctx.Err(); err != nil {
 			failErr = errors.Join(failErr, err)
 			break
 		}
 		step := recomputed.Steps[i]
+		checkStateDir()
+		if stateDirErr != nil {
+			outcomes[i].Status = StepFailed
+			outcomes[i].Error = stateDirErr.Error()
+			break
+		}
 		fresh, ierr := m.adapter.Inspect(ctx)
 		if ierr != nil {
 			e := fmt.Errorf("integration adapter inspect before step: %w", ierr)
@@ -408,6 +459,12 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 			break
 		}
 		updateLive(fresh)
+		checkStateDir()
+		if stateDirErr != nil {
+			outcomes[i].Status = StepFailed
+			outcomes[i].Error = stateDirErr.Error()
+			break
+		}
 		cur, present := lookupItem(fresh, step.Item.key())
 		if perr := checkStepPrecondition(step, cur, present); perr != nil {
 			outcomes[i].Status = StepFailed
@@ -424,21 +481,134 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 			}
 			continue
 		}
-		if merr := m.adapter.Mutate(ctx, step.mutation()); merr != nil {
+		key := step.Item.key()
+		merr := m.adapter.Mutate(ctx, step.mutation())
+		// The adapter call may have changed the live item before an external
+		// rename replaced the state directory. Check the configured path
+		// immediately after every mutation, before any postcondition read or
+		// persistence decision, so a swap can never be reported complete.
+		checkStateDir()
+		if merr != nil {
 			outcomes[i].Status = StepFailed
 			outcomes[i].Error = merr.Error()
 			e := fmt.Errorf("integration %s %s: %w", step.Op, step.Item.ID, merr)
+			joinFail(e)
+			// ErrPrecondition is the adapter's promise that the item was not
+			// changed (for example, a third party took it over). Preserve it
+			// untouched and do not claim it. Any other error may have left a
+			// residual, but only attribute it to this step when the adapter
+			// explicitly attests its own write or the live item exactly
+			// matches the strict intended result. An unattributed value is
+			// third-party state: never write it, never claim it, and report
+			// the conflict.
+			if !errors.Is(merr, ErrPrecondition) {
+				attested := mutationResidualAttested(merr)
+				after, aerr := m.adapter.Inspect(rollbackCtx)
+				if aerr != nil {
+					joinFail(fmt.Errorf("integration adapter inspect after failed %s: %w", step.Op, aerr))
+				} else if verr := after.validate(); verr != nil {
+					joinFail(fmt.Errorf("integration adapter snapshot after failed %s: %w", step.Op, verr))
+				} else {
+					updateLive(after)
+					observed, observedPresent := lookupItem(after, key)
+					attribute := false
+					switch step.Op {
+					case StepCreate:
+						if observedPresent {
+							if attested || observed == step.Item {
+								attribute = true
+							} else {
+								delete(working, key)
+								reportConflict(i, step, CodeUnownedItem, "an item with an unattributed value appeared during a failed create; it is preserved and not claimed")
+							}
+						}
+					case StepUpdate:
+						switch {
+						case !observedPresent:
+							delete(working, key)
+							reportConflict(i, step, CodeOwnedItemMissing, "the item disappeared during a failed update; ownership was released and the conflict is preserved")
+						case step.Expected != nil && observed == *step.Expected:
+							// Still in the pre-state: keep the existing claim.
+						case step.Expected != nil && (attested || observed == step.Item):
+							attribute = true
+						default:
+							delete(working, key)
+							reportConflict(i, step, CodeOwnershipChanged, "the item changed to an unattributed value during a failed update; it is preserved, not overwritten and not claimed")
+						}
+					case StepDelete:
+						switch {
+						case !observedPresent:
+							// Absence is the strict intended result of a delete.
+							attribute = true
+						case observed == step.Item:
+							// Still in the pre-state: keep the existing claim.
+						default:
+							delete(working, key)
+							reportConflict(i, step, CodeOwnershipChanged, "the item changed to an unattributed value during a failed delete; it is preserved and not claimed")
+						}
+					}
+					if attribute {
+						if kind == PlanApply {
+							switch step.Op {
+							case StepCreate:
+								// The observed value is attested as this step's
+								// residual, or equals the strict intended target.
+								prev, had := working[key]
+								working[key] = ownedEntry{Component: observed.Component, ID: observed.ID, Fingerprint: itemFingerprint(observed)}
+								applied = append(applied, appliedStep{
+									idx:       i,
+									step:      Step{Op: StepCreate, Item: observed},
+									prev:      prev,
+									hadPrev:   had,
+									synthetic: true,
+								})
+							case StepUpdate:
+								expected := *step.Expected
+								prev, had := working[key]
+								working[key] = ownedEntry{Component: observed.Component, ID: observed.ID, Fingerprint: itemFingerprint(observed)}
+								applied = append(applied, appliedStep{
+									idx:       i,
+									step:      Step{Op: StepUpdate, Item: observed, Expected: &expected},
+									prev:      prev,
+									hadPrev:   had,
+									synthetic: true,
+								})
+							case StepDelete:
+								// A failed delete may already have removed the
+								// item. Record it as tentatively deleted so Apply
+								// restores the pre-state on rollback.
+								item := step.Item
+								if step.Expected != nil {
+									item = *step.Expected
+								}
+								expected := item
+								prev, had := working[key]
+								applied = append(applied, appliedStep{
+									idx:       i,
+									step:      Step{Op: StepDelete, Item: item, Expected: &expected},
+									prev:      prev,
+									hadPrev:   had,
+									synthetic: true,
+								})
+							}
+						} else if step.Op == StepDelete {
+							delete(working, key)
+						}
+					}
+				}
+			}
+			if stateDirErr != nil {
+				break
+			}
 			if kind == PlanApply {
-				failErr = e
 				if ctx.Err() != nil {
-					failErr = errors.Join(failErr, ctx.Err())
+					joinFail(ctx.Err())
 				}
 				break
 			}
-			failErr = errors.Join(failErr, e)
 			if ctx.Err() != nil || errors.Is(merr, context.Canceled) || errors.Is(merr, context.DeadlineExceeded) {
 				if ctx.Err() != nil {
-					failErr = errors.Join(failErr, ctx.Err())
+					joinFail(ctx.Err())
 				}
 				break
 			}
@@ -449,14 +619,23 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 		// this step (and a verification failure never loses the residual).
 		// A delete keeps its existing claim until the absence is verified, so
 		// an unverifiable delete cannot silently drop ownership.
-		key := step.Item.key()
 		prev, had := working[key]
 		if step.Op != StepDelete {
 			working[key] = ownedEntry{Component: step.Item.Component, ID: step.Item.ID, Fingerprint: itemFingerprint(step.Item)}
 		}
-		applied = append(applied, appliedStep{idx: i, prev: prev, hadPrev: had})
+		applied = append(applied, appliedStep{idx: i, step: step, prev: prev, hadPrev: had})
 		outcomes[i].Status = StepApplied
 		outcomes[i].Error = ""
+		if stateDirErr != nil {
+			// The mutation returned success, but the configured state path no
+			// longer names the locked directory. Apply must roll the write
+			// back; Cleanup keeps its successful deletions.
+			if kind == PlanApply {
+				outcomes[i].Status = StepFailed
+				outcomes[i].Error = stateDirErr.Error()
+			}
+			break
+		}
 
 		after, aerr := m.adapter.Inspect(rollbackCtx)
 		if aerr != nil {
@@ -547,6 +726,9 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 		liveUnknown = false
 	}
 	inspectAfterOperation()
+	// A state directory replaced during the final observation must not be
+	// mistaken for the lock-holding directory when deciding to persist.
+	checkStateDir()
 
 	// rollback individually restores verified reverse-order steps. It runs
 	// with cancellation detached so user cancellation cannot strand partial
@@ -557,7 +739,7 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 		for ai := len(applied) - 1; ai >= 0; ai-- {
 			rec := applied[ai]
 			idx := rec.idx
-			step := outcomes[idx].Step
+			step := rec.step
 			key := step.Item.key()
 			priorLive, lerr := m.adapter.Inspect(rollbackCtx)
 			var rbErr error
@@ -618,13 +800,29 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 				}
 			}
 			if rbErr != nil {
-				outcomes[idx].Status = StepRollbackFailed
-				outcomes[idx].Error = rbErr.Error()
+				if rec.synthetic {
+					// The planned step already failed with the adapter's error;
+					// keep that failure visible and append the residual rollback
+					// failure. The working claim for the observed residual is
+					// retained so reconciliation persists it when it still
+					// matches the live value (and drops it on a conflict).
+					outcomes[idx].Status = StepRollbackFailed
+					if outcomes[idx].Error != "" {
+						outcomes[idx].Error += "; residual rollback: " + rbErr.Error()
+					} else {
+						outcomes[idx].Error = rbErr.Error()
+					}
+				} else {
+					outcomes[idx].Status = StepRollbackFailed
+					outcomes[idx].Error = rbErr.Error()
+				}
 				rbErrs = append(rbErrs, rbErr)
 				continue
 			}
-			outcomes[idx].Status = StepRolledBack
-			outcomes[idx].Error = ""
+			if !rec.synthetic {
+				outcomes[idx].Status = StepRolledBack
+				outcomes[idx].Error = ""
+			}
 			if rec.hadPrev {
 				working[key] = rec.prev
 			} else {
@@ -637,11 +835,24 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 		return nil
 	}
 
-	if kind == PlanApply && failErr != nil {
+	doRollback := func() {
+		if kind != PlanApply || rolledBack {
+			return
+		}
+		rolledBack = true
 		if rbErr := rollback(); rbErr != nil {
 			failErr = errors.Join(failErr, rbErr)
 		}
 		inspectAfterOperation()
+	}
+
+	if kind == PlanApply && failErr != nil {
+		doRollback()
+	}
+	checkStateDir()
+	if kind == PlanApply && !rolledBack && failErr != nil {
+		doRollback()
+		checkStateDir()
 	}
 
 	// Reconcile ownership claims with the observed live state. A claim is
@@ -699,7 +910,11 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 	} else {
 		shouldSave = len(candidate.Entries) > 0
 	}
-	if shouldSave {
+	if shouldSave && stateDirErr != nil {
+		// The configured state path no longer names the locked directory.
+		// Never persist into the old descriptor after detecting a swap; the
+		// error was already joined into failErr and Apply has rolled back.
+	} else if shouldSave {
 		updated := normalizeOwnedState(candidate)
 		if updateMetadata {
 			updated.LastPlanDigest = confirm.PlanDigest
@@ -712,10 +927,7 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 				// Never leave writes unrecorded: roll back and report both the
 				// state-persistence failure and any rollback result.
 				failErr = serr
-				if rbErr := rollback(); rbErr != nil {
-					failErr = errors.Join(failErr, rbErr)
-				}
-				inspectAfterOperation()
+				doRollback()
 			} else {
 				failErr = errors.Join(failErr, serr)
 			}
@@ -723,6 +935,13 @@ func (m *Manager) execute(ctx context.Context, kind PlanKind, plan Plan, confirm
 			persisted = updated
 			persistedExists = true
 		}
+	}
+	// Close the last window between a successful save (or a skipped save) and
+	// building the result: a swap here must still surface as ErrStateChanged
+	// and must not be reported complete.
+	checkStateDir()
+	if kind == PlanApply && !rolledBack && failErr != nil {
+		doRollback()
 	}
 
 	finalState, stateErr := buildState(info, lastLive, persisted, persistedExists, m.appVersion)

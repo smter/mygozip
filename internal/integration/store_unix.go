@@ -20,6 +20,7 @@ import (
 type unixStateDir struct {
 	fd     int
 	id     safefs.FileIdentity
+	path   string
 	closed bool
 }
 
@@ -54,8 +55,12 @@ func openStateDir(path string, create bool) (stateDir, bool, error) {
 		}
 		return nil, false, stateErr("open state directory", err)
 	}
-	d := &unixStateDir{fd: fd}
+	d := &unixStateDir{fd: fd, path: path}
 	if err := d.init(create); err != nil {
+		unix.Close(fd)
+		return nil, false, err
+	}
+	if err := d.verifyCanonical(); err != nil {
 		unix.Close(fd)
 		return nil, false, err
 	}
@@ -90,6 +95,39 @@ func (d *unixStateDir) init(create bool) error {
 	return nil
 }
 
+// verifyCanonical re-opens the configured path without following symlinks
+// and proves that it still names the directory this handle refers to. Holding
+// an open descriptor is not sufficient: an external rename plus mkdir leaves
+// the descriptor valid while writes stop landing in the configured state
+// location. Any mismatch or failure to re-open the canonical path is reported
+// as ErrStateChanged (with ErrStateUnsafe preserved for link/non-directory
+// errors).
+func (d *unixStateDir) verifyCanonical() error {
+	if d.closed {
+		return fmt.Errorf("%w: state directory is closed", ErrStateChanged)
+	}
+	var handle unix.Stat_t
+	if err := unix.Fstat(d.fd, &handle); err != nil {
+		return fmt.Errorf("%w: stat state directory handle: %w", ErrStateChanged, err)
+	}
+	if handle.Mode&unix.S_IFMT != unix.S_IFDIR || unixFileIdentity(&handle) != d.id {
+		return fmt.Errorf("%w: state directory handle identity changed", ErrStateChanged)
+	}
+	fd, err := unix.Open(d.path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrStateChanged, stateErr("verify state directory", err))
+	}
+	defer unix.Close(fd)
+	var current unix.Stat_t
+	if err := unix.Fstat(fd, &current); err != nil {
+		return fmt.Errorf("%w: stat state directory: %w", ErrStateChanged, err)
+	}
+	if current.Mode&unix.S_IFMT != unix.S_IFDIR || unixFileIdentity(&current) != d.id {
+		return fmt.Errorf("%w: state directory at configured path was replaced", ErrStateChanged)
+	}
+	return nil
+}
+
 func (d *unixStateDir) close() error {
 	if d.closed {
 		return nil
@@ -102,9 +140,15 @@ func (d *unixStateDir) close() error {
 }
 
 func (d *unixStateDir) readState() ([]byte, bool, safefs.FileIdentity, error) {
+	if err := d.verifyCanonical(); err != nil {
+		return nil, false, safefs.FileIdentity{}, err
+	}
 	fd, err := unix.Openat(d.fd, stateFileName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
+			if verr := d.verifyCanonical(); verr != nil {
+				return nil, false, safefs.FileIdentity{}, verr
+			}
 			return nil, false, safefs.FileIdentity{}, nil
 		}
 		return nil, false, safefs.FileIdentity{}, stateErr("open ownership state", err)
@@ -144,6 +188,9 @@ func (d *unixStateDir) readState() ([]byte, bool, safefs.FileIdentity, error) {
 			break
 		}
 	}
+	if err := d.verifyCanonical(); err != nil {
+		return nil, false, safefs.FileIdentity{}, err
+	}
 	return buf, true, id, nil
 }
 
@@ -177,6 +224,9 @@ func writeAllUnix(fd int, data []byte) error {
 func (d *unixStateDir) saveState(data []byte, expectedExists bool, expectedID safefs.FileIdentity) error {
 	if len(data) > MaxStateBytes {
 		return ErrStateTooLarge
+	}
+	if err := d.verifyCanonical(); err != nil {
+		return err
 	}
 	var tmpName string
 	var tmpFD int
@@ -260,6 +310,9 @@ func (d *unixStateDir) saveState(data []byte, expectedExists bool, expectedID sa
 			return fmt.Errorf("%w: ownership state identity changed", ErrStateChanged)
 		}
 	}
+	if err := d.verifyCanonical(); err != nil {
+		return err
+	}
 	if expectedExists {
 		// Replace only after verifying the existing target identity above.
 		if err := unix.Renameat(d.fd, tmpName, d.fd, stateFileName); err != nil {
@@ -287,10 +340,20 @@ func (d *unixStateDir) saveState(data []byte, expectedExists bool, expectedID sa
 	if finalStat.Mode&unix.S_IFMT != unix.S_IFREG || finalStat.Mode&0o077 != 0 {
 		return fmt.Errorf("%w: ownership state after replace is not a private regular file", ErrStateUnsafe)
 	}
+	// A swap during the write is still detectable after publishing: the data
+	// went to the directory handle we opened, which may no longer be the
+	// configured directory. Report it so the caller rolls back and never
+	// treats the write as recorded in the canonical state directory.
+	if err := d.verifyCanonical(); err != nil {
+		return err
+	}
 	return nil
 }
 
 func (d *unixStateDir) lock(ctx context.Context) (func(), error) {
+	if err := d.verifyCanonical(); err != nil {
+		return nil, err
+	}
 	fd, err := unix.Openat(d.fd, lockFileName, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return nil, stateErr("open state lock", err)
@@ -334,6 +397,11 @@ func (d *unixStateDir) lock(ctx context.Context) (func(), error) {
 				backoff = 50 * time.Millisecond
 			}
 		}
+	}
+	if err := d.verifyCanonical(); err != nil {
+		_ = unix.Flock(fd, unix.LOCK_UN)
+		_ = unix.Close(fd)
+		return nil, err
 	}
 	released := false
 	release := func() {

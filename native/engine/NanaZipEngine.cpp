@@ -2090,3 +2090,4 @@ void nz_hash_destroy(NZHasher *hasher)
 // the internal password, update-UI and approved-output stream helpers without
 // exposing them outside this translation unit.
 #include "../update/update.h"
+#include "../rebuild/rebuild.h"

@@ -407,6 +407,111 @@ typedef struct {
 NZResult nz_update_to_output(const char *archiveName, const NZUpdateOptions *options,
                              const NZCallbacks *callbacks, const NZOutputCallbacks *output);
 
+// Faithful whole-archive rebuild and in-archive copy for 7z/ZIP, plus raw old
+// item payload decoding into approved staged outputs. All structures below are
+// additive to C ABI version 2; the update entries above are unchanged.
+//
+// Rebuild decodes every needed old item payload into a numeric-index spool
+// through the approved spool callbacks, then writes a complete new archive
+// through the output callbacks (item index 0, regular file) using the old
+// handler's IOutArchive and old item properties. The old archive is opened
+// read-only and never modified. Item paths and the output item list are
+// validated by the worker; the engine validates the old item count.
+typedef enum {
+    // Keep the old encryption state and password: encrypted old archives keep
+    // their source password, plain old archives stay plain.
+    NZRebuildPasswordKeep = 0,
+    // Remove encryption: output is plain; an encrypted old archive still needs
+    // its source password for decoding.
+    NZRebuildPasswordNone = 1,
+    // Encrypt the whole output archive with newPassword (non-empty). An
+    // encrypted old archive also needs its source password for decoding.
+    NZRebuildPasswordSet = 2,
+} NZRebuildPasswordMode;
+
+typedef struct {
+    // Old archive item index whose payload and properties are reused. The
+    // item's archive path is replaced by path. A directory keeps no payload;
+    // copying a directory emits one item per copied directory/child.
+    uint32_t sourceIndex;
+    // Safe relative archive path in the new archive.
+    const char *path;
+} NZRebuildItem;
+
+typedef struct {
+    // Absolute path of the existing archive, opened read-only.
+    const char *sourcePath;
+    // Engine format name; must be "7z" or "zip" and match the opened archive.
+    const char *format;
+    // NZRebuildPasswordMode.
+    uint32_t passwordMode;
+    // Old-archive password for this call; NULL asks callbacks->password when
+    // old data must be decoded.
+    const char *sourcePassword;
+    // New-archive password; required only when passwordMode is Set, otherwise
+    // NULL. Stays in memory for this call only.
+    const char *newPassword;
+    // Output items in archive order (kept/renamed/copied old items).
+    const NZRebuildItem *items;
+    uint32_t itemCount;
+    // Strict old item count check against the opened archive.
+    uint32_t oldItemCount;
+    // Engine method properties (-m equivalents). The rebuild adds only
+    // conservative defaults (header encryption and solid preservation, plus
+    // time/encryption fidelity choices owned by the worker/platform layer).
+    const NZProperty *properties;
+    uint32_t propertyCount;
+} NZRebuildOptions;
+
+#define NZ_REBUILD_CALLBACKS_VERSION 1u
+
+// Spool callbacks used by rebuild. Spool entries are regular staged files
+// named by old archive index (never by an untrusted old archive path and
+// never OS links); spool_open/read/close let the update callback pull the
+// decoded payload back during re-encoding. Each callback returns 0 on success;
+// on failure it writes a NUL-terminated message into error and returns nonzero.
+typedef struct {
+    uint32_t structSize;
+    uint32_t version;
+    void *context;
+    int (*spool_begin_item)(void *context, uint32_t index, uint32_t kind,
+                            const char *linkTarget, char *error, uint32_t errorSize);
+    int (*spool_write_item)(void *context, const uint8_t *data, uint64_t size,
+                            char *error, uint32_t errorSize);
+    int (*spool_end_item)(void *context, uint32_t index, char *error, uint32_t errorSize);
+    void (*spool_abort_item)(void *context, uint32_t index);
+    int (*spool_open)(void *context, uint32_t index, uint64_t *handle,
+                      char *error, uint32_t errorSize);
+    int (*spool_read)(void *context, uint64_t handle, uint8_t *buffer, uint32_t capacity,
+                      uint32_t *readOut, char *error, uint32_t errorSize);
+    void (*spool_close)(void *context, uint64_t handle);
+} NZRebuildCallbacks;
+
+// Rebuilds the archive at sourcePath into a complete new archive streamed
+// through output callbacks. No final destination path is opened. On failure or
+// cancel output->abort_item is called, any in-flight spool item is aborted, and
+// the source archive is never modified.
+NZResult nz_rebuild_to_output(const char *archiveName, const NZRebuildOptions *options,
+                              const NZRebuildCallbacks *rebuild,
+                              const NZCallbacks *callbacks, const NZOutputCallbacks *output);
+
+typedef struct {
+    const char *sourcePath;
+    const char *format;
+    const char *sourcePassword;
+    const uint32_t *indices;
+    uint32_t indexCount;
+} NZRawDecodeOptions;
+
+// Decodes selected old item payloads into approved output callbacks. Each
+// output item index is the old archive index and its kind is a regular file;
+// symbolic links in 7z/ZIP are thereby emitted as their regular payload bytes
+// (the link target) without creating OS links. Directory indices are rejected.
+// The archive is opened strictly read-only; the output remains staged.
+NZResult nz_decode_raw_entries_to_output(const NZRawDecodeOptions *options,
+                                         const NZCallbacks *callbacks,
+                                         const NZOutputCallbacks *output);
+
 #ifdef __cplusplus
 }
 #endif

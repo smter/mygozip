@@ -97,7 +97,9 @@ func loadManifest(moduleDir string) (json.RawMessage, error) {
 	}
 	merged["build"] = buildRaw
 
-	if features := advertisedProtocolFeatures(); len(features) > 0 {
+	features := advertisedProtocolFeatures()
+	features = append(features, rebuildProtocolFeatures()...)
+	if len(features) > 0 {
 		raw, err := json.Marshal(features)
 		if err != nil {
 			return nil, fmt.Errorf("protocol features: %w", err)

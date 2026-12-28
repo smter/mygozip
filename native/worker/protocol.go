@@ -205,6 +205,61 @@ type updateToStageMsg struct {
 	Limits              *resourcebudget.Limits `json:"limits,omitempty"`
 }
 
+// rawEntryRefMsg maps one old archive item index to a safe path inside the
+// inherited stage. The worker writes a regular file there (never an OS link),
+// even when the old item is stored as a symbolic link in 7z/ZIP.
+type rawEntryRefMsg struct {
+	Index uint32 `json:"index"`
+	Path  string `json:"path"`
+}
+
+// rawEntryDecodeMsg decodes selected old item payloads into approved regular
+// stage files for host-side SHA/metadata binding. The request carries no
+// password field: source passwords are asked through role prompts.
+type rawEntryDecodeMsg struct {
+	Type                string                 `json:"type"`
+	ID                  uint64                 `json:"id"`
+	StageFD             int                    `json:"stageFd"`
+	StageIdentity       string                 `json:"stageIdentity"`
+	Source              string                 `json:"source"`
+	Format              string                 `json:"format"`
+	Entries             []rawEntryRefMsg       `json:"entries"`
+	NeedsSourcePassword bool                   `json:"needsSourcePassword,omitempty"`
+	SourceFingerprint   *updateFingerprintMsg  `json:"sourceFingerprint"`
+	Limits              *resourcebudget.Limits `json:"limits,omitempty"`
+}
+
+// rebuildCopyMsg copies an old archive item subtree (one entry for a file or
+// symlink, the directory plus all archived descendants for a directory) to a
+// new safe archive path. SourceIndex always refers to the old archive index.
+type rebuildCopyMsg struct {
+	SourceIndex uint32 `json:"sourceIndex"`
+	Path        string `json:"path"`
+}
+
+// rebuildToStageMsg rewrites the complete old archive (7z or ZIP) into a new
+// archive inside the inherited stage with uniform password/encryption mode
+// (keep|none|set), optional delete/rename/copy repair operations, and/or
+// method properties. Every old payload is decoded to a numeric-index spool
+// and re-encoded as all-newData; no old packed data or old key is reused.
+type rebuildToStageMsg struct {
+	Type                string                 `json:"type"`
+	ID                  uint64                 `json:"id"`
+	StageFD             int                    `json:"stageFd"`
+	StageIdentity       string                 `json:"stageIdentity"`
+	Archive             string                 `json:"archive"`
+	Source              string                 `json:"source"`
+	Format              string                 `json:"format"`
+	PasswordMode        string                 `json:"passwordMode,omitempty"`
+	DeleteIndices       []uint32               `json:"deleteIndices,omitempty"`
+	Renames             []updateRenameMsg      `json:"renames,omitempty"`
+	Copies              []rebuildCopyMsg       `json:"copies,omitempty"`
+	Properties          []propertyMsg          `json:"properties,omitempty"`
+	NeedsSourcePassword bool                   `json:"needsSourcePassword,omitempty"`
+	SourceFingerprint   *updateFingerprintMsg  `json:"sourceFingerprint"`
+	Limits              *resourcebudget.Limits `json:"limits,omitempty"`
+}
+
 type capabilitiesMsg struct {
 	Type string `json:"type"`
 	ID   uint64 `json:"id"`
@@ -234,6 +289,8 @@ var allowedKeys = map[string]map[string]bool{
 	"extractApproved": {"type": true, "id": true, "path": true, "stageFd": true, "stageIdentity": true, "entries": true, "limits": true},
 	"createToStage":   {"type": true, "id": true, "stageFd": true, "stageIdentity": true, "archive": true, "format": true, "inputs": true, "properties": true, "needsPassword": true, "limits": true},
 	"updateToStage":   {"type": true, "id": true, "stageFd": true, "stageIdentity": true, "archive": true, "source": true, "format": true, "updateMode": true, "inputs": true, "deleteIndices": true, "renames": true, "comments": true, "properties": true, "needsSourcePassword": true, "needsNewPassword": true, "sourceFingerprint": true, "limits": true},
+	"rawEntryDecode":  {"type": true, "id": true, "stageFd": true, "stageIdentity": true, "source": true, "format": true, "entries": true, "needsSourcePassword": true, "sourceFingerprint": true, "limits": true},
+	"rebuildToStage":  {"type": true, "id": true, "stageFd": true, "stageIdentity": true, "archive": true, "source": true, "format": true, "passwordMode": true, "deleteIndices": true, "renames": true, "copies": true, "properties": true, "needsSourcePassword": true, "sourceFingerprint": true, "limits": true},
 	"create":          {"type": true, "id": true, "archive": true, "format": true, "inputs": true, "properties": true, "needsPassword": true},
 	"hash":            {"type": true, "id": true, "inputs": true, "algorithms": true, "recursive": true},
 	"capabilities":    {"type": true, "id": true},
@@ -292,6 +349,10 @@ func decodeInbound(payload []byte) (any, *protoError) {
 		target = &createToStageMsg{}
 	case "updateToStage":
 		target = &updateToStageMsg{}
+	case "rawEntryDecode":
+		target = &rawEntryDecodeMsg{}
+	case "rebuildToStage":
+		target = &rebuildToStageMsg{}
 	case "create":
 		target = &createMsg{}
 	case "hash":
@@ -346,6 +407,10 @@ func requestID(m any) uint64 {
 	case *createToStageMsg:
 		return v.ID
 	case *updateToStageMsg:
+		return v.ID
+	case *rawEntryDecodeMsg:
+		return v.ID
+	case *rebuildToStageMsg:
 		return v.ID
 	case *createMsg:
 		return v.ID
@@ -410,6 +475,8 @@ type doneMsg struct {
 	// UpdateReceipt is present only in responses to updateToStage. Legacy
 	// create/extract/test/inspect done frames keep their exact shape.
 	UpdateReceipt *updateReceiptMsg `json:"updateReceipt,omitempty"`
+	// RebuildReceipt is present only in responses to rebuildToStage.
+	RebuildReceipt *rebuildReceiptMsg `json:"rebuildReceipt,omitempty"`
 	// Hashes and HashFailures are the typed hash result. A per-item failure keeps
 	// status ok so partial honest results are not mistaken for a protocol error.
 	Hashes       []hashFileResult `json:"hashes,omitempty"`
@@ -440,6 +507,25 @@ type errorMsg struct {
 	ID      uint64 `json:"id,omitempty"`
 	Code    string `json:"code"`
 	Message string `json:"message"`
+}
+
+// rebuildReceiptMsg is the typed success receipt of rebuildToStage. cipher
+// names the effective output encryption (plain, ZipCrypto, AES256 or 7zAES);
+// spoolBytes is the total decoded old payload written to the internal spool
+// before it was unlinked. Neither is a content proof: the host decodes and
+// binds old/new content itself.
+type rebuildReceiptMsg struct {
+	Operation          string `json:"operation"`
+	StageIdentity      string `json:"stageIdentity"`
+	StagedArchive      string `json:"stagedArchive"`
+	SourceSize         int64  `json:"sourceSize"`
+	SourceMTimeNano    int64  `json:"sourceMTimeNano"`
+	SourceHeaderSHA256 string `json:"sourceHeaderSha256"`
+	OutputItemCount    uint32 `json:"outputItemCount"`
+	CopyCount          uint32 `json:"copyCount"`
+	PasswordMode       string `json:"passwordMode"`
+	Cipher             string `json:"cipher"`
+	SpoolBytes         uint64 `json:"spoolBytes"`
 }
 
 type frameWriter struct {

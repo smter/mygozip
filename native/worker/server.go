@@ -208,6 +208,10 @@ func (s *server) handle(req request) {
 		s.handleCreateToStage(se, m)
 	case *updateToStageMsg:
 		s.handleUpdateToStage(se, m)
+	case *rawEntryDecodeMsg:
+		s.handleRawEntryDecode(se, m)
+	case *rebuildToStageMsg:
+		s.handleRebuildToStage(se, m)
 	case *createMsg:
 		s.handleCreate(se, m)
 	case *hashMsg:

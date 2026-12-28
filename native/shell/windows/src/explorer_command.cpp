@@ -4,7 +4,6 @@
 #include <shlobj.h>
 
 #include <cstring>
-#include <memory>
 #include <new>
 #include <utility>
 #include <vector>
@@ -22,6 +21,11 @@ namespace mygozip {
 namespace shell {
 
 namespace {
+
+// Reads the current compiled-table policy for one call. Bounded: the reader
+// caps the REG_SZ value before allocation (<= 8194 raw bytes) and enforces the
+// 4096 UTF-8 byte policy budget; read-only, local, no archive/network access.
+bool LoadFreshPolicy(Policy* policy) { return LoadCurrentPolicy(policy, nullptr); }
 
 HRESULT DupWide(const std::wstring& value, LPWSTR* out) {
   if (out == nullptr) return E_POINTER;
@@ -55,7 +59,9 @@ class EnumExplorerCommands final : public IEnumExplorerCommand {
 
 class ExplorerCommandLeaf final : public IExplorerCommand {
  public:
-  ExplorerCommandLeaf(std::size_t commandIndex, bool openTypeLeaf, std::size_t openTypeIndex, std::shared_ptr<const Policy> policy, bool separatorBefore);
+  // The leaf never caches permission state: GetTitle/GetToolTip/GetState/Invoke
+  // each read the current bounded policy and the current selection.
+  ExplorerCommandLeaf(std::size_t commandIndex, bool openTypeLeaf, std::size_t openTypeIndex, bool separatorBefore);
   ~ExplorerCommandLeaf();
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override;
@@ -76,12 +82,11 @@ class ExplorerCommandLeaf final : public IExplorerCommand {
   std::size_t commandIndex_ = 0;
   bool openTypeLeaf_ = false;
   std::size_t openTypeIndex_ = 0;
-  std::shared_ptr<const Policy> policy_;
   bool separatorBefore_ = false;
 };
 
-ExplorerCommandLeaf::ExplorerCommandLeaf(std::size_t commandIndex, bool openTypeLeaf, std::size_t openTypeIndex, std::shared_ptr<const Policy> policy, bool separatorBefore)
-    : commandIndex_(commandIndex), openTypeLeaf_(openTypeLeaf), openTypeIndex_(openTypeIndex), policy_(std::move(policy)), separatorBefore_(separatorBefore) {
+ExplorerCommandLeaf::ExplorerCommandLeaf(std::size_t commandIndex, bool openTypeLeaf, std::size_t openTypeIndex, bool separatorBefore)
+    : commandIndex_(commandIndex), openTypeLeaf_(openTypeLeaf), openTypeIndex_(openTypeIndex), separatorBefore_(separatorBefore) {
   ModuleObjectCreated();
 }
 
@@ -113,9 +118,10 @@ HRESULT STDMETHODCALLTYPE ExplorerCommandLeaf::GetTitle(IShellItemArray* items, 
   try {
   if (name == nullptr) return E_POINTER;
   *name = nullptr;
-  if (commandIndex_ >= kCommandCount || policy_ == nullptr) return E_FAIL;
+  if (commandIndex_ >= kCommandCount) return E_FAIL;
   const Command& command = kCommands[commandIndex_];
-  const Language language = policy_->language;
+  Policy current;
+  const Language language = LoadFreshPolicy(&current) ? current.language : Language::En;
   std::wstring label;
   if (openTypeLeaf_) {
     if (openTypeIndex_ >= kOpenTypeCount) return E_FAIL;
@@ -147,9 +153,11 @@ HRESULT STDMETHODCALLTYPE ExplorerCommandLeaf::GetToolTip(IShellItemArray*, LPWS
   try {
   if (tooltip == nullptr) return E_POINTER;
   *tooltip = nullptr;
-  if (!openTypeLeaf_ || openTypeIndex_ >= kOpenTypeCount || policy_ == nullptr) return E_NOTIMPL;
+  if (!openTypeLeaf_ || openTypeIndex_ >= kOpenTypeCount) return E_NOTIMPL;
   if (kOpenTypes[openTypeIndex_].verified) return E_NOTIMPL;
-  return DupWide(DisabledOpenTypeReason(policy_->language), tooltip);
+  Policy current;
+  const Language language = LoadFreshPolicy(&current) ? current.language : Language::En;
+  return DupWide(DisabledOpenTypeReason(language), tooltip);
   } catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
   } catch (...) {
@@ -167,11 +175,20 @@ HRESULT STDMETHODCALLTYPE ExplorerCommandLeaf::GetState(IShellItemArray* items, 
   try {
   if (state == nullptr) return E_POINTER;
   *state = ECS_HIDDEN;
-  if (commandIndex_ >= kCommandCount || policy_ == nullptr || items == nullptr) return S_OK;
+  if (commandIndex_ >= kCommandCount || items == nullptr) return S_OK;
   const Command& command = kCommands[commandIndex_];
-  if (!policy_->Has(commandIndex_)) return S_OK;
-  if (command.legacy_only && !policy_->legacyExtras) return S_OK;
-  if (openTypeLeaf_ && openTypeIndex_ >= kOpenTypeCount) return S_OK;
+  // Never trust state captured at enumeration time: re-read the current and
+  // valid policy (command membership, legacy rule, compiled manifestVersion)
+  // and re-evaluate the current selection on every GetState call.
+  Policy current;
+  if (!LoadFreshPolicy(&current)) return S_OK;  // missing/corrupt/mismatch => hidden
+  if (!current.Has(commandIndex_)) return S_OK;
+  if (command.legacy_only && !current.legacyExtras) return S_OK;
+  if (openTypeLeaf_) {
+    if (openTypeIndex_ >= kOpenTypeCount || command.params != ParamKind::OpenType) return S_OK;
+  } else if (command.params == ParamKind::OpenType) {
+    return S_OK;
+  }
   Selection selection;
   if (!GatherFromShellItemArray(items, &selection)) return S_OK;
   if (!SelectionSatisfies(command.selection, selection)) return S_OK;
@@ -192,23 +209,41 @@ HRESULT STDMETHODCALLTYPE ExplorerCommandLeaf::GetState(IShellItemArray* items, 
 
 HRESULT STDMETHODCALLTYPE ExplorerCommandLeaf::Invoke(IShellItemArray* items, IBindCtx*) {
   try {
-  if (commandIndex_ >= kCommandCount || policy_ == nullptr) return E_FAIL;
-  const Language language = policy_->language;
+  if (commandIndex_ >= kCommandCount) return E_FAIL;
   const Command& command = kCommands[commandIndex_];
+  // Re-read the current policy at invoke time; a leaf enumerated under an
+  // older policy must never keep the old permission. Missing/corrupt policy,
+  // changed manifestVersion, a revoked command ID, legacyExtras=false for a
+  // legacy-only command or an unverified open type all refuse before launch.
+  Policy current;
+  const bool policyOk = LoadFreshPolicy(&current);
+  const Language language = policyOk ? current.language : Language::En;
+  if (!policyOk) {
+    ShowBridgeError(nullptr, language, BridgeError::UnknownCommand);
+    return E_FAIL;
+  }
   Selection selection;
   if (items == nullptr || !GatherFromShellItemArray(items, &selection)) {
     ShowBridgeError(nullptr, language, BridgeError::NoPaths);
     return E_FAIL;
   }
-  if (!policy_->Has(commandIndex_)) {
+  if (!current.Has(commandIndex_)) {
     ShowBridgeError(nullptr, language, BridgeError::UnknownCommand);
     return E_FAIL;
   }
-  if (command.legacy_only && !policy_->legacyExtras) {
+  if (command.legacy_only && !current.legacyExtras) {
     ShowBridgeError(nullptr, language, BridgeError::UnknownCommand);
     return E_FAIL;
   }
-  if (openTypeLeaf_ && openTypeIndex_ >= kOpenTypeCount) return E_FAIL;
+  if (openTypeLeaf_) {
+    if (openTypeIndex_ >= kOpenTypeCount || command.params != ParamKind::OpenType) {
+      ShowBridgeError(nullptr, language, BridgeError::UnknownCommand);
+      return E_FAIL;
+    }
+  } else if (command.params == ParamKind::OpenType) {
+    ShowBridgeError(nullptr, language, BridgeError::UnknownCommand);
+    return E_FAIL;
+  }
   if (!SelectionSatisfies(command.selection, selection)) {
     ShowBridgeError(nullptr, language, BridgeError::UnknownCommand);
     return E_FAIL;
@@ -457,7 +492,6 @@ HRESULT STDMETHODCALLTYPE ExplorerCommandRoot::EnumSubCommands(IEnumExplorerComm
   Policy policy;
   std::vector<IExplorerCommand*> leaves;
   if (LoadCurrentPolicy(&policy, nullptr)) {
-    std::shared_ptr<const Policy> snapshot = std::make_shared<Policy>(policy);
     std::vector<std::size_t> indices;
     if (BuildPolicyCommandList(policy, &indices, nullptr)) {
       bool haveAny = false;
@@ -477,7 +511,7 @@ HRESULT STDMETHODCALLTYPE ExplorerCommandRoot::EnumSubCommands(IEnumExplorerComm
           for (std::size_t i = 0; i < kOpenTypeCount; ++i) {
             // All 8 catalog open types are presented; unverified ones are
             // disabled by GetState and never invoked (not silently deleted).
-            ExplorerCommandLeaf* leaf = new (std::nothrow) ExplorerCommandLeaf(index, true, i, snapshot, !emitted && pendingSeparator);
+            ExplorerCommandLeaf* leaf = new (std::nothrow) ExplorerCommandLeaf(index, true, i, !emitted && pendingSeparator);
             if (leaf == nullptr) break;
             leaves.push_back(static_cast<IExplorerCommand*>(leaf));
             emitted = true;
@@ -488,7 +522,7 @@ HRESULT STDMETHODCALLTYPE ExplorerCommandRoot::EnumSubCommands(IEnumExplorerComm
             pendingSeparator = false;
           }
         } else {
-          ExplorerCommandLeaf* leaf = new (std::nothrow) ExplorerCommandLeaf(index, false, 0, snapshot, pendingSeparator);
+          ExplorerCommandLeaf* leaf = new (std::nothrow) ExplorerCommandLeaf(index, false, 0, pendingSeparator);
           if (leaf == nullptr) continue;
           leaves.push_back(static_cast<IExplorerCommand*>(leaf));
           haveAny = true;

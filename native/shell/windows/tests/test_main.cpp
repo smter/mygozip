@@ -1547,6 +1547,163 @@ static void TestModernCom(DllApi& api, const std::wstring& dllPath) {
     text->Release();
   }
 
+  // ---- fresh policy per leaf: no permission state cached at enumeration ----
+  {
+    api.setLaunchCapture(1);
+    api.setErrorCapture(1);
+    api.SetPolicy(PolicyJson("en", false, nonLegacy));
+    FakeShellItemArray* archiveItems = new FakeShellItemArray({archive1});
+    auto cached = EnumerateModern(root);
+    Check(cached.size() == 17, "fresh policy: baseline 17 cached leaves");
+    IExplorerCommand* cachedSmart = FindModernLeaf(cached, archiveItems, W("Extract Here (Smart)"));
+    IExplorerCommand* cachedOpen = FindModernLeaf(cached, archiveItems, W("Open archive…"));
+    Check(cachedSmart != nullptr && cachedOpen != nullptr, "fresh policy: cached leaves found");
+    if (cachedSmart != nullptr) {
+      Check(ModernState(cachedSmart, archiveItems) == ECS_ENABLED, "fresh policy: baseline cached leaf enabled");
+    }
+    // Clearing the policy must hide every already-enumerated leaf and refuse Invoke.
+    api.ClearPolicy();
+    int hiddenAfterClear = 0;
+    int launchedAfterClear = 0;
+    int refusedAfterClear = 0;
+    for (IExplorerCommand* leaf : cached) {
+      if (ModernState(leaf, archiveItems) == ECS_HIDDEN) ++hiddenAfterClear;
+      api.clearLaunch();
+      api.clearError();
+      const HRESULT ih = leaf->Invoke(archiveItems, nullptr);
+      if (FAILED(ih)) ++refusedAfterClear;
+      if (ih == S_OK || !api.LastLaunchCmd().empty()) ++launchedAfterClear;
+    }
+    Check(hiddenAfterClear == 17, "fresh policy: cleared policy hides every cached modern leaf");
+    Check(launchedAfterClear == 0, "fresh policy: cleared policy cached-leaf Invoke never launches");
+    Check(refusedAfterClear == 17, "fresh policy: cleared policy cached-leaf Invoke refuses every leaf");
+    Check(!api.LastError().empty(), "fresh policy: refusal shows an error");
+    // Corrupt / wrong-version / trailing-garbage / unsupported-language policies.
+    const std::vector<std::string> badPolicies = {
+        "",
+        "{",
+        "{}",
+        PolicyJson("en", false, nonLegacy, "sha256:0000000000000000000000000000000000000000000000000000000000000000"),
+        PolicyJson("fr", false, nonLegacy),
+        PolicyJson("en", false, nonLegacy) + "x",
+    };
+    if (cachedSmart != nullptr) {
+      for (const std::string& bad : badPolicies) {
+        api.SetPolicy(bad);
+        Check(ModernState(cachedSmart, archiveItems) == ECS_HIDDEN, "fresh policy: invalid/current-mismatch policy hides cached leaf");
+        api.clearLaunch();
+        api.clearError();
+        Check(FAILED(cachedSmart->Invoke(archiveItems, nullptr)) && api.LastLaunchCmd().empty() && !api.LastError().empty(), "fresh policy: invalid policy Invoke refused no launch");
+      }
+    }
+    // Revoked ID versus still-listed ID under a new valid policy.
+    api.SetPolicy(PolicyJson("en", false, {"archive.open"}));
+    if (cachedOpen != nullptr) {
+      Check(ModernState(cachedOpen, archiveItems) == ECS_ENABLED, "fresh policy: still-listed cached leaf enabled");
+    }
+    if (cachedSmart != nullptr) {
+      Check(ModernState(cachedSmart, archiveItems) == ECS_HIDDEN, "fresh policy: revoked ID hides cached leaf");
+      api.clearLaunch();
+      api.clearError();
+      Check(FAILED(cachedSmart->Invoke(archiveItems, nullptr)) && api.LastLaunchCmd().empty() && !api.LastError().empty(), "fresh policy: revoked ID cached-leaf Invoke refused no launch");
+    }
+    if (cachedOpen != nullptr) {
+      api.clearLaunch();
+      api.clearError();
+      const HRESULT ih = cachedOpen->Invoke(archiveItems, nullptr);
+      Check(ih == S_OK && !api.LastLaunchCmd().empty(), "fresh policy: still-listed cached leaf invokes");
+      const std::string token = ExtractTokenFromLaunchCommandLine(api.LastLaunchCmd());
+      std::string payload;
+      Base64UrlDecode(token, &payload);
+      JsonValue obj;
+      Check(ParseJsonStrict(payload, &obj) && JsonFieldString(obj, "command") == "archive.open", "fresh policy: still-listed layer token command current");
+    }
+    // Language change is reflected by the cached leaf's GetTitle.
+    api.SetPolicy(PolicyJson("zh-Hans", false, nonLegacy));
+    if (cachedOpen != nullptr) {
+      bool ok = false;
+      CheckW(ModernTitle(cachedOpen, archiveItems, &ok), W("打开归档…"), "fresh policy: cached leaf title uses current language");
+      Check(ok, "fresh policy: current-language title ok");
+    }
+    // Current selection is re-evaluated on the cached leaf.
+    api.SetPolicy(PolicyJson("en", false, nonLegacy));
+    FakeShellItemArray* textItems = new FakeShellItemArray({g_tempDir + L"\\note.txt"});
+    if (cachedSmart != nullptr) {
+      Check(ModernState(cachedSmart, textItems) == ECS_HIDDEN, "fresh policy: cached archive leaf hidden for current non-archive selection");
+      api.clearLaunch();
+      api.clearError();
+      Check(FAILED(cachedSmart->Invoke(textItems, nullptr)) && api.LastLaunchCmd().empty() && !api.LastError().empty(), "fresh policy: selection mismatch Invoke refused no launch");
+    }
+    textItems->Release();
+    archiveItems->Release();
+    ReleaseAll(cached);
+  }
+  {
+    // Legacy extras enabled at enumeration; then downgrade legacyExtras without
+    // re-enumerating. Cached openWith/legacy leaves must hide/refuse.
+    api.setLaunchCapture(1);
+    api.setErrorCapture(1);
+    api.SetPolicy(PolicyJson("en", true, AllIds()));
+    FakeShellItemArray* archiveItems = new FakeShellItemArray({archive1});
+    auto cached = EnumerateModern(root);
+    Check(cached.size() == 27, "fresh policy: legacy baseline 27 cached leaves");
+    IExplorerCommand* autoLeaf = FindModernLeaf(cached, archiveItems, W("Open with type: Automatic"));
+    IExplorerCommand* sevenZip = FindModernLeaf(cached, archiveItems, W("Open with type: 7z"));
+    IExplorerCommand* star = FindModernLeaf(cached, archiveItems, W("Open with type: All (*)"));
+    IExplorerCommand* shaFile = FindModernLeaf(cached, archiveItems, W("SHA-256 → file.sha256"));
+    IExplorerCommand* checksum = FindModernLeaf(cached, archiveItems, W("Checksum: Test"));
+    Check(autoLeaf != nullptr && ModernState(autoLeaf, archiveItems) == ECS_ENABLED, "fresh policy: verified open type leaf enabled");
+    Check(sevenZip != nullptr && ModernState(sevenZip, archiveItems) == ECS_ENABLED, "fresh policy: 7z open type leaf enabled");
+    Check(star != nullptr && ModernState(star, archiveItems) == ECS_DISABLED, "fresh policy: unverified open type leaf disabled");
+    Check(shaFile != nullptr && ModernState(shaFile, archiveItems) == ECS_ENABLED, "fresh policy: legacy sha256ToFile leaf enabled");
+    if (sevenZip != nullptr) {
+      api.clearLaunch();
+      api.clearError();
+      Check(sevenZip->Invoke(archiveItems, nullptr) == S_OK && !api.LastLaunchCmd().empty(), "fresh policy: verified open type cached leaf invokes");
+    }
+    if (star != nullptr) {
+      api.clearLaunch();
+      api.clearError();
+      Check(FAILED(star->Invoke(archiveItems, nullptr)) && api.LastLaunchCmd().empty(), "fresh policy: unverified open type cached leaf never launches");
+    }
+    // Non-legacy policy: all legacy-only cached leaves hidden and refused.
+    api.SetPolicy(PolicyJson("en", false, nonLegacy));
+    IExplorerCommand* legacyLeaves[] = {autoLeaf, sevenZip, star, shaFile, checksum};
+    for (IExplorerCommand* leaf : legacyLeaves) {
+      if (leaf == nullptr) {
+        Check(false, "fresh policy: legacy leaf present for downgrade");
+        continue;
+      }
+      Check(ModernState(leaf, archiveItems) == ECS_HIDDEN, "fresh policy: legacy cached leaf hidden after legacyExtras=false policy");
+      api.clearLaunch();
+      api.clearError();
+      Check(FAILED(leaf->Invoke(archiveItems, nullptr)) && api.LastLaunchCmd().empty() && !api.LastError().empty(), "fresh policy: legacy cached leaf Invoke refused after legacyExtras=false no launch");
+    }
+    // An invalid legacy-only-without-legacyExtras policy hides/refuses too.
+    api.SetPolicy(PolicyJson("en", false, {"archive.openWith"}));
+    if (sevenZip != nullptr) {
+      Check(ModernState(sevenZip, archiveItems) == ECS_HIDDEN, "fresh policy: invalid legacy policy hides cached openWith leaf");
+      api.clearLaunch();
+      api.clearError();
+      Check(FAILED(sevenZip->Invoke(archiveItems, nullptr)) && api.LastLaunchCmd().empty(), "fresh policy: invalid legacy policy refuses cached openWith Invoke");
+    }
+    // Re-enabled with legacyExtras=true in the current policy (same cached leaf).
+    api.SetPolicy(PolicyJson("en", true, {"archive.openWith"}));
+    if (sevenZip != nullptr) {
+      Check(ModernState(sevenZip, archiveItems) == ECS_ENABLED, "fresh policy: cached openWith leaf re-enabled by current legacy policy");
+      FakeShellItemArray* multiItems = new FakeShellItemArray({archive1, archive2});
+      Check(ModernState(sevenZip, multiItems) == ECS_HIDDEN, "fresh policy: openWith cached leaf hidden for current multiple-archive selection");
+      api.clearLaunch();
+      api.clearError();
+      Check(FAILED(sevenZip->Invoke(multiItems, nullptr)) && api.LastLaunchCmd().empty() && !api.LastError().empty(), "fresh policy: openWith selection mismatch refused no launch");
+      multiItems->Release();
+    }
+    archiveItems->Release();
+    ReleaseAll(cached);
+    api.setLaunchCapture(0);
+    api.setErrorCapture(0);
+  }
+
   root->Release();
 }
 

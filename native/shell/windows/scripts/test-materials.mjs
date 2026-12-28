@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 
 import { generateManifest, loadIdentity } from "./generate-appx-manifest.mjs";
 import { validateManifest } from "./validate-appx-manifest.mjs";
+import { analyzeInstallerNsh } from "./check-installer-nsh.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "../../../..");
@@ -112,6 +113,54 @@ expectInvalid(manifest, { ...identity, modernExplorerCommandClsid: "00000000-000
 // Template itself must not validate as-is (placeholders remain).
 const template = fs.readFileSync(path.join(here, "..", "AppxManifest.xml.in"), "utf8");
 expectInvalid(template, identity, "unrendered template rejected");
+
+// ---- installer.nsh token-aware static checks (NSIS absent: not compiled) ----
+const installerPath = path.join(here, "..", "installer.nsh");
+const installerText = fs.readFileSync(installerPath, "utf8");
+const installerBase = analyzeInstallerNsh(installerText);
+check(installerBase.ok, "installer.nsh token analysis accepts the current file: " + installerBase.errors.join("; "));
+function mutateInstaller(pattern, replacement, name) {
+  const out = installerText.replace(pattern, replacement);
+  check(out !== installerText, name + " mutation actually changes code");
+  return out;
+}
+function expectInstallerRejected(mutated, name) {
+  const r = analyzeInstallerNsh(mutated);
+  check(!r.ok, name);
+}
+function expectInstallerAccepted(mutated, name) {
+  const r = analyzeInstallerNsh(mutated);
+  check(r.ok, name + ": " + r.errors.join("; "));
+}
+// Removing real /SD IDOK while keeping the header comment pseudo token must fail.
+const removeSd = mutateInstaller(/^(\s*MessageBox[^\n]*?)\s+\/SD IDOK\s*$/m, "$1", "remove real /SD IDOK");
+check(removeSd.includes("/SD IDOK"), "removed-/SD mutant still has a comment pseudo token");
+expectInstallerRejected(removeSd, "installer: removing actual /SD IDOK (comments still contain /SD IDOK) is rejected");
+// A quoted pseudo token cannot satisfy /SD IDOK.
+const quotedSd = mutateInstaller(/^(\s*MessageBox[^\n]*?)\s+\/SD IDOK\s*$/m, '$1 "/SD IDOK"', "quote pseudo /SD IDOK");
+check(quotedSd.includes('"/SD IDOK"'), "quoted-/SD mutant has a quoted pseudo token");
+expectInstallerRejected(quotedSd, "installer: quoted /SD IDOK text cannot satisfy the real flags");
+// Removing the real nsExec line but leaving comment/quoted pseudo text must fail.
+const nsExecPattern = /^\s*nsExec::ExecToStack[^\n]*$/m;
+expectInstallerRejected(mutateInstaller(nsExecPattern, "  ; nsExec::ExecToStack (comment pseudo only)", "comment nsExec"), "installer: comment-only nsExec::ExecToStack is rejected");
+expectInstallerRejected(mutateInstaller(nsExecPattern, '  DetailPrint "nsExec::ExecToStack"', "quoted nsExec"), "installer: quoted nsExec::ExecToStack text is rejected");
+expectInstallerRejected(mutateInstaller(nsExecPattern, "  ; nsExec::ExecToStack", "remove nsExec"), "installer: missing actual nsExec::ExecToStack is rejected");
+// Exit check and label are required real code.
+expectInstallerRejected(mutateInstaller(/^\s*StrCmp[^\n]*$/m, '  ; StrCmp $0 "0" mygozip_integration_cleanup_ok', "comment StrCmp"), "installer: comment-only StrCmp is rejected");
+expectInstallerRejected(mutateInstaller(/^\s*mygozip_integration_cleanup_ok:\s*$/m, '  ; mygozip_integration_cleanup_ok:', "comment label"), "installer: comment-only target label is rejected");
+expectInstallerRejected(mutateInstaller(/^\s*MessageBox[^\n]*$/m, "  ; MessageBox MB_OK /SD IDOK", "comment MessageBox"), "installer: comment-only MessageBox is rejected");
+// Fixed command must stay fixed.
+expectInstallerRejected(mutateInstaller(/-{2}mygozip-uninstall-integration/g, "--different-mode", "change cleanup arg"), "installer: altered cleanup command argument is rejected");
+// New actual code: registry deletion, shell execution, second macro.
+expectInstallerRejected(mutateInstaller("  mygozip_integration_cleanup_ok:", '  DeleteRegKey HKCU "Software\\\\MyGoZip"\n  mygozip_integration_cleanup_ok:', "add DeleteRegKey"), "installer: actual DeleteRegKey is rejected");
+expectInstallerRejected(mutateInstaller("  mygozip_integration_cleanup_ok:", "  ExecWait '\"cmd.exe\" /c echo hi'\n  mygozip_integration_cleanup_ok:", "add ExecWait cmd"), "installer: actual ExecWait/cmd.exe is rejected");
+expectInstallerRejected(mutateInstaller(/^!endif[^\n]*$/m, '!macro customInstall\n  DetailPrint "x"\n!macroend\n!endif ; MYGOZIP_INSTALLER_NSH', "add second macro"), "installer: second macro is rejected");
+expectInstallerRejected(mutateInstaller("  mygozip_integration_cleanup_ok:", "  /SD IDOK\n  mygozip_integration_cleanup_ok:", "bare SD tokens"), "installer: /SD IDOK outside MessageBox is rejected");
+// Comments and quoted text with pseudo/forbidden tokens are inert while real
+// code stays intact (comments never satisfy required code either).
+const pseudoComments = mutateInstaller("  mygozip_integration_cleanup_ok:", '  ; DeleteRegKey HKCU "Software\\\\MyGoZip" /SD IDOK\n  ; ExecWait "cmd.exe"\n  DetailPrint "/SD IDOK (quoted pseudo)"\n  mygozip_integration_cleanup_ok:', "add comment/quoted pseudo");
+expectInstallerAccepted(pseudoComments, "installer: comment and quoted pseudo tokens are inert when real code is present");
+check(!analyzeInstallerNsh("; /SD IDOK within a comment\n/* ExecWait cmd.exe */\n; nsExec::ExecToStack").ok, "installer: a script made only of comments is rejected");
 
 const result = { checks, failures, ok: failures.length === 0, outDir, identity, manifestVersion: wrapper.manifestVersion };
 fs.writeFileSync(path.join(outDir, "materials-evidence.json"), JSON.stringify(result, null, 2) + "\n");

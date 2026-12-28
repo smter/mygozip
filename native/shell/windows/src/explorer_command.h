@@ -3,8 +3,10 @@
 // Registered through a signed sparse MSIX (windows.comServer +
 // windows.fileExplorerContextMenus) for the win11.modern surface. The command
 // only renders the generated table filtered by the validated policy and the
-// selection predicate and forwards one opaque token to the app. It never
-// reads archives/passwords, accesses the network, or writes the registry.
+// selection predicate and forwards one opaque token to the app. Every
+// leaf/root GetState and Invoke re-reads the current bounded policy and the
+// current selection; no permission state is cached at enumeration time. It
+// never reads archives/passwords, accesses the network, or writes the registry.
 #pragma once
 
 #include <windows.h>

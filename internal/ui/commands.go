@@ -176,7 +176,7 @@ func (c *Controller) perform(id command.ID, params command.Params) {
 }
 
 func (c *Controller) performIn(p *Pane, id command.ID, params command.Params) {
-	inv, err := c.resolve(p, id, params, c.baseOptions())
+	inv, err := c.resolveFileUIAware(p, id, params, c.baseOptions())
 	if err != nil {
 		c.showAlert("err.unknown", err.Error())
 		return
@@ -216,6 +216,9 @@ func (c *Controller) execute(p *Pane, inv command.Invocation) {
 		command.IDArchiveHashSHA256, command.IDArchiveHashAll, command.IDArchiveHashSHA256ToFile,
 		command.IDArchiveTestChecksum:
 		c.showAlert("reason.unavailable", c.trPeek("reason.stageDeferred"))
+	case command.IDFileCreateFolder, command.IDFileCreateFile, command.IDFileRename,
+		command.IDFileCopyTo, command.IDFileMoveTo, command.IDFileDelete, command.IDFileDeletePermanent:
+		c.startFileOperation(p, inv.ID)
 
 	case command.IDBookmarkAddCurrent:
 		c.addBookmark(inv.Params.Slot)
@@ -860,6 +863,19 @@ func (c *Controller) clearFinishedTasks() {
 
 func (c *Controller) revealTask(v app.TaskView) {
 	path := ""
+	if v.FileResult != nil {
+		if len(v.FileResult.Artifacts) > 0 {
+			path = v.FileResult.Artifacts[0]
+		}
+		if path == "" {
+			c.toast("toast.nothingToDo")
+			return
+		}
+		if err := c.svc.Reveal(path); err != nil {
+			c.showAlert("err.reveal", err.Error())
+		}
+		return
+	}
 	if v.Result != nil && len(v.Result.Artifacts) > 0 {
 		path = v.Result.Artifacts[0]
 	}

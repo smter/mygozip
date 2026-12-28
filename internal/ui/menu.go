@@ -58,7 +58,7 @@ func menuRole(role mygo.MenuRole, label, accel string) menuNode {
 // commands stay present but disabled and carry their localized reason as a
 // suffix, so a disabled item always says why.
 func (c *Controller) menuCmd(p *Pane, id command.ID, params command.Params, accel string, opts ...func(*menuNode)) menuNode {
-	inv, err := c.resolve(p, id, params, c.baseOptions())
+	inv, err := c.resolveFileUIAware(p, id, params, c.baseOptions())
 	label := c.commandLabel(p, id, params)
 	node := menuNode{Kind: miCommand, ID: id, Params: params, Shortcut: accel, Present: true}
 	if err != nil {

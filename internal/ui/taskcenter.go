@@ -206,9 +206,11 @@ func (c *Controller) taskRow(v app.TaskView) {
 			if v.State == task.WaitingForPassword && v.Prompt != nil {
 				ui.Button(c.tf("tasks.enterPassword")).Key("password-" + v.ID).OnClick(func() { c.openTaskPassword(v) })
 			}
-			if v.Result != nil && len(v.Result.Artifacts) > 0 {
+			revealable := (v.Result != nil && len(v.Result.Artifacts) > 0) ||
+				(v.FileResult != nil && len(v.FileResult.Artifacts) > 0)
+			if revealable {
 				ui.Button(c.tf("tasks.reveal")).OnClick(func() { c.revealTask(v) })
-				if isCreateCommandID(v.CommandID) {
+				if v.Result != nil && isCreateCommandID(v.CommandID) {
 					sh := c.shareStateOf(v.ID)
 					switch {
 					case sh.Preparing:
@@ -248,13 +250,27 @@ func (c *Controller) taskRow(v app.TaskView) {
 							if pct > 100 {
 								pct = 100
 							}
-							return fmt.Sprintf("%s · %s", c.tr("tasks.progress", pct), c.tr("tasks.progressCount", p.Done, p.Total))
+							text := fmt.Sprintf("%s · %s", c.tr("tasks.progress", pct), c.tr("tasks.progressCount", p.Done, p.Total))
+							if extra := c.fileOpProgressText(p); extra != "" {
+								text += " · " + extra
+							}
+							return text
 						}
-						return c.tr("tasks.progressUnknown")
+						text := c.tr("tasks.progressUnknown")
+						if extra := c.fileOpProgressText(p); extra != "" {
+							text += " · " + extra
+						}
+						return text
 					}).Style(taskMutedStyle)
 				} else if v.State == task.Running || v.State == task.Cancelling {
 					ui.ProgressBar(-1.0).Label(func() string { return c.tr(taskStateKey(v.State)) }).Style(s.Width(220), s.Height(8))
-					ui.Text(c.tf("tasks.progressUnknown")).Style(taskMutedStyle)
+					ui.Text(func() string {
+						text := c.tr("tasks.progressUnknown")
+						if extra := c.fileOpProgressText(c.progressFor(v.ID)); extra != "" {
+							text += " · " + extra
+						}
+						return text
+					}).Style(taskMutedStyle)
 				} else if v.State == task.Queued {
 					ui.Text(c.tf("tasks.state.queued")).Style(taskMutedStyle)
 				}
@@ -279,6 +295,9 @@ func (c *Controller) taskRow(v app.TaskView) {
 				return strings.Join(parts, " · ")
 			}).Style(taskMutedStyle)
 		}
+		if v.FileResult != nil {
+			ui.Text(func() string { return c.fileOpResultText(v.FileResult) }).Style(taskMutedStyle)
+		}
 		if v.State == task.Cancelled {
 			ui.Text(c.tf("tasks.partialNote")).Style(taskMutedStyle)
 		}
@@ -293,6 +312,12 @@ func (c *Controller) taskRow(v app.TaskView) {
 			}).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
 			if detail != "" && detail != key {
 				ui.Text(func() string { return c.tr("err.details", detail) }).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+			}
+		}
+		if v.FileResult != nil && v.FileResult.Error != nil {
+			ui.Text(func() string { return c.fileOpTaskErrorLabel(v.FileResult.Error.Code) }).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+			if v.FileResult.Error.Message != "" {
+				ui.Text(func() string { return c.tr("err.details", v.FileResult.Error.Message) }).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 			}
 		}
 		if v.FollowUp != nil {
@@ -354,6 +379,13 @@ func (c *Controller) copyTaskError(v app.TaskView) {
 		}
 		if v.Error.Message != "" {
 			b.WriteString(": " + v.Error.Message)
+		}
+	}
+	if v.FileResult != nil && v.FileResult.Error != nil {
+		b.WriteString(" · ")
+		b.WriteString(string(v.FileResult.Error.Code))
+		if v.FileResult.Error.Message != "" {
+			b.WriteString(": " + v.FileResult.Error.Message)
 		}
 	}
 	c.copyToClipboard(b.String())

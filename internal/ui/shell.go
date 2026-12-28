@@ -25,6 +25,7 @@ func (c *Controller) mainView() {
 		c.toolbarArea()
 		c.splitBody()
 		c.mountDialogs()
+		c.mountFileOpsDialogs()
 	})
 }
 
@@ -227,7 +228,7 @@ func (c *Controller) cmdEnabled(p *Pane, id command.ID, params command.Params) b
 	if id == "" {
 		return false
 	}
-	inv, err := c.resolve(p, id, params, c.baseOptions())
+	inv, err := c.resolveFileUIAware(p, id, params, c.baseOptions())
 	return err == nil && inv.Present && inv.Availability.Available
 }
 

@@ -68,7 +68,11 @@ func hashRangeInto(h hash.Hash, r io.ReaderAt, size int64, off, end uint64) erro
 	buf := make([]byte, 64<<10)
 	var got uint64
 	for {
+		remaining := (end - off) - got
 		n, err := sr.Read(buf)
+		if n < 0 || n > len(buf) || uint64(n) > remaining {
+			return fmt.Errorf("%w: hash read returned invalid count", ErrIO)
+		}
 		if n > 0 {
 			_, _ = h.Write(buf[:n])
 			got += uint64(n)

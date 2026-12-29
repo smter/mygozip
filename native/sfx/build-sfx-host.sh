@@ -4,18 +4,24 @@
 # - The worker is built from the exact source commit (never a shared/sealed
 #   worker); Core/support DLLs and licenses come from the pinned origins in
 #   native/windows/release-pin.json (amd64 source-built preferred; arm64
-#   official MSIX, compile/static only, never executed here).
-# - Embedded runtime assets live only in a private tmp source copy; nothing is
-#   written into the tracked source tree and no binary/license is committed.
+#   official MSIX, compile/static only, never executed here). The pinned Core
+#   binaries are NOT rebuilt from source here; see docs/legal/sfx-rebuilding.md.
+# - Embedded runtime assets and the separate notices tree live only in a
+#   private host source copy; nothing is written into the tracked source tree
+#   and no binary/license copy is committed.
+# - --source-tree copies the source root to the private host source copy with
+#   exclusions: the work directory, top-level tmp/.scratch/.git and generated
+#   dirs, and payload/cache/secret files. The source root is never modified and
+#   the copy never recurses into the work directory. The work dir must stay
+#   under <repo>/tmp.
 # - Templates are unsigned, overlay-free, GUI-subsystem PE32+ files. Signing
 #   the final assembled EXE is a separate release gate.
 # - --manifest-mode full writes the host-Hello fields (capabilities/source/
-#   patches/artifacts) into engine-build.json. That requires the native worker
-#   wincom manifest gate to accept and validate those fields; basic mode skips
-#   them for pure-runtime tests only (host Hello rejects a basic manifest).
+#   patches/artifacts) into engine-build.json. basic mode omits them for
+#   pure-runtime tests only (host Hello and the runtime reject a basic manifest).
 set -euo pipefail
 
-HERE=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+HERE=$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(CDPATH= cd -- "$HERE/../.." && pwd)
 
 ARCHS="amd64 arm64"
@@ -28,6 +34,15 @@ CORE_ROOT=""
 PREPARED_TREE=""
 MANIFEST_MODE="full"
 BUILT_AT=""
+SRC=""
+HOST=""
+POST=""
+CAPS_MODULE=""
+CUR_TEMPLATE=""
+CAPS_AMD64_SOURCE=""
+RUN_DIR=""
+GEN_MARK=""
+CREATED_DIRS=""
 
 usage() {
   cat <<'EOF'
@@ -35,101 +50,219 @@ usage: native/sfx/build-sfx-host.sh [options]
   --arch amd64|arm64|both   architectures to build (default both)
   --work DIR                private work dir under <repo>/tmp (default tmp/windows-sfx-runtime/build)
   --commit SHA              exact source commit to archive (default: clean HEAD)
-  --source-tree DIR         use an already-extracted exact source tree (local/WIP tests only)
+  --source-tree DIR         use an already-extracted source tree (local/WIP tests only);
+                            the source root may contain --work; the work dir and generated
+                            tmp/.scratch/.git plus payload/cache/secret files are excluded
+                            from the private host source copy, and the source is never modified
   --amd64-origin KEY        source-built-amd64 (default) or official-msix-amd64
-  --core-root DIR           staged pinned Core origins (default tmp/windows-sfx-runtime/wincore)
-  --prepared-tree DIR       prepared upstream source tree with .mygozip-prepared (default tmp/native-engine-worker/src)
-  --manifest-mode MODE      full (default; needs native worker manifest gate) or basic (pure-runtime tests only)
+  --core-root DIR           staged pinned Core origins (default tmp/windows-sfx-runtime/wincore);
+                            explicit external input, not rebuilt from source and not copied
+                            into the host source copy
+  --prepared-tree DIR       prepared upstream source tree with .mygozip-prepared
+                            (default tmp/native-engine-worker/src); explicit external input
+  --manifest-mode MODE      full (default) or basic (pure-runtime tests only)
   --built-at TIMESTAMP      fixed builtAt fact (default: source commit time, else now)
   --app-version TEXT        createdBy.appVersion fact (default 0.1.0-dev)
+  -h, --help                show this help
+
+Rebuild guide: docs/legal/sfx-rebuilding.md (embedded as SOURCE_INSTRUCTIONS.md).
 EOF
 }
 
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --arch) ARCHS="$2"; shift 2 ;;
-    --work) WORK="$2"; shift 2 ;;
-    --commit) COMMIT="$2"; shift 2 ;;
-    --source-tree) SOURCE_TREE="$2"; shift 2 ;;
-    --amd64-origin) AMD64_ORIGIN="$2"; shift 2 ;;
-    --core-root) CORE_ROOT="$2"; shift 2 ;;
-    --prepared-tree) PREPARED_TREE="$2"; shift 2 ;;
-    --manifest-mode) MANIFEST_MODE="$2"; shift 2 ;;
-    --built-at) BUILT_AT="$2"; shift 2 ;;
-    --app-version) APP_VERSION="$2"; shift 2 ;;
-    -h|--help) usage; exit 0 ;;
-    *) echo "build-sfx-host: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+die() { echo "build-sfx-host: $*" >&2; exit 2; }
+
+parse_args() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --arch|--work|--commit|--source-tree|--amd64-origin|--core-root|--prepared-tree|--manifest-mode|--built-at|--app-version)
+        [ $# -ge 2 ] || die "missing value for $1"
+        case "$1" in
+          --arch) ARCHS="$2" ;;
+          --work) WORK="$2" ;;
+          --commit) COMMIT="$2" ;;
+          --source-tree) SOURCE_TREE="$2" ;;
+          --amd64-origin) AMD64_ORIGIN="$2" ;;
+          --core-root) CORE_ROOT="$2" ;;
+          --prepared-tree) PREPARED_TREE="$2" ;;
+          --manifest-mode) MANIFEST_MODE="$2" ;;
+          --built-at) BUILT_AT="$2" ;;
+          --app-version) APP_VERSION="$2" ;;
+        esac
+        shift 2
+        ;;
+      -h|--help) usage; exit 0 ;;
+      *) echo "build-sfx-host: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+    esac
+  done
+  case "$ARCHS" in
+    both) ARCHS="amd64 arm64" ;;
+    amd64|arm64) ;;
+    *) die "--arch must be amd64, arm64 or both" ;;
   esac
-done
+  case "$MANIFEST_MODE" in
+    full|basic) ;;
+    *) die "--manifest-mode must be full or basic" ;;
+  esac
+  case "$AMD64_ORIGIN" in
+    source-built-amd64|official-msix-amd64) ;;
+    *) die "--amd64-origin must be source-built-amd64 or official-msix-amd64" ;;
+  esac
+}
 
-case "$ARCHS" in
-  both) ARCHS="amd64 arm64" ;;
-  amd64|arm64) ;;
-  *) echo "build-sfx-host: --arch must be amd64, arm64 or both" >&2; exit 2 ;;
-esac
-case "$MANIFEST_MODE" in
-  full|basic) ;;
-  *) echo "build-sfx-host: --manifest-mode must be full or basic" >&2; exit 2 ;;
-esac
+normalize_work() {
+  # The work dir must stay under tmp/: never write build assets into tracked paths.
+  mkdir -p "$ROOT/tmp" "$WORK"
+  local real_root real_work
+  real_root=$(cd "$ROOT" && pwd -P)
+  real_work=$(cd "$WORK" && pwd -P)
+  case "$real_work/" in
+    "$real_root/tmp/"*) ;;
+    *) die "--work must be inside $ROOT/tmp" ;;
+  esac
+  WORK="$real_work"
+}
 
-# The work dir must stay under tmp/: never write build assets into tracked paths.
-mkdir -p "$ROOT/tmp" "$WORK"
-REAL_ROOT=$(cd "$ROOT" && pwd -P)
-REAL_WORK=$(cd "$WORK" && pwd -P)
-case "$REAL_WORK/" in
-  "$REAL_ROOT/tmp/"*) ;;
-  *) echo "build-sfx-host: --work must be inside $ROOT/tmp" >&2; exit 2 ;;
-esac
-WORK="$REAL_WORK"
+stage_core_root() {
+  if [ -z "$CORE_ROOT" ]; then
+    CORE_ROOT="$ROOT/tmp/windows-sfx-runtime/wincore"
+  fi
+  mkdir -p "$CORE_ROOT"
+  CORE_ROOT=$(cd "$CORE_ROOT" && pwd -P)
+  if [ ! -f "$CORE_ROOT/source-built/NanaZip.Core.dll" ] || [ ! -f "$CORE_ROOT/official/x64/NanaZip.Core.dll" ] || [ ! -f "$CORE_ROOT/official/arm64/NanaZip.Core.dll" ]; then
+    echo "== staging pinned Windows Core origins into $CORE_ROOT =="
+    MYGOZIP_WINCOM_WORK="$CORE_ROOT" "$ROOT/native/scripts/fetch-windows-core.sh"
+  fi
+}
 
-if [ -z "$CORE_ROOT" ]; then
-  CORE_ROOT="$ROOT/tmp/windows-sfx-runtime/wincore"
-fi
-mkdir -p "$CORE_ROOT"
-CORE_ROOT=$(cd "$CORE_ROOT" && pwd -P)
-
-if [ ! -f "$CORE_ROOT/source-built/NanaZip.Core.dll" ] || [ ! -f "$CORE_ROOT/official/arm64/NanaZip.Core.dll" ]; then
-  echo "== staging pinned Windows Core origins into $CORE_ROOT =="
-  MYGOZIP_WINCOM_WORK="$CORE_ROOT" "$ROOT/native/scripts/fetch-windows-core.sh"
-fi
-
-# Resolve the exact source tree.
-if [ -n "$SOURCE_TREE" ]; then
-  SRC=$(cd "$SOURCE_TREE" && pwd -P)
-  COMMIT="${COMMIT:-local-tree}"
-  [ -d "$SRC/cmd/mygozip-sfx" ] || { echo "build-sfx-host: source tree lacks cmd/mygozip-sfx" >&2; exit 2; }
-else
-  if [ -z "$COMMIT" ]; then
-    if [ -n "$(git -C "$ROOT" status --porcelain)" ]; then
-      echo "build-sfx-host: working tree is dirty; commit first, pass --commit <sha>, or use --source-tree <dir>" >&2
-      exit 2
+resolve_source() {
+  if [ -n "$SOURCE_TREE" ]; then
+    [ -d "$SOURCE_TREE" ] || die "--source-tree is not a directory: $SOURCE_TREE"
+    SRC=$(cd "$SOURCE_TREE" && pwd -P)
+    if [ "$SRC" = "$WORK" ]; then
+      die "--source-tree and --work resolve to the same directory: $SRC"
     fi
-    COMMIT=$(git -C "$ROOT" rev-parse HEAD)
-  fi
-  git -C "$ROOT" cat-file -e "$COMMIT^{commit}" 2>/dev/null || { echo "build-sfx-host: unknown commit $COMMIT" >&2; exit 2; }
-  SRC="$WORK/src-$COMMIT"
-  rm -rf "$SRC"
-  mkdir -p "$SRC"
-  git -C "$ROOT" archive "$COMMIT" | tar -x -C "$SRC"
-fi
-if [ -z "$BUILT_AT" ]; then
-  if git -C "$ROOT" cat-file -e "$COMMIT^{commit}" 2>/dev/null; then
-    BUILT_AT=$(git -C "$ROOT" show -s --format=%cI "$COMMIT")
+    COMMIT="${COMMIT:-local-tree}"
+    [ -d "$SRC/cmd/mygozip-sfx" ] || die "source tree lacks cmd/mygozip-sfx: $SRC"
   else
-    BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    if [ -z "$COMMIT" ]; then
+      if [ -n "$(git -C "$ROOT" status --porcelain)" ]; then
+        die "working tree is dirty; commit first, pass --commit <sha>, or use --source-tree <dir>"
+      fi
+      COMMIT=$(git -C "$ROOT" rev-parse HEAD)
+    fi
+    git -C "$ROOT" cat-file -e "$COMMIT^{commit}" 2>/dev/null || die "unknown commit $COMMIT"
+    SRC="$WORK/src-$COMMIT"
+    rm -rf -- "$SRC"
+    mkdir -p "$SRC"
+    git -C "$ROOT" archive "$COMMIT" | tar -x -C "$SRC"
   fi
-fi
-echo "source: $SRC (label: $COMMIT, builtAt: $BUILT_AT)"
+  if [ -z "$BUILT_AT" ]; then
+    if git -C "$ROOT" cat-file -e "$COMMIT^{commit}" 2>/dev/null; then
+      BUILT_AT=$(git -C "$ROOT" show -s --format=%cI "$COMMIT")
+    else
+      BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    fi
+  fi
+  echo "source: $SRC (label: $COMMIT, builtAt: $BUILT_AT)"
+}
 
-OUT="$WORK/templates"
-mkdir -p "$OUT" "$WORK/bin"
-
-echo "== building assemble-sfx helper from the exact source =="
-( cd "$SRC" && GOWORK=off go build -trimpath -buildvcs=false -o "$WORK/bin/assemble-sfx" ./native/sfx/assemble-sfx )
-
+# copy_source_tree copies the source root into a private host source copy.
+# Exclusions: the work dir (and the destination), top-level tmp/.scratch/.git,
+# generated/cache dirs, payload archives and secret-like files. The source is
+# only read. The copy is refused if source and destination/work would alias.
+copy_source_tree() {
+  local src="$1" dst="$2" work="$3"
+  python3 - "$src" "$dst" "$work" <<'PY'
+import os, shutil, sys
+src, dst, work = (os.path.realpath(p) for p in sys.argv[1:4])
+def fail(msg):
+    sys.stderr.write('build-sfx-host: ' + msg + '\n')
+    sys.exit(2)
+if src == work:
+    fail('source tree and work dir resolve to the same directory: %s' % src)
+if src == dst:
+    fail('source and host copy are the same directory: %s' % src)
+if os.path.commonpath([src, dst]) == dst:
+    fail('host copy directory would contain the source tree: %s' % dst)
+def rel_to(p, base):
+    try:
+        r = os.path.relpath(p, base)
+    except ValueError:
+        return None
+    if r == os.curdir:
+        return ''
+    if r == os.pardir or r.startswith(os.pardir + os.sep):
+        return None
+    return r.replace(os.sep, '/')
+work_rel = rel_to(work, src)
+host_rel = rel_to(dst, src)
+if work_rel == '':
+    fail('source tree and work dir resolve to the same directory')
+EXCLUDE_TOP = {'.git', 'tmp', '.scratch', 'node_modules', 'dist', '.cache'}
+EXCLUDE_DIR_ANY = {'.git', '.cache', 'node_modules', '__pycache__'}
+EXCLUDE_FILE_NAMES = {'.DS_Store', 'Thumbs.db'}
+EXCLUDE_FILE_SUFFIX = ('.7z', '.zip', '.rar', '.tar', '.gz', '.tgz', '.xz', '.bz2',
+                       '.zst', '.br', '.lz4', '.lz5', '.liz', '.cab', '.msix',
+                       '.msixbundle', '.nupkg', '.exe', '.dll', '.pem', '.key',
+                       '.p12', '.pfx')
+def excluded(rel, is_dir, name):
+    parts = rel.split('/')
+    if parts[0] in EXCLUDE_TOP:
+        return True
+    if name in EXCLUDE_DIR_ANY:
+        return True
+    if name in EXCLUDE_FILE_NAMES or name == '.env' or name.startswith('.env.'):
+        return True
+    if work_rel and (rel == work_rel or rel.startswith(work_rel + '/')):
+        return True
+    if host_rel and (rel == host_rel or rel.startswith(host_rel + '/')):
+        return True
+    if not is_dir and name.lower().endswith(EXCLUDE_FILE_SUFFIX):
+        return True
+    return False
+def norm(p):
+    return p.replace(os.sep, '/')
+if os.path.exists(dst):
+    fail('host copy directory already exists: %s' % dst)
+copied = 0
+skipped = 0
+for root, dirs, files in os.walk(src):
+    relroot = norm(os.path.relpath(root, src))
+    if relroot == '.':
+        relroot = ''
+    keep = []
+    for d in dirs:
+        rel = (relroot + '/' + d) if relroot else d
+        if excluded(rel, True, d) or os.path.islink(os.path.join(root, d)):
+            skipped += 1
+        else:
+            keep.append(d)
+    dirs[:] = keep
+    for f in files:
+        rel = (relroot + '/' + f) if relroot else f
+        full = os.path.join(root, f)
+        if excluded(rel, False, f) or os.path.islink(full) or not os.path.isfile(full):
+            skipped += 1
+            continue
+        out = os.path.join(dst, rel.replace('/', os.sep))
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        shutil.copy2(full, out)
+        copied += 1
+REQUIRED = ['cmd/mygozip-sfx', 'internal/sfxruntime', 'internal/enginehost', 'go.mod',
+            'LICENSE', 'THIRD_PARTY_NOTICES.md', 'docs/legal/sfx-rebuilding.md',
+            'docs/legal/rebuilding.md', 'native/licenses/README.md',
+            'native/licenses/manifest.json', 'native/licenses/texts',
+            'native/windows/licenses']
+missing = [r for r in REQUIRED if not os.path.exists(os.path.join(dst, r))]
+if missing:
+    sys.stderr.write('build-sfx-host: host source copy is missing required build inputs: %s\n' % ', '.join(missing))
+    sys.exit(2)
+print('source copy: %d files copied, %d entries excluded (work=%s)' % (copied, skipped, work_rel or '<outside source>'))
+PY
+}
 dump_capabilities() {
   local mod="$1" out="$2" prefix="$3"
-  rm -rf "$prefix"
+  rm -rf -- "$prefix"
   mkdir -p "$prefix"
   local winmod
   winmod=$(WINEPREFIX="$prefix" WINEARCH=win64 winepath -w "$mod" 2>/dev/null || true)
@@ -151,21 +284,46 @@ print('capabilities: %d formats, %d codecs, %d hashers' % (len(doc.get('formats'
 PY
 }
 
+# caps_source_label maps the recorded capabilities input token to the
+# templates.json provenance label. The token is written next to caps-amd64.json
+# by the producer of that dump, so the label always names the actual input.
+caps_source_label() {
+  case "$1" in
+    this-build-amd64-module:source-built-amd64) echo "source-built-amd64-live-dump-derived-expected-unverified" ;;
+    this-build-amd64-module:official-msix-amd64) echo "official-msix-amd64-live-dump-derived-expected-unverified" ;;
+    official-x64-msix-module) echo "official-x64-live-dump-derived-expected-unverified" ;;
+    *) echo "build-sfx-host: unknown capabilities input provenance: $1" >&2; return 1 ;;
+  esac
+}
+
+caps_input_origin() {
+  case "$1" in
+    this-build-amd64-module:*) echo "${1#this-build-amd64-module:}" ;;
+    official-x64-msix-module) echo "official-msix-x64" ;;
+    *) echo "unknown"; return 1 ;;
+  esac
+}
+
 # Build an x64 official module only to derive capabilities for the arm64
-# compile/static manifest (the ARM64 worker is never executed here).
+# compile/static manifest when no amd64 module is built in this run (the ARM64
+# worker is never executed here). The token records this official input.
 ensure_amd64_caps() {
-  if [ -f "$OUT/caps-amd64.json" ]; then
+  if [ -f "$OUT/caps-amd64.json" ] && [ "$(cat "$OUT/caps-amd64.source" 2>/dev/null || true)" = "official-x64-msix-module" ]; then
     return 0
   fi
-  local mod="$WORK/caps-module-amd64"
-  rm -rf "$mod"
+  local mod="$RUN_DIR/caps-module-amd64"
+  CAPS_MODULE="$mod"
+  rm -rf -- "$mod"
   mkdir -p "$mod/licenses"
   local src="$CORE_ROOT/official/x64"
-  for f in NanaZip.Core.dll NanaZip.Codecs.dll K7Base.dll; do cp "$src/$f" "$mod/$f"; done
-  cp "$src"/licenses/* "$mod/licenses/"
+  for f in NanaZip.Core.dll NanaZip.Codecs.dll K7Base.dll; do cp -- "$src/$f" "$mod/$f"; done
+  cp -- "$src"/licenses/* "$mod/licenses/"
   ( cd "$SRC/native/worker" && GOWORK=off CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -buildvcs=false -o "$mod/engine-worker.exe" . )
   node "$SRC/native/scripts/write-windows-manifest.mjs" --module "$mod" --origin official-msix-amd64 --adapter-mode readWrite > "$OUT/manifest-caps-amd64.log"
-  dump_capabilities "$mod" "$OUT/caps-amd64.json" "$WORK/wine-caps-amd64"
+  rm -f "$OUT/caps-amd64.json" "$OUT/caps-amd64.source"
+  dump_capabilities "$mod" "$OUT/caps-amd64.json" "$RUN_DIR/wine-caps-amd64"
+  printf 'official-x64-msix-module\n' > "$OUT/caps-amd64.source"
+  CAPS_MODULE=""
 }
 
 merge_full_manifest() {
@@ -242,115 +400,22 @@ with open(manifest_path, 'w') as f:
 print('full engine-build.json: source=%s patches=%d artifacts=%d' % (source['upstream']['commit'][:12], len(patches), len(artifacts)))
 PY
 }
-
-# The full manifest's source.fileCount must be the real prepared-tree count
-# (same algorithm as native/scripts/write-build-manifest.mjs: regular files
-# recursively, excluding .git). A missing or mismatched prepared tree is an
-# error, never a fabricated 0.
-if [ -z "$PREPARED_TREE" ]; then
-  PREPARED_TREE="$ROOT/tmp/native-engine-worker/src"
-fi
-FILE_COUNT=0
-if [ "$MANIFEST_MODE" = "full" ]; then
-  [ -d "$PREPARED_TREE" ] || { echo "build-sfx-host: prepared source tree missing at $PREPARED_TREE; run native/scripts/fetch-sources.sh or pass --prepared-tree" >&2; exit 2; }
-  [ -f "$PREPARED_TREE/.mygozip-prepared" ] || { echo "build-sfx-host: $PREPARED_TREE/.mygozip-prepared is missing" >&2; exit 2; }
-  FILE_COUNT=$(python3 - "$PREPARED_TREE" <<'PY'
-import os, sys
-root = sys.argv[1]
-count = 0
-for cur, dirs, files in os.walk(root):
-    dirs[:] = [d for d in dirs if d != '.git']
-    count += len(files)
-print(count)
-PY
-)
-  [ "$FILE_COUNT" -gt 0 ] || { echo "build-sfx-host: prepared tree has no files" >&2; exit 2; }
-fi
-
-: > "$OUT/entries.jsonl"
-for arch in $ARCHS; do
-  case "$arch" in
-    amd64) origin="$AMD64_ORIGIN" ;;
-    arm64) origin="official-msix-arm64" ;;
-  esac
-  MOD="$WORK/modules/$arch"
-  rm -rf "$MOD"
-  mkdir -p "$MOD/licenses"
-  case "$origin" in
-    source-built-amd64)
-      src="$CORE_ROOT/source-built"
-      [ -f "$src/NanaZip.Core.dll" ] || { echo "build-sfx-host: missing $src/NanaZip.Core.dll; run native/scripts/win-probe.sh or pass --core-root" >&2; exit 2; }
-      cp "$src/NanaZip.Core.dll" "$MOD/NanaZip.Core.dll"
-      cp "$src"/licenses/* "$MOD/licenses/"
-      ;;
-    official-msix-amd64)
-      src="$CORE_ROOT/official/x64"
-      for f in NanaZip.Core.dll NanaZip.Codecs.dll K7Base.dll; do cp "$src/$f" "$MOD/$f"; done
-      cp "$src"/licenses/* "$MOD/licenses/"
-      ;;
-    official-msix-arm64)
-      src="$CORE_ROOT/official/arm64"
-      for f in NanaZip.Core.dll NanaZip.Codecs.dll K7Base.dll; do cp "$src/$f" "$MOD/$f"; done
-      cp "$src"/licenses/* "$MOD/licenses/"
-      ;;
-    *) echo "build-sfx-host: unsupported origin $origin" >&2; exit 2 ;;
-  esac
-
-  echo "== building Windows worker ($arch) from $COMMIT =="
-  ( cd "$SRC/native/worker" && GOWORK=off CGO_ENABLED=0 GOOS=windows GOARCH="$arch" go build -trimpath -buildvcs=false -o "$MOD/engine-worker.exe" . )
-  python3 "$HERE/pe_check.py" --expect-arch "$arch" "$MOD/engine-worker.exe" > "$OUT/pe-worker-$arch.json"
-
-  echo "== writing engine-build.json ($arch, $origin, $MANIFEST_MODE) =="
-  node "$SRC/native/scripts/write-windows-manifest.mjs" --module "$MOD" --origin "$origin" --adapter-mode readWrite > "$OUT/manifest-$arch.log"
-
-  if [ "$MANIFEST_MODE" = "full" ]; then
-    if [ "$arch" = "amd64" ]; then
-      dump_capabilities "$MOD" "$OUT/caps-amd64.json" "$WORK/wine-amd64"
-    else
-      ensure_amd64_caps
-    fi
-    merge_full_manifest "$MOD" "$arch" "$OUT/caps-amd64.json" "$FILE_COUNT"
-    # Prove the built worker accepts the full manifest it will send at Hello.
-    # Artifact keys are relative to filepath.Dir(moduleDir) with the module
-    # directory's base name (runtime in the SFX layout), so run the worker from
-    # a copy whose directory is named runtime.
-    if [ "$arch" = "amd64" ]; then
-      POST="$WORK/postmerge-$arch"
-      rm -rf "$POST"
-      mkdir -p "$POST"
-      cp -R "$MOD" "$POST/runtime"
-      dump_capabilities "$POST/runtime" "$OUT/caps-postmerge-amd64.json" "$WORK/wine-amd64-postmerge"
-      python3 - "$OUT/caps-amd64.json" "$OUT/caps-postmerge-amd64.json" <<'PY'
-import json, sys
-a = json.load(open(sys.argv[1])); b = json.load(open(sys.argv[2]))
-if a != b:
-    raise SystemExit('capabilities changed after full manifest merge')
-PY
-    fi
-  fi
-
-  HOST="$WORK/host-src-$arch"
-  rm -rf "$HOST"
-  mkdir -p "$HOST"
-  tar -C "$SRC" --exclude=.git -cf - . | tar -C "$HOST" -xf -
-  rm -rf "$HOST/cmd/mygozip-sfx/assets/embed"
-  mkdir -p "$HOST/cmd/mygozip-sfx/assets/embed"
-  cp -R "$MOD"/. "$HOST/cmd/mygozip-sfx/assets/embed/"
-
-  # Separate embedded license/notices tree. It is not part of the runtime
-  # resource set or engine-build.json artifacts; the tracked project/third-party
-  # texts are copied only into this private host source copy.
-  NOTICES="$HOST/cmd/mygozip-sfx/assets/notices"
-  rm -rf "$NOTICES"
-  mkdir -p "$NOTICES/licenses"
-  cp "$HOST/LICENSE" "$NOTICES/LICENSE"
-  cp "$HOST/THIRD_PARTY_NOTICES.md" "$NOTICES/THIRD_PARTY_NOTICES.md"
-  cp "$HOST/docs/legal/rebuilding.md" "$NOTICES/SOURCE_INSTRUCTIONS.md"
-  cp "$HOST/native/licenses/README.md" "$NOTICES/licenses/README.md"
-  cp "$HOST/native/licenses/manifest.json" "$NOTICES/licenses/manifest.json"
-  cp "$HOST/native/licenses/texts/"* "$NOTICES/licenses/"
-  cp "$HOST/native/windows/licenses/"* "$NOTICES/licenses/"
-  python3 - "$NOTICES/NOTICES.txt" "$arch" "$origin" "$COMMIT" "$MANIFEST_MODE" <<'PY'
+# populate_notices fills the private host source copy's notices tree from the
+# tracked texts. It never touches the runtime module, embed dir or engine-build.
+populate_notices() {
+  local host="$1" arch="$2" origin="$3" commit="$4" mode="$5"
+  local notices="$host/cmd/mygozip-sfx/assets/notices"
+  rm -rf -- "$notices"
+  mkdir -p "$notices/licenses"
+  cp -- "$host/LICENSE" "$notices/LICENSE"
+  cp -- "$host/THIRD_PARTY_NOTICES.md" "$notices/THIRD_PARTY_NOTICES.md"
+  cp -- "$host/docs/legal/sfx-rebuilding.md" "$notices/SOURCE_INSTRUCTIONS.md"
+  cp -- "$host/docs/legal/rebuilding.md" "$notices/REBUILDING-MACOS.md"
+  cp -- "$host/native/licenses/README.md" "$notices/licenses/README.md"
+  cp -- "$host/native/licenses/manifest.json" "$notices/licenses/manifest.json"
+  cp -- "$host/native/licenses/texts/"* "$notices/licenses/"
+  cp -- "$host/native/windows/licenses/"* "$notices/licenses/"
+  python3 - "$notices/NOTICES.txt" "$arch" "$origin" "$commit" "$mode" <<'PY'
 import sys
 out, arch, origin, commit, mode = sys.argv[1:6]
 lines = [
@@ -361,6 +426,14 @@ lines = [
     '  - the engine worker binary built from mygozip/native/worker with the Go toolchain;',
     '  - NanaZip Core/support DLLs from the pinned NanaZip origin (see engine-build.json origin);',
     '  - runtime licenses in the module directory (licenses/).',
+    '',
+    'Rebuild and source instructions:',
+    '  - SOURCE_INSTRUCTIONS.md is the Windows SFX host rebuild guide (docs/legal/sfx-rebuilding.md);',
+    '    it lists the pinned inputs, builder options and the unresolved Core rebuild/repin limit.',
+    '  - REBUILDING-MACOS.md is the existing macOS app rebuild guide (docs/legal/rebuilding.md,',
+    '    unchanged); it is not a Windows/SFX guide.',
+    '  - this EXE does not bundle an upstream source archive; the corresponding-source and',
+    '    rebuild steps are documented in SOURCE_INSTRUCTIONS.md.',
     '',
     'Bundled Go code (host and worker):',
     '  - Go standard library: BSD-3-Clause + Go PATENTS',
@@ -380,26 +453,169 @@ lines = [
     '  - NanaZip own MIT + 7-Zip License (LGPL-2.1+, unRAR restriction) in',
     '    licenses/NanaZip-License.md and licenses/LGPL-2.1.txt;',
     '  - upstream source: https://github.com/M2Team/NanaZip.git (commit b41904d1...);',
-    '  - rebuild/source instructions: SOURCE_INSTRUCTIONS.md; license inventory:',
-    '    licenses/README.md and licenses/manifest.json (texts under licenses/);',
-    '  - this EXE does not bundle the upstream source archive; the corresponding-source',
-    '    and rebuild steps are documented in SOURCE_INSTRUCTIONS.md.',
+    '  - Core/support DLLs are pinned by native/windows/release-pin.json; the builder uses',
+    '    the pinned origins and does not rebuild the pinned Core from source. Core full-source',
+    '    rebuild/repin remains unresolved; do not substitute arbitrary DLLs or a new pin.',
+    '  - license inventory: licenses/README.md and licenses/manifest.json (texts under licenses/).',
     '',
     'This host template: arch=%s origin=%s source=%s manifestMode=%s.' % (arch, origin, commit, mode),
     '',
-    'The component inventory is an engineering record, not a legal opinion or',
-    'compliance certification; operator/legal review remains a release gate.',
+    'This is an engineering inventory, not a legal opinion or compliance certification;',
+    'operator/legal review remains a release gate. Templates are unsigned; Wine is x64',
+    'simulation only; ARM64 capabilities are expected/unverified and ARM64 is not executed.',
     '',
 ]
 open(out, 'w').write('\n'.join(lines))
 PY
+}
+
+write_templates_json() {
+  python3 - "$OUT" <<'PY'
+import json, os, sys
+out = sys.argv[1]
+entries = [json.loads(line) for line in open(os.path.join(out, 'entries.jsonl')) if line.strip()]
+doc = {
+  'schema': 1,
+  'note': 'Unsigned SFX host templates. Signing the final assembled EXE is a separate release gate; template-before-sign + append is forbidden.',
+  'capabilitiesProvenance': 'amd64 capabilities are a live worker --dump-capabilities under Wine (simulation, not a real Windows machine); capabilitiesRealWindowsVerified is false. arm64 capabilities are expected/unverified values derived from the amd64 capabilities dump named in capabilitiesSource/capabilitiesInputOrigin: this build\'s amd64 module dump (source-built-amd64 or official-msix-amd64) when amd64 is built, otherwise the official x64 MSIX dump. The arm64 worker is compile/static only and is never executed here. The runtime host compares live capabilities DeepEqual and fails closed; a formal arm64 release still requires a target dump and real-machine gate.',
+  'templateBuildId': 'mygozip-sfx-host-v1',
+  'templates': entries,
+}
+with open(os.path.join(out, 'templates.json'), 'w') as f:
+  json.dump(doc, f, indent=2)
+  f.write('\n')
+print(json.dumps(doc, indent=2))
+PY
+}
+
+# ensure_output_dir accepts a stable output directory under the work dir only
+# when it is absent or was created by a previous builder run (recorded in
+# $GEN_MARK). A pre-existing unmarked directory is refused and never deleted.
+ensure_output_dir() {
+  local rel="$1" dir="$WORK/$1"
+  if [ -e "$dir" ]; then
+    if [ ! -f "$GEN_MARK" ] || ! grep -qxF -- "$rel" "$GEN_MARK"; then
+      die "refusing to replace pre-existing work/$rel (not created by this builder); use a fresh --work or remove it yourself"
+    fi
+    return 0
+  fi
+  mkdir -p "$dir"
+  if [ ! -f "$GEN_MARK" ]; then : > "$GEN_MARK"; fi
+  printf '%s\n' "$rel" >> "$GEN_MARK"
+  CREATED_DIRS="$CREATED_DIRS$rel"$'\n'
+}
+
+# cleanup_on_failure removes only what this invocation created: its private
+# run directory (host-src/postmerge/caps-module/wine prefixes) and output
+# directories created by this invocation. Pre-existing files/dirs in --work
+# (including foreign host-src*/postmerge* content) and the source tree are
+# never deleted.
+cleanup_on_failure() {
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ -n "${RUN_DIR:-}" ] && [ -d "$RUN_DIR" ]; then rm -rf -- "$RUN_DIR" 2>/dev/null || true; fi
+    if [ -n "${CREATED_DIRS:-}" ]; then
+      while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        if [ -d "$WORK/$rel" ]; then rm -rf -- "$WORK/$rel" 2>/dev/null || true; fi
+      done <<< "$CREATED_DIRS"
+    fi
+  fi
+  exit "$rc"
+}
+build_arch() {
+  local arch="$1" origin
+  case "$arch" in
+    amd64) origin="$AMD64_ORIGIN" ;;
+    arm64) origin="official-msix-arm64" ;;
+  esac
+  local MOD="$RUN_DIR/modules/$arch"
+  rm -rf -- "$MOD"
+  mkdir -p "$MOD/licenses"
+  local csrc
+  case "$origin" in
+    source-built-amd64)
+      csrc="$CORE_ROOT/source-built"
+      [ -f "$csrc/NanaZip.Core.dll" ] || die "missing $csrc/NanaZip.Core.dll; run native/scripts/win-probe.sh or pass --core-root"
+      cp -- "$csrc/NanaZip.Core.dll" "$MOD/NanaZip.Core.dll"
+      cp -- "$csrc"/licenses/* "$MOD/licenses/"
+      ;;
+    official-msix-amd64)
+      csrc="$CORE_ROOT/official/x64"
+      for f in NanaZip.Core.dll NanaZip.Codecs.dll K7Base.dll; do cp -- "$csrc/$f" "$MOD/$f"; done
+      cp -- "$csrc"/licenses/* "$MOD/licenses/"
+      ;;
+    official-msix-arm64)
+      csrc="$CORE_ROOT/official/arm64"
+      for f in NanaZip.Core.dll NanaZip.Codecs.dll K7Base.dll; do cp -- "$csrc/$f" "$MOD/$f"; done
+      cp -- "$csrc"/licenses/* "$MOD/licenses/"
+      ;;
+    *) die "unsupported origin $origin" ;;
+  esac
+
+  echo "== building Windows worker ($arch) from $COMMIT =="
+  ( cd "$SRC/native/worker" && GOWORK=off CGO_ENABLED=0 GOOS=windows GOARCH="$arch" go build -trimpath -buildvcs=false -o "$MOD/engine-worker.exe" . )
+  python3 "$HERE/pe_check.py" --expect-arch "$arch" "$MOD/engine-worker.exe" > "$OUT/pe-worker-$arch.json"
+
+  echo "== writing engine-build.json ($arch, $origin, $MANIFEST_MODE) =="
+  node "$SRC/native/scripts/write-windows-manifest.mjs" --module "$MOD" --origin "$origin" --adapter-mode readWrite > "$OUT/manifest-$arch.log"
+
+  local caps_source="absent-basic-manifest" caps_input_origin="none" caps_executed="false"
+  if [ "$MANIFEST_MODE" = "full" ]; then
+    if [ "$arch" = "amd64" ]; then
+      rm -f "$OUT/caps-amd64.source"
+      dump_capabilities "$MOD" "$OUT/caps-amd64.json" "$RUN_DIR/wine-amd64"
+      printf 'this-build-amd64-module:%s\n' "$origin" > "$OUT/caps-amd64.source"
+      CAPS_AMD64_SOURCE="this-build-amd64-module:$origin"
+      caps_source="wine-amd64-live-dump-of-this-module"
+      caps_input_origin="$origin"
+      caps_executed="true"
+    else
+      if [ -z "$CAPS_AMD64_SOURCE" ]; then
+        ensure_amd64_caps
+        CAPS_AMD64_SOURCE=$(cat "$OUT/caps-amd64.source")
+      fi
+      caps_source=$(caps_source_label "$CAPS_AMD64_SOURCE") || die "can't derive arm64 capabilities provenance from $CAPS_AMD64_SOURCE"
+      caps_input_origin=$(caps_input_origin "$CAPS_AMD64_SOURCE") || die "can't derive arm64 capabilities input origin from $CAPS_AMD64_SOURCE"
+    fi
+    merge_full_manifest "$MOD" "$arch" "$OUT/caps-amd64.json" "$FILE_COUNT"
+    # Prove the built worker accepts the full manifest it will send at Hello.
+    # Artifact keys are relative to filepath.Dir(moduleDir) with the module
+    # directory's base name (runtime in the SFX layout), so run the worker from
+    # a copy whose directory is named runtime.
+    if [ "$arch" = "amd64" ]; then
+      POST="$RUN_DIR/postmerge-$arch"
+      rm -rf -- "$POST"
+      mkdir -p "$POST"
+      cp -R -- "$MOD" "$POST/runtime"
+      dump_capabilities "$POST/runtime" "$OUT/caps-postmerge-amd64.json" "$RUN_DIR/wine-amd64-postmerge"
+      python3 - "$OUT/caps-amd64.json" "$OUT/caps-postmerge-amd64.json" <<'PY'
+import json, sys
+a = json.load(open(sys.argv[1])); b = json.load(open(sys.argv[2]))
+if a != b:
+    raise SystemExit('capabilities changed after full manifest merge')
+PY
+      POST=""
+    fi
+  fi
+
+  HOST="$RUN_DIR/host-src-$arch"
+  rm -rf -- "$HOST"
+  copy_source_tree "$SRC" "$HOST" "$WORK"
+  rm -rf -- "$HOST/cmd/mygozip-sfx/assets/embed"
+  mkdir -p "$HOST/cmd/mygozip-sfx/assets/embed"
+  cp -R -- "$MOD"/. "$HOST/cmd/mygozip-sfx/assets/embed/"
+  populate_notices "$HOST" "$arch" "$origin" "$COMMIT" "$MANIFEST_MODE"
   ( cd "$HOST" && GOWORK=off go test ./cmd/mygozip-sfx/assets ) > "$OUT/notices-test-$arch.log" 2>&1 || { echo "build-sfx-host: embedded notices test failed" >&2; cat "$OUT/notices-test-$arch.log" >&2; exit 2; }
 
   echo "== building SFX host template ($arch) =="
-  ( cd "$HOST" && GOWORK=off CGO_ENABLED=0 GOOS=windows GOARCH="$arch" go build -trimpath -buildvcs=false -ldflags "-s -w -H=windowsgui" -o "$OUT/mygozip-sfx-$arch.exe" ./cmd/mygozip-sfx )
-  python3 "$HERE/pe_check.py" --expect-arch "$arch" --expect-subsystem 2 --no-overlay --no-cert --no-nanazip-import "$OUT/mygozip-sfx-$arch.exe" > "$OUT/pe-host-$arch.json"
-  # The host must embed the exact module metadata (not the source placeholder).
-  python3 - "$OUT/mygozip-sfx-$arch.exe" "$MOD/engine-build.json" <<'PY'
+  mkdir -p "$RUN_DIR/out"
+  CUR_TEMPLATE="$RUN_DIR/out/mygozip-sfx-$arch.exe"
+  ( cd "$HOST" && GOWORK=off CGO_ENABLED=0 GOOS=windows GOARCH="$arch" go build -trimpath -buildvcs=false -ldflags "-s -w -H=windowsgui" -o "$CUR_TEMPLATE" ./cmd/mygozip-sfx )
+  python3 "$HERE/pe_check.py" --expect-arch "$arch" --expect-subsystem 2 --no-overlay --no-cert --no-nanazip-import "$CUR_TEMPLATE" > "$OUT/pe-host-$arch.json"
+  # The host must embed the exact module metadata (not the source placeholder),
+  # the notices index, the project LICENSE, and both rebuild guides.
+  python3 - "$CUR_TEMPLATE" "$MOD/engine-build.json" <<'PY'
 import sys
 data = open(sys.argv[1], 'rb').read()
 eb = open(sys.argv[2], 'rb').read()
@@ -411,25 +627,30 @@ if b'MyGoZip SFX host - licenses, notices and source information' not in data:
     raise SystemExit('host template does not embed NOTICES.txt')
 if b'Copyright (c) 2026 MyGoZip contributors' not in data:
     raise SystemExit('host template does not embed the project LICENSE')
+if b'MyGoZip Windows SFX host rebuild guide' not in data:
+    raise SystemExit('host template does not embed the SFX rebuild guide (SOURCE_INSTRUCTIONS.md)')
+if 'MyGoZip 源码重建、替换与对应源码说明'.encode('utf-8') not in data:
+    raise SystemExit('host template does not embed the macOS rebuild guide (REBUILDING-MACOS.md)')
 if b'notices placeholder' in data:
     raise SystemExit('host template still embeds the notices placeholder')
 PY
-  "$WORK/bin/assemble-sfx" --describe --module "$MOD" --arch "$arch" > "$OUT/describe-$arch.json"
+  # Publish the verified template and module to the stable output dirs. Both
+  # dirs are absent or builder-owned (ensure_output_dir refuses foreign ones),
+  # so replacing the old generated content is safe.
+  cp -- "$CUR_TEMPLATE" "$OUT/mygozip-sfx-$arch.exe"
+  ensure_output_dir "modules/$arch"
+  rm -rf -- "$WORK/modules/$arch"
+  cp -R -- "$MOD" "$WORK/modules/$arch"
+  CUR_TEMPLATE=""
+  "$RUN_DIR/bin/assemble-sfx" --describe --module "$MOD" --arch "$arch" > "$OUT/describe-$arch.json"
 
-  python3 - "$OUT" "$arch" "$origin" "$APP_VERSION" "$COMMIT" "$MANIFEST_MODE" <<'PY' >> "$OUT/entries.jsonl"
+  python3 - "$OUT" "$arch" "$origin" "$APP_VERSION" "$COMMIT" "$MANIFEST_MODE" "$caps_source" "$caps_input_origin" "$caps_executed" <<'PY' >> "$OUT/entries.jsonl"
 import hashlib, json, os, sys
-out, arch, origin, app_version, commit, mode = sys.argv[1:7]
+out, arch, origin, app_version, commit, mode, caps_source, caps_input_origin, caps_executed = sys.argv[1:10]
 path = os.path.join(out, 'mygozip-sfx-%s.exe' % arch)
 data = open(path, 'rb').read()
 desc = json.load(open(os.path.join(out, 'describe-%s.json' % arch)))
 pe = json.load(open(os.path.join(out, 'pe-host-%s.json' % arch)))
-if mode == 'full':
-  caps_source = ('wine-amd64-live-dump-of-this-module' if arch == 'amd64'
-                 else 'official-x64-live-dump-derived-expected-unverified')
-  caps_executed = (arch == 'amd64')
-else:
-  caps_source = 'absent-basic-manifest'
-  caps_executed = False
 entry = {
   'arch': arch, 'file': os.path.basename(path), 'sha256': hashlib.sha256(data).hexdigest(),
   'bytes': len(data), 'origin': origin, 'engineBuildId': desc['engineBuildId'],
@@ -438,27 +659,70 @@ entry = {
   'machine': pe['machineName'], 'overlayBytes': pe['overlayBytes'],
   'imports': pe['imports'], 'manifestMode': mode,
   'capabilitiesSource': caps_source,
-  'capabilitiesExecutedOnTargetArch': caps_executed,
+  'capabilitiesInputOrigin': caps_input_origin,
+  'capabilitiesExecutedOnTargetArch': caps_executed == 'true',
   'capabilitiesRealWindowsVerified': False,
 }
 print(json.dumps(entry, sort_keys=True))
 PY
-done
-
-python3 - "$OUT" <<'PY'
-import json, os, sys
-out = sys.argv[1]
-entries = [json.loads(line) for line in open(os.path.join(out, 'entries.jsonl')) if line.strip()]
-doc = {
-  'schema': 1,
-  'note': 'Unsigned SFX host templates. Signing the final assembled EXE is a separate release gate; template-before-sign + append is forbidden.',
-  'capabilitiesProvenance': 'amd64 capabilities are a live worker --dump-capabilities under Wine (simulation, not a real Windows machine). arm64 capabilities are derived from the official x64 MSIX dump as expected values; the arm64 worker is compile/static only and is never executed here. The runtime host compares live capabilities DeepEqual and fails closed; a formal arm64 release still requires a target dump and real-machine gate.',
-  'templateBuildId': 'mygozip-sfx-host-v1',
-  'templates': entries,
+  HOST=""
 }
-with open(os.path.join(out, 'templates.json'), 'w') as f:
-  json.dump(doc, f, indent=2)
-  f.write('\n')
-print(json.dumps(doc, indent=2))
+
+main() {
+  parse_args "$@"
+  trap cleanup_on_failure EXIT
+  normalize_work
+  resolve_source
+  stage_core_root
+
+  GEN_MARK="$WORK/.sfx-build-generated"
+  ensure_output_dir templates
+  ensure_output_dir modules
+  ensure_output_dir bin
+  OUT="$WORK/templates"
+  RUN_DIR=$(mktemp -d "$WORK/.run.XXXXXX") || die "can't create a private run directory under $WORK"
+  mkdir -p "$RUN_DIR/bin" "$RUN_DIR/modules"
+
+  echo "== building assemble-sfx helper from the exact source =="
+  ( cd "$SRC" && GOWORK=off go build -trimpath -buildvcs=false -o "$RUN_DIR/bin/assemble-sfx" ./native/sfx/assemble-sfx )
+
+  # The full manifest's source.fileCount must be the real prepared-tree count
+  # (same algorithm as native/scripts/write-build-manifest.mjs: regular files
+  # recursively, excluding .git). A missing or mismatched prepared tree is an
+  # error, never a fabricated 0.
+  if [ -z "$PREPARED_TREE" ]; then
+    PREPARED_TREE="$ROOT/tmp/native-engine-worker/src"
+  fi
+  FILE_COUNT=0
+  if [ "$MANIFEST_MODE" = "full" ]; then
+    [ -d "$PREPARED_TREE" ] || die "prepared source tree missing at $PREPARED_TREE; run native/scripts/fetch-sources.sh or pass --prepared-tree"
+    [ -f "$PREPARED_TREE/.mygozip-prepared" ] || die "$PREPARED_TREE/.mygozip-prepared is missing"
+    FILE_COUNT=$(python3 - "$PREPARED_TREE" <<'PY'
+import os, sys
+root = sys.argv[1]
+count = 0
+for cur, dirs, files in os.walk(root):
+    dirs[:] = [d for d in dirs if d != '.git']
+    count += len(files)
+print(count)
 PY
-echo "templates written under $OUT (private tmp; never commit binaries)"
+)
+    [ "$FILE_COUNT" -gt 0 ] || die "prepared tree has no files"
+  fi
+
+  : > "$OUT/entries.jsonl"
+  for arch in $ARCHS; do
+    build_arch "$arch"
+  done
+  write_templates_json
+  cp -- "$RUN_DIR/bin/assemble-sfx" "$WORK/bin/assemble-sfx"
+  echo "templates written under $OUT (private tmp; never commit binaries); run dir $RUN_DIR kept as evidence"
+
+}
+
+# Test-only library mode: source this script with MYGOZIP_SFX_BUILD_LIB_ONLY=1
+# to call the builder helpers (labels, source copy, notices) on tiny fixtures.
+if [ "${MYGOZIP_SFX_BUILD_LIB_ONLY:-0}" = "1" ]; then
+  return 0 2>/dev/null || exit 0
+fi
+main "$@"

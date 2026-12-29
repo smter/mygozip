@@ -36,6 +36,16 @@ and `cmd/mygozip-sfx`.
   gate.
 - `make-sfx-fixtures.sh` — creates small real 7z fixtures under a private tmp
   directory for the env-gated Wine extraction test.
+- `test-build-sfx-host.sh` — tiny-fixture probes for the builder: capability
+  provenance labels, safe `--source-tree` copying (inside/outside work,
+  same/alias rejection, shell-metachar paths, exclusions without source writes),
+  failure cleanup, notices/docs content, and unchanged runtime/worker
+  full-manifest schema. It sources the builder with
+  `MYGOZIP_SFX_BUILD_LIB_ONLY=1` and needs no full build, Wine or network.
+- `docs/legal/sfx-rebuilding.md` — dedicated Windows SFX host rebuild guide
+  (embedded in the notices tree as `SOURCE_INSTRUCTIONS.md`; the existing macOS
+  app guide `docs/legal/rebuilding.md` is unchanged and embedded separately as
+  `REBUILDING-MACOS.md`).
 
 ## Build
 
@@ -54,9 +64,36 @@ native/sfx/build-sfx-host.sh --arch amd64 --source-tree tmp/windows-sfx-runtime/
 
 Options: `--arch amd64|arm64|both`, `--work` (must be under `<repo>/tmp`),
 `--commit SHA` (clean HEAD by default; `git archive`), `--source-tree DIR`
-(already-extracted exact tree, label `local-tree`), `--amd64-origin`,
+(already-extracted source tree, label `local-tree`), `--amd64-origin`,
 `--core-root`, `--prepared-tree`, `--manifest-mode full|basic`, `--built-at`,
-`--app-version`.
+`--app-version`. See `docs/legal/sfx-rebuilding.md` for the full rebuild guide and
+the actual tool versions used for the checkpoint (Go 1.27.3, Node v24.22.2,
+Wine 11.0, Python 3.14.3, 7zz 26.06 for fixtures).
+
+`--source-tree` safety rules: the source root may contain `--work`; the builder
+resolves both paths physically, rejects `--source-tree` and `--work` resolving to
+the same directory (including symlink aliases), and copies the source root into
+`work/run.XXXXXX/host-src-<arch>` while excluding the work directory, top-level
+`tmp`/`.scratch`/`.git`, generated/cache dirs (`node_modules`, `dist`, `.cache`),
+payload archives (`.7z`, `.zip`, `.rar`, `.tar`, `.gz`, `.xz`, `.bz2`, `.zst`,
+`.br`, `.lz4`, `.lz5`, `.liz`, `.cab`, `.msix*`, `.nupkg`, `.exe`, `.dll`) and
+secret-like files (`.env*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`). Symlinks are
+not copied. The source is only read (never modified), the copy never recurses
+into the work directory, and required build inputs are verified after copying
+(missing inputs fail; nothing silently succeeds). `--prepared-tree` and
+`--core-root` are explicit external inputs and are not copied into the host
+source copy. All staging (`host-src-<arch>`, `postmerge-amd64`,
+`caps-module-amd64`, `wine-*`, `bin/assemble-sfx`, the built template) lives in
+one private per-run directory `work/run.XXXXXX/` created by `mktemp -d`; it is
+kept on success as evidence and removed on failure. Stable outputs are published
+to `work/templates/`, `work/modules/<arch>/` and `work/bin/assemble-sfx`.
+`work/.sfx-build-generated` records the output directories this builder created:
+a pre-existing unmarked `templates`/`modules`/`bin` (or `modules/<arch>`) is
+refused, never deleted; a pre-existing marked output directory is builder-owned
+and may be replaced. Foreign content at `work/host-src*`, `work/postmerge*`,
+`work/caps-module*`, `work/wine-*` is never touched (staging is only under the
+per-run dir). On failure the trap removes only the run directory and output
+directories created by this invocation; it never deletes the source tree.
 
 The builder:
 1. builds `assemble-sfx` from the exact source;
@@ -68,9 +105,10 @@ The builder:
    `engine-build.json` (the old writer is not modified);
 6. in `full` mode re-runs the amd64 worker against the merged manifest to prove
    it accepts the full document before building the host;
-7. copies the source to `host-src-<arch>`, replaces `cmd/mygozip-sfx/assets/embed`
-   with the module directory and builds the host with
-   `-ldflags "-s -w -H=windowsgui"`;
+7. copies the source to `run.XXXXXX/host-src-<arch>`, replaces
+   `cmd/mygozip-sfx/assets/embed` with the module directory and builds the host
+   with `-ldflags "-s -w -H=windowsgui"` in the run dir, then publishes the
+   verified template and module to `work/templates/` and `work/modules/<arch>/`;
 8. checks the PE (expected machine, subsystem 2, no overlay, no certificate table,
    no NanaZip imports) and writes `templates/templates.json`.
 
@@ -102,15 +140,29 @@ the SFX runtime's strict decoder reject a basic or partial manifest (all four
 fields must be present, or the manifest is rejected).
 
 Capability provenance is recorded outside the typed manifest in
-`templates/templates.json` (`capabilitiesSource`, `capabilitiesExecutedOnTargetArch`,
-`capabilitiesRealWindowsVerified`) — no unknown field is added to
-`engine-build.json`:
+`templates/templates.json` (`capabilitiesSource`, `capabilitiesInputOrigin`,
+`capabilitiesExecutedOnTargetArch`, `capabilitiesRealWindowsVerified`) — no
+unknown field is added to `engine-build.json`:
 - amd64: live `--dump-capabilities` of the built module under Wine (simulation;
-  `capabilitiesRealWindowsVerified` stays false);
-- arm64: derived from the official x64 MSIX dump as **expected/unverified**; the
-  arm64 worker is never executed here. The runtime compares live capabilities
-  DeepEqual and fails closed, so a formal arm64 release still requires a target
-  dump and a real-machine gate. Do not describe arm64 capabilities as verified.
+  `capabilitiesRealWindowsVerified` stays false); `capabilitiesSource` =
+  `wine-amd64-live-dump-of-this-module`, `capabilitiesInputOrigin` = the amd64
+  origin (`source-built-amd64` or `official-msix-amd64`);
+- arm64: derived from the **actual amd64 caps dump used**, always
+  expected/unverified; the arm64 worker is never executed here
+  (`capabilitiesExecutedOnTargetArch=false`, `capabilitiesRealWindowsVerified=false`):
+  - `--arch both`: this build's amd64 module dump. Default source-built amd64 →
+    `source-built-amd64-live-dump-derived-expected-unverified` (input origin
+    `source-built-amd64`); `--amd64-origin official-msix-amd64` →
+    `official-msix-amd64-live-dump-derived-expected-unverified` (input origin
+    `official-msix-amd64`);
+  - `--arch arm64` only: the official x64 MSIX module dump →
+    `official-x64-live-dump-derived-expected-unverified` (input origin
+    `official-msix-x64`).
+  The token is recorded next to `caps-amd64.json` (`caps-amd64.source`) by the
+  producer of the dump, so the label always names the actual input. The runtime
+  compares live capabilities DeepEqual and fails closed, so a formal arm64
+  release still requires a target dump and a real-machine gate. Do not describe
+  arm64 capabilities as verified.
 
 The current source-built single-Core amd64 module reports 63 formats / 26 codecs /
 17 hashers. That is not the full 82-format product capability set; SFX only needs
@@ -149,19 +201,24 @@ files/symlinks. The output is not signed.
 The host embeds a **separate** notices tree (`cmd/mygozip-sfx/assets/notices`,
 replaced in the private host source copy by the builder). It is not part of the
 runtime resources or the `engine-build.json` artifacts, so the manifest resource
-count stays 5 and there is no new self-hash. The builder copies tracked texts
-only: `LICENSE`, `THIRD_PARTY_NOTICES.md`, `docs/legal/rebuilding.md` (as
-`SOURCE_INSTRUCTIONS.md`), `native/licenses/{README.md,manifest.json,texts/*}`
+count stays 5 (amd64) / 6 (arm64) and there is no new self-hash. The builder
+copies tracked texts only: `LICENSE`, `THIRD_PARTY_NOTICES.md`,
+`docs/legal/sfx-rebuilding.md` → `SOURCE_INSTRUCTIONS.md` (the SFX rebuild
+guide), `docs/legal/rebuilding.md` → `REBUILDING-MACOS.md` (the unchanged macOS
+app guide, not a Windows/SFX guide), `native/licenses/{README.md,manifest.json,texts/*}`
 and `native/windows/licenses/*`, and generates `NOTICES.txt` from the actual
 host/worker dependency set (`go list -deps`: Go standard library,
 `golang.org/x/sys v0.50.0`, `golang.org/x/text v0.43.0`) plus the NanaZip
-tag/commit/patch pins, Mile.Mobility commit and LGPL/7-Zip corresponding-source
-information. The source tree commits only `assets/notices/PLACEHOLDER`; no
-third-party text is duplicated into the repo and nothing is uploaded or mixed
-with the user payload. The built host shows `NOTICES.txt` from the "Licenses…"
-button. The build script runs `go test ./cmd/mygozip-sfx/assets` in the private
-host source copy and verifies the template contains the NOTICES/LICENSE markers
-(and no placeholder). This is an engineering inventory, not a legal opinion;
+tag/commit/patch pins, Mile.Mobility commit, the pinned-Core/NeedPinnedCore fact
+(Core full-source rebuild/repin remains unresolved; the builder does not rebuild
+Core from source and no arbitrary DLL or new pin may be substituted) and
+LGPL/7-Zip corresponding-source information. The source tree commits only
+`assets/notices/PLACEHOLDER`; no third-party text is duplicated into the repo and
+nothing is uploaded or mixed with the user payload. The built host shows
+`NOTICES.txt` from the "Licenses…" button. The build script runs
+`go test ./cmd/mygozip-sfx/assets` in the private host source copy and verifies
+the template contains the NOTICES/LICENSE/SFX-guide/macOS-guide markers (and no
+placeholder). This is an engineering inventory, not a legal opinion;
 operator/legal review remains a release gate.
 
 ## Runtime security notes
@@ -189,6 +246,9 @@ operator/legal review remains a release gate.
 ## Tests
 
 ```sh
+# builder probes on tiny fixtures (no full build, no Wine, no network)
+native/sfx/test-build-sfx-host.sh
+
 # pure runtime + unit tests (macOS/Linux)
 go test -count=1 ./internal/sfxruntime
 go test -count=1 -race ./internal/sfxruntime
@@ -230,7 +290,13 @@ payload error with temp cleanup and source preservation.
 - Templates are unsigned; Authenticode signing and OS trust are external gates.
 - Wine x64 is a simulation, not real Windows; ARM64 is compile/static only.
 - amd64 capabilities are a Wine dump of the built worker; arm64 capabilities are
-  expected values derived from the official x64 dump, not real ARM data.
+  expected/unverified values derived from the actual amd64 dump named in
+  `capabilitiesSource`/`capabilitiesInputOrigin` (source-built amd64, official
+  MSIX amd64, or official x64 when only arm64 is built), not real ARM data.
+- Core full-source rebuild/repin is unresolved: the builder uses the pinned
+  Core/support origins from `native/windows/release-pin.json`; a fresh self-built
+  Core does not pass the fixed worker pin (NeedPinnedCore). Do not substitute an
+  arbitrary DLL or edit the pin; see `docs/legal/sfx-rebuilding.md`.
 - The protected-DACL gate cannot be confirmed under Wine and is INCONCLUSIVE
   there; it must be re-verified on a real Windows machine.
 - `cmd/mygozip-sfx` depends on the A3 `enginehost.OpenSfxEngine` bridge; until

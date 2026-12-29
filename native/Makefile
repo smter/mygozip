@@ -71,7 +71,8 @@ BIN := $(OUT)/bin
 # The worker links the front end's objects minus the console UI, plus a C
 # interface over them.
 ENGINE_LIB := $(OUT)/lib/libNanaZipEngine.a
-ENGINE_OBJS := $(filter-out $(OUT)/console/SevenZip/CPP/7zip/UI/Console/%,$(CON_OBJS)) $(OUT)/engine/NanaZipEngine.cpp.o
+BENCH_OBJS := $(OUT)/benchmark/NanaZipBenchmark.cpp.o
+ENGINE_OBJS := $(filter-out $(OUT)/console/SevenZip/CPP/7zip/UI/Console/%,$(CON_OBJS)) $(OUT)/engine/NanaZipEngine.cpp.o $(BENCH_OBJS)
 VERSION_H := $(OUT)/gen/Mile.Project.Version.h
 $(CON_OBJS) $(CORE_OBJS) $(ENGINE_OBJS): | $(VERSION_H)
 
@@ -95,6 +96,10 @@ $(ENGINE_LIB): $(ENGINE_OBJS)
 $(OUT)/engine/%.cpp.o: $(NATIVE)/engine/%.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(CON_DEFS) -I$(CON_DIR)/SevenZip/CPP -I$(NATIVE)/engine -c $< -o $@
+
+$(OUT)/benchmark/%.cpp.o: $(NATIVE)/benchmark/%.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(CON_DEFS) -I$(CON_DIR)/SevenZip/CPP -I$(CON_DIR)/SevenZip -I$(NATIVE)/engine -c $< -o $@
 
 $(BIN)/NanaZip.Core.so: $(CORE_OBJS)
 	@mkdir -p $(@D)
@@ -176,7 +181,7 @@ $(OUT)/libs/%.c.o: $(LIBS_DIR)/%.c
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(LIBS_DEFS) $(LIBS_INC) -c $< -o $@
 
--include $(patsubst %.o,%.d,$(CON_OBJS) $(CORE_OBJS) $(ENGINE_OBJS) $(ZS_OBJS) $(ZS_SUPPORT_OBJS))
+-include $(patsubst %.o,%.d,$(CON_OBJS) $(CORE_OBJS) $(ENGINE_OBJS) $(BENCH_OBJS) $(ZS_OBJS) $(ZS_SUPPORT_OBJS))
 
 clean:
 	rm -rf $(OUT)

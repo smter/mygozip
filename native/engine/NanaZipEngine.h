@@ -512,6 +512,153 @@ NZResult nz_decode_raw_entries_to_output(const NZRawDecodeOptions *options,
                                          const NZCallbacks *callbacks,
                                          const NZOutputCallbacks *output);
 
+// ---------------------------------------------------------------------------
+// Codec benchmark (additive to C ABI version 2).
+//
+// Runs the pinned NanaZip/7-Zip benchmark dialog algorithm through the upstream
+// Bench() entry point with an IBenchCallback (the non-total GUI path), using
+// the real codecs loaded by nz_initialize, generated data (no user input), and
+// the upstream CRC validation. Ratings use CBenchInfo::GetRating_LzmaEnc/Dec
+// and MIPS rounding exactly as BenchmarkDialog does. Call nz_initialize first.
+
+#define NZ_BENCH_ABI_VERSION 1u
+
+typedef enum {
+    NZBenchOK = 0,
+    NZBenchCancelled,
+    NZBenchInvalidArgument,
+    NZBenchUnsupported,
+    NZBenchOutOfMemory,
+    NZBenchFailed,
+} NZBenchStatus;
+
+typedef enum {
+    NZBenchPhaseWarmupEncode = 0,
+    NZBenchPhaseWarmupDecode = 1,
+    NZBenchPhaseEncode = 2,
+    NZBenchPhaseDecode = 3,
+} NZBenchPhase;
+
+typedef struct {
+    uint32_t structSize;
+    uint32_t version;
+    void *context;
+    // Reports progress of the callback thread in uncompressed bytes. total is
+    // 0 when the upstream callback does not expose a total for this phase.
+    // Returns true to continue, false to cancel.
+    bool (*progress)(void *context, uint32_t phase, uint32_t sample,
+                     uint64_t done, uint64_t total);
+    // Polled on progress points and between phases. Returns true to cancel.
+    bool (*cancelled)(void *context);
+} NZBenchCallbacks;
+
+typedef struct {
+    uint32_t structSize;
+    uint32_t version;
+    // NULL or empty selects the upstream benchmark default "LZMA".
+    const char *method;
+    // -1 omits x (method default); otherwise an explicit level.
+    int32_t level;
+    // 0 selects the method/level dictionary default; otherwise an explicit
+    // dictionary size in bytes (power of two).
+    uint64_t dictionaryBytes;
+    // 0 selects the upstream automatic benchmark thread count; otherwise
+    // 1..4096 benchmark encoder threads (passed as mt).
+    uint32_t threads;
+    // Target encode iterations (>=1). Maps to the upstream tic command budget;
+    // actual encode and decode iteration counts are reported per sample.
+    uint32_t iterations;
+    // Warmup samples excluded from results. External performance reports need
+    // warmup >= 1 and samples >= 3; samples = 1 is a functional unit probe.
+    uint32_t warmupSamples;
+    // Measured samples; each yields one encode and one decode sample.
+    uint32_t samples;
+    // 0 selects Auto = 80% of physical RAM (overflow safe); otherwise the
+    // explicit cap. The estimate plus a 1 MiB margin must fit.
+    uint64_t memoryCapBytes;
+    // Extra 7z method properties. Names m, 0, x, d, mt, mts, af, freq, time,
+    // timems, tic, file, ds, df, p and password are rejected (typed fields or
+    // credentials); pass is a valid method property.
+    const char *const *propertyNames;
+    const char *const *propertyValues;
+    uint32_t propertyCount;
+    uint32_t flags; // must be 0
+} NZBenchRequest;
+
+typedef struct {
+    uint32_t phase; // NZBenchPhaseEncode or NZBenchPhaseDecode
+    uint32_t sample;
+    uint64_t iterations; // upstream CBenchInfo.NumIterations
+    uint64_t unpackBytes;
+    uint64_t packedBytes;
+    uint64_t wallTicks; // CBenchInfo.GlobalTime (raw clock ticks)
+    uint64_t wallFreq;  // CBenchInfo.GlobalFreq
+    uint64_t cpuTicks;  // CBenchInfo.UserTime (process user+system ticks)
+    uint64_t cpuFreq;   // CBenchInfo.UserFreq
+    uint64_t usage16;   // CBenchInfo.GetUsage() (65536 = 100%)
+    uint64_t speedBytesPerSec; // CBenchInfo.GetUnpackSizeSpeed()
+    uint64_t rating;    // SDK GUI LZMA-normalized reference rating (GetRating_LzmaEnc/Dec)
+    uint64_t ratingPerUsage; // CBenchInfo.GetRatingPerUsage(rating)
+    uint64_t mips;      // (rating + 500000) / 1000000; display unit, not hardware MIPS
+    uint32_t valid;     // 0 when clock/iteration/size inputs are zero
+    uint32_t cpuValid;  // 0 when cpuTicks or cpuFreq is zero
+} NZBenchSample;
+
+typedef struct {
+    uint64_t dictionaryBytes;
+    uint64_t inputBytes; // per thread: dictionaryBytes + 65536
+    uint64_t packedBytes;
+    uint64_t memoryEstimateBytes; // GetBenchMemoryUsage(...)
+    uint64_t memoryCapBytes;      // effective cap used
+    uint64_t ramBytes;            // 0 when unknown
+    uint32_t threads;             // effective benchmark thread count
+    uint32_t encoderThreads;      // derived from the final encode sample
+    uint32_t warmupSamples;
+    uint32_t samples;
+    uint32_t verified; // 1 only when S_OK and every encode/decode final arrived
+    uint32_t largePagesAvailable; // 0: this build does not define Z7_LARGE_PAGES
+    uint64_t cpuFreqHz; // 0: CPU MHz is not measured here
+    // Requested encode iteration target and the upstream tic/complex command
+    // mapping actually sent. Per-sample iterations are the raw SDK values and
+    // are not claimed to equal requestedIterations.
+    uint32_t requestedIterations;
+    uint32_t ticExponent;
+    uint64_t complexInCommands;
+    // 1 when the request supplied dictionaryBytes explicitly.
+    uint32_t dictionaryExplicit;
+} NZBenchInfo;
+
+typedef struct {
+    NZBenchStatus status;
+    NZBenchInfo info;
+    uint32_t sampleCount;
+    char message[256];
+} NZBenchResult;
+
+// Runs one benchmark request against the loaded codecs. samples must hold at
+// least 2*samples entries. Cancellation or failure reports no partial success
+// (sampleCount stays 0). The input is generated internally with the upstream
+// fixed per-thread salt; no user data is read.
+NZBenchStatus nz_bench_run(const NZBenchRequest *request, const NZBenchCallbacks *callbacks,
+                           NZBenchResult *result, NZBenchSample *samples,
+                           uint32_t sampleCapacity);
+
+// Upstream GetBenchMemoryUsage for the same threads/level/dictionary inputs.
+uint64_t nz_bench_memory_estimate(uint32_t threads, int32_t level,
+                                  uint64_t dictionaryBytes, uint32_t totalBench);
+
+// True only when the build supports large pages and the platform exposes them;
+// this build does not define Z7_LARGE_PAGES, so it reports false.
+bool nz_bench_large_pages_available(void);
+
+// Raw clock source used by the upstream benchmark implementation.
+const char *nz_bench_clock_source(void);
+
+// "lzma-normalized-reference": the upstream BenchmarkDialog rating formula is
+// LZMA-normalized even for other methods; it is not hardware MIPS or a general
+// instruction count.
+const char *nz_bench_rating_model(void);
+
 #ifdef __cplusplus
 }
 #endif

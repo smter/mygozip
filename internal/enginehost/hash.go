@@ -76,6 +76,9 @@ func (c *Client) Hash(ctx context.Context, req HashRequest, onProgress func(Prog
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	var out HashResult
+	if c.mode == engineModeSFX {
+		return out, &Error{Code: CodeUnsupported, Stage: "hash", Message: "the SFX extract engine does not support hashing", ExitCode: -1}
+	}
 	if err := c.ready("hash"); err != nil {
 		return out, err
 	}

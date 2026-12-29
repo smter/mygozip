@@ -27,6 +27,9 @@ func (e *Engine) Run(ctx context.Context, plan archive.OperationPlan, opts archi
 		return archive.RunResult{Status: archive.RunCancelled, Warnings: copyWarnings(plan.Warnings)}, nil
 	}
 	path := firstSourcePath(plan)
+	if rerr := e.sfxRejectOperation("run", plan.Operation); rerr != nil {
+		return archive.RunResult{}, rerr
+	}
 	if err := plan.Validate(); err != nil {
 		return archive.RunResult{}, archivePlanError("run", path, err)
 	}
@@ -252,7 +255,7 @@ func (e *Engine) startStageWriter(ctx context.Context, stage *safefs.Stage) (*Cl
 	if e.workerPath == "" || e.moduleDir == "" {
 		return nil, &Error{Code: CodeEngineUnavailable, Stage: "start", Message: "the engine has no worker path", ExitCode: -1}
 	}
-	c, err := StartWithStage(e.workerPath, e.moduleDir, stage)
+	c, err := startWithStageMode(e.workerPath, e.moduleDir, stage, e.mode)
 	if err != nil {
 		return nil, asEngineError(err, "start")
 	}

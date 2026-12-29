@@ -72,6 +72,10 @@ type Engine struct {
 	// only an additional pre-write gate for staged writes and never replaces
 	// the write gates or capability projection.
 	stageLimits bool
+	// mode is fixed when the engine is opened. The zero value is the normal
+	// product engine; engineModeSFX is only set by OpenSfxEngine and never
+	// changes after open.
+	mode engineMode
 
 	mu    sync.Mutex
 	plans map[string]*planState
@@ -85,6 +89,13 @@ var _ archive.Engine = (*Engine)(nil)
 // derives the deterministic build/snapshot identity and projects the live
 // capabilities through the catalog and stage gates.
 func OpenEngine(ctx context.Context, opts EngineOptions) (*Engine, error) {
+	return openEngine(ctx, opts, engineModeNormal)
+}
+
+// openEngine is the single open path for the normal and SFX-only engines. The
+// mode is an internal parameter: callers cannot pass a write gate that turns
+// the SFX mode into a general-purpose writer.
+func openEngine(ctx context.Context, opts EngineOptions, mode engineMode) (*Engine, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -111,7 +122,7 @@ func OpenEngine(ctx context.Context, opts EngineOptions) (*Engine, error) {
 		_ = client.Close()
 		return nil, serr
 	}
-	gates := engineGates(opts.Gates)
+	gates := engineGatesForMode(opts.Gates, mode)
 	caps, cerr := projectCapabilities(manifest, build, snapshot, gates)
 	if cerr != nil {
 		_ = client.Close()
@@ -146,8 +157,10 @@ func OpenEngine(ctx context.Context, opts EngineOptions) (*Engine, error) {
 	// Create planning validates runtime codec/format availability even when the
 	// caller has not verified the write gates; Run still requires the verified
 	// gate and this platform's staged write bridge.
-	planningGates[archive.GateCreate] = true
-	planningGates[archive.GateNativeExtension] = true
+	if mode == engineModeNormal {
+		planningGates[archive.GateCreate] = true
+		planningGates[archive.GateNativeExtension] = true
+	}
 	writeCaps, werr := projectCapabilities(manifest, build, snapshot, planningGates)
 	if werr != nil {
 		_ = client.Close()
@@ -161,7 +174,7 @@ func OpenEngine(ctx context.Context, opts EngineOptions) (*Engine, error) {
 		client: client, catalog: catalog, manifest: manifest, build: build, snapshot: snapshot,
 		gates: gates, caps: caps, writeCaps: writeCaps, plans: make(map[string]*planState),
 		workerPath: opts.WorkerPath, moduleDir: opts.ModuleDir,
-		runPolicy: runPolicy, stageLimits: client.stageLimits,
+		runPolicy: runPolicy, stageLimits: client.stageLimits, mode: mode,
 	}, nil
 }
 

@@ -301,6 +301,10 @@ type Client struct {
 	stageFD        int
 	stageIdentity  safefs.FileIdentity
 	stageInherited bool
+	// mode is fixed when the client is started. The zero value is the normal
+	// product client; engineModeSFX is only set by the SFX engine's stage
+	// writer and never changes after start.
+	mode engineMode
 
 	opMu     sync.Mutex
 	manifest *EngineManifest
@@ -347,6 +351,10 @@ func Start(workerPath, moduleDir string) (*Client, error) {
 // inherit is non-nil its duplicated stage handle is attached before the
 // process is spawned and closed afterwards; caller-owned handles stay open.
 func startWorker(workerPath, moduleDir string, inherit *stageInherit) (*Client, error) {
+	return startWorkerMode(workerPath, moduleDir, inherit, engineModeNormal)
+}
+
+func startWorkerMode(workerPath, moduleDir string, inherit *stageInherit, mode engineMode) (*Client, error) {
 	if inherit != nil {
 		defer func() {
 			if inherit.file != nil {
@@ -419,6 +427,7 @@ func startWorker(workerPath, moduleDir string, inherit *stageInherit) (*Client, 
 		stageFD:        stageFD,
 		stageIdentity:  stageIdentity,
 		stageInherited: inherit != nil,
+		mode:           mode,
 	}
 	go c.readLoop()
 	go c.waitLoop()

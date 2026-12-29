@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"runtime"
 
 	"mygozip/internal/archive"
 	"mygozip/internal/safefs"
@@ -178,11 +179,18 @@ func (s *stageInherit) close() error {
 // open; only the owned duplicate is closed after the spawn. Hello, manifest
 // and artifact pinning are unchanged from Start.
 func StartWithStage(workerPath, moduleDir string, stage *safefs.Stage) (*Client, error) {
+	return startWithStageMode(workerPath, moduleDir, stage, engineModeNormal)
+}
+
+// startWithStageMode is the internal per-mode variant of StartWithStage. The
+// SFX engine uses it so its stage writer admits only the approved extraction
+// request; the default StartWithStage stays on the normal product mode.
+func startWithStageMode(workerPath, moduleDir string, stage *safefs.Stage, mode engineMode) (*Client, error) {
 	inherit, err := newStageInherit(stage)
 	if err != nil {
 		return nil, err
 	}
-	return startWorker(workerPath, moduleDir, inherit)
+	return startWorkerMode(workerPath, moduleDir, inherit, mode)
 }
 
 type approvedEntryWire struct {
@@ -221,13 +229,27 @@ type createToStageWire struct {
 }
 
 func (c *Client) writePreflight(stageID safefs.FileIdentity, stage, path string) *Error {
+	return c.writePreflightOp(stageID, stage, path, "")
+}
+
+// stageWriteAllowed is the per-instance staged-write admission. The normal
+// client keeps the platform's stagedWriteSupported result; the SFX-only mode
+// admits only extractApproved on Windows and never create/update requests.
+func (c *Client) stageWriteAllowed(op string) bool {
+	if c.mode == engineModeSFX {
+		return runtime.GOOS == "windows" && op == "extractApproved"
+	}
+	return stagedWriteSupported()
+}
+
+func (c *Client) writePreflightOp(stageID safefs.FileIdentity, stage, path, op string) *Error {
 	if err := c.ready(stage); err != nil {
 		return err
 	}
 	if c.manifest == nil {
 		return fmtError(CodeNotReady, stage, path, "Hello must complete before staged writes")
 	}
-	if !stagedWriteSupported() {
+	if !c.stageWriteAllowed(op) {
 		return &Error{Code: CodeUnsupported, Stage: stage, Path: path, Message: "staged write output is not implemented on this platform", ExitCode: -1}
 	}
 	if !c.stageInherited {
@@ -347,7 +369,7 @@ func (c *Client) ExtractApproved(ctx context.Context, in ExtractApprovedInput, o
 	if verr := validateStageLimits(in.Limits); verr != nil {
 		return fail(fmtError(CodeInvalidRequest, op, path, verr.Error()))
 	}
-	if err := c.writePreflight(in.StageIdentifier, op, path); err != nil {
+	if err := c.writePreflightOp(in.StageIdentifier, op, path, op); err != nil {
 		return fail(err)
 	}
 	if err := in.Source.verify(); err != nil {
@@ -462,7 +484,7 @@ func (c *Client) CreateToStage(ctx context.Context, in CreateToStageInput, onPro
 	if verr := validateStageLimits(in.Limits); verr != nil {
 		return fail(fmtError(CodeInvalidRequest, op, path, verr.Error()))
 	}
-	if err := c.writePreflight(in.StageIdentifier, op, path); err != nil {
+	if err := c.writePreflightOp(in.StageIdentifier, op, path, op); err != nil {
 		return fail(err)
 	}
 	formatName, ok := archive.DefaultCatalog().FormatEngineName(in.Format)

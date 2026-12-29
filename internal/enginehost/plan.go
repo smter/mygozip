@@ -249,6 +249,9 @@ func (e *Engine) Plan(ctx context.Context, req archive.Request) (archive.Operati
 	if err := ctx.Err(); err != nil {
 		return archive.OperationPlan{}, contextError("plan", "", err)
 	}
+	if rerr := e.sfxRejectOperation("plan", req.Operation); rerr != nil {
+		return archive.OperationPlan{}, rerr
+	}
 	overwrite := req.Overwrite
 	if overwrite == "" {
 		overwrite = archive.OverwriteAsk

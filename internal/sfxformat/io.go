@@ -79,6 +79,9 @@ func hashRangeInto(h hash.Hash, r io.ReaderAt, size int64, off, end uint64) erro
 		if err != nil {
 			return fmt.Errorf("%w: hash read failed", ErrIO)
 		}
+		if n == 0 {
+			return fmt.Errorf("%w: hash made no progress", ErrIO)
+		}
 	}
 	if got != end-off {
 		return fmt.Errorf("%w: short hash read", ErrIO)

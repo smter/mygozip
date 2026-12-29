@@ -1,0 +1,5 @@
+MyGoZip SFX host notices placeholder.
+
+A source checkout embeds only this placeholder. native/sfx/build-sfx-host.sh
+replaces the notices directory in a private tmp source copy with the tracked
+project/third-party license texts and a generated NOTICES.txt index.

@@ -1,0 +1,2 @@
+mygozip-sfx-host placeholder: no runtime assets are embedded in a source checkout.
+Build the SFX host template with native/sfx/build-sfx-host.sh in a private tmp source copy.

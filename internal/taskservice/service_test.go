@@ -696,19 +696,63 @@ func TestBatchCredentialIsExplicitAndDestroyed(t *testing.T) {
 	}
 }
 
-func TestClearFinishedKeepsActiveBatchAndArtifacts(t *testing.T) {
-	root := t.TempDir()
-	release := make(chan struct{})
-	started := make(chan string, 4)
+// clearFinishedActiveBatchHarness runs two tasks of one batch through a fake
+// engine: "slow" blocks inside Run until released or cancelled, and "fast"
+// completes immediately. It makes no assumption about which ready task enters
+// the engine first: the test waits on an explicit slow-start barrier instead
+// of on scheduler order.
+type clearFinishedActiveBatchHarness struct {
+	svc         *Service
+	root        string
+	slowID      string
+	fastID      string
+	slowOnce    sync.Once
+	slowStarted chan struct{}
+	release     chan struct{}
+	releaseOnce sync.Once
+}
+
+// releaseSlow unblocks the fake slow run. It is idempotent so the test, a
+// failing assertion path and the cleanup registered below can all call it.
+func (h *clearFinishedActiveBatchHarness) releaseSlow() {
+	h.releaseOnce.Do(func() { close(h.release) })
+}
+
+// waitSlowStarted is the startup barrier: it returns once the slow fake run
+// has entered the engine, regardless of whether fast entered first.
+func (h *clearFinishedActiveBatchHarness) waitSlowStarted(t *testing.T) {
+	t.Helper()
+	select {
+	case <-h.slowStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("slow task did not start; tasks=%+v", h.svc.Tasks())
+	}
+}
+
+func newClearFinishedActiveBatchHarness(t *testing.T) *clearFinishedActiveBatchHarness {
+	t.Helper()
+	h := &clearFinishedActiveBatchHarness{
+		root:        t.TempDir(),
+		slowStarted: make(chan struct{}),
+		release:     make(chan struct{}),
+	}
 	engine := &fakeEngine{run: func(ctx context.Context, plan archive.OperationPlan, _ archive.RunOptions) (archive.RunResult, error) {
 		label := strings.TrimPrefix(plan.PlanID, "plan-")
-		started <- label
 		if label == "slow" {
-			<-release
+			h.slowOnce.Do(func() { close(h.slowStarted) })
+			select {
+			case <-h.release:
+			case <-ctx.Done():
+				return archive.RunResult{Status: archive.RunCancelled}, nil
+			}
 		}
-		return archive.RunResult{Status: archive.RunCompleted, Files: 1, Artifacts: []string{filepath.Join(root, label+".7z")}}, nil
+		return archive.RunResult{Status: archive.RunCompleted, Files: 1, Artifacts: []string{filepath.Join(h.root, label+".7z")}}, nil
 	}}
 	svc := newTestService(t, engine, nil)
+	// newTestService registered Service.Close first. Cleanups run LIFO, so the
+	// release below always runs before Close waits for the task goroutines,
+	// including when an assertion fails before the test releases the slow run.
+	t.Cleanup(h.releaseSlow)
 	slow, err := svc.Submit(testIntent(t, "slow", "batch-c", t.TempDir(), "slow.7z", command.IDArchiveCreate7z, nil), SubmitOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -717,27 +761,52 @@ func TestClearFinishedKeepsActiveBatchAndArtifacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := <-started; got != "slow" {
-		t.Fatalf("started = %q, want slow", got)
-	}
-	if got := <-started; got != "fast" {
-		t.Fatalf("started = %q, want fast", got)
-	}
-	awaitTerminal(t, svc, fast.ID)
-	if removed := svc.ClearFinished(); removed != 0 {
+	h.svc, h.slowID, h.fastID = svc, slow.ID, fast.ID
+	return h
+}
+
+func TestClearFinishedKeepsActiveBatchAndArtifacts(t *testing.T) {
+	h := newClearFinishedActiveBatchHarness(t)
+	h.waitSlowStarted(t)
+	awaitTerminal(t, h.svc, h.fastID)
+	if removed := h.svc.ClearFinished(); removed != 0 {
 		t.Fatalf("ClearFinished while batch is active removed %d, want 0", removed)
 	}
-	close(release)
-	awaitTerminal(t, svc, slow.ID)
-	if removed := svc.ClearFinished(); removed != 2 {
+	h.releaseSlow()
+	awaitTerminal(t, h.svc, h.slowID)
+	if removed := h.svc.ClearFinished(); removed != 2 {
 		t.Fatalf("ClearFinished after batch finished removed %d, want 2", removed)
 	}
-	if views := svc.Tasks(); len(views) != 0 {
+	if views := h.svc.Tasks(); len(views) != 0 {
 		t.Fatalf("Tasks after ClearFinished = %+v", views)
 	}
-	if _, err := statFile(filepath.Join(root, "fast.7z")); err == nil {
+	if _, err := statFile(filepath.Join(h.root, "fast.7z")); err == nil {
 		t.Fatalf("ClearFinished must not create or delete artifacts")
 	}
+}
+
+// TestClearFinishedHarnessCleanupOnFailure proves the failure path that used to
+// hang: the slow fake run is still blocked when the test ends or when Close is
+// called, and cancellation through ctx.Done plus the idempotent release keep
+// cleanup bounded. It never fails an assertion to exercise that path.
+func TestClearFinishedHarnessCleanupOnFailure(t *testing.T) {
+	h := newClearFinishedActiveBatchHarness(t)
+	h.waitSlowStarted(t)
+	done := make(chan error, 1)
+	go func() { done <- h.svc.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Close waited for a blocked fake run instead of cancelling it")
+	}
+	if view := findView(h.svc, h.slowID); view == nil || view.State != task.Cancelled {
+		t.Fatalf("slow task after Close = %+v, want cancelled", view)
+	}
+	// Explicit release and the cleanup release must compose without panicking.
+	h.releaseSlow()
 }
 
 func TestCloseCancelsTasksDestroysCredentialsAndClosesStreams(t *testing.T) {

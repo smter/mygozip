@@ -11,6 +11,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"golang.org/x/text/unicode/norm"
+
 	"mygozip/internal/archive"
 	"mygozip/internal/command"
 )
@@ -575,4 +577,156 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func TestNonNFCPathRejectedEncodeDecode(t *testing.T) {
+	nfcMac := "/tmp/caf\u00e9"
+	nfdMac := "/tmp/cafe\u0301"
+	nfcWin := "C:\\tmp\\caf\u00e9"
+	nfdWin := "C:\\tmp\\cafe\u0301"
+	if !norm.NFC.IsNormalString(nfcMac) || !norm.NFC.IsNormalString(nfcWin) {
+		t.Fatal("precomposed test paths must be NFC")
+	}
+	if norm.NFC.IsNormalString(nfdMac) || norm.NFC.IsNormalString(nfdWin) {
+		t.Fatal("decomposed test paths must not be NFC")
+	}
+	if norm.NFC.String(nfdMac) != nfcMac || norm.NFC.String(nfdWin) != nfcWin {
+		t.Fatal("decomposed test paths must normalize to the precomposed pair")
+	}
+	cases := []struct {
+		name    string
+		surface Surface
+		paths   []string
+		cwd     string
+	}{
+		{"mac nfd path", SurfaceMacFinder, []string{nfdMac}, ""},
+		{"win10 nfd path", SurfaceWin10Legacy, []string{nfdWin}, ""},
+		{"win11 nfd path", SurfaceWin11Modern, []string{nfdWin}, ""},
+		{"mac nfd cwd", SurfaceMacFinder, []string{nfcMac}, nfdMac},
+		{"win11 nfd cwd", SurfaceWin11Modern, []string{nfcWin}, nfdWin},
+		{"mac mixed nfc nfd", SurfaceMacFinder, []string{nfcMac, nfdMac}, ""},
+		{"win10 mixed nfd nfc", SurfaceWin10Legacy, []string{nfdWin, nfcWin}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := Request{Version: Version, Surface: tc.surface, Command: "archive.open", Paths: tc.paths, CWD: tc.cwd}
+			codec := DefaultCodec()
+			_, encErr := codec.Encode(req)
+			if encErr == nil {
+				t.Errorf("Encode accepted non-NFC path")
+			} else {
+				if !errors.Is(encErr, ErrInvalidPath) {
+					t.Errorf("Encode error = %v, want ErrInvalidPath", encErr)
+				}
+				if !errors.Is(encErr, ErrNonNFCPath) {
+					t.Errorf("Encode error = %v, want ErrNonNFCPath", encErr)
+				}
+				if errors.Is(encErr, ErrDuplicatePath) {
+					t.Errorf("Encode reported non-NFC path as duplicate: %v", encErr)
+				}
+				if strings.Contains(encErr.Error(), nfdMac) || strings.Contains(encErr.Error(), nfdWin) {
+					t.Errorf("Encode error leaks a rejected path: %v", encErr)
+				}
+			}
+			payload, err := json.Marshal(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			token := encodeRaw(t, string(payload))
+			_, decErr := codec.Decode(token)
+			if decErr == nil {
+				t.Errorf("Decode accepted non-NFC token")
+			} else {
+				if !errors.Is(decErr, ErrInvalidPath) {
+					t.Errorf("Decode error = %v, want ErrInvalidPath", decErr)
+				}
+				if !errors.Is(decErr, ErrNonNFCPath) {
+					t.Errorf("Decode error = %v, want ErrNonNFCPath", decErr)
+				}
+				if errors.Is(decErr, ErrDuplicatePath) {
+					t.Errorf("Decode reported non-NFC path as duplicate: %v", decErr)
+				}
+				if strings.Contains(decErr.Error(), nfdMac) || strings.Contains(decErr.Error(), nfdWin) || strings.Contains(decErr.Error(), token) {
+					t.Errorf("Decode error echoes rejected path or token: %v", decErr)
+				}
+			}
+		})
+	}
+}
+
+func TestNFCPathContractPreservesCanonicalBytes(t *testing.T) {
+	cases := []struct {
+		name    string
+		surface Surface
+		path    string
+	}{
+		{"mac precomposed", SurfaceMacFinder, "/tmp/caf\u00e9"},
+		{"mac nfc combining mark", SurfaceMacFinder, "/tmp/q\u0307"},
+		{"win10 precomposed", SurfaceWin10Legacy, "C:\\tmp\\caf\u00e9"},
+		{"win11 nfc combining mark", SurfaceWin11Modern, "C:\\tmp\\q\u0307"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !norm.NFC.IsNormalString(tc.path) {
+				t.Fatalf("test path %q is not NFC", tc.path)
+			}
+			req := Request{Version: Version, Surface: tc.surface, Command: "archive.open", Paths: []string{tc.path}}
+			token, err := DefaultCodec().Encode(req)
+			if err != nil {
+				t.Fatalf("Encode rejected NFC path: %v", err)
+			}
+			payload, err := base64.RawURLEncoding.DecodeString(token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(tc.path, "\\") && !bytes.Contains(payload, []byte(tc.path)) {
+				t.Fatalf("token payload did not preserve the original NFC bytes")
+			}
+			got, err := DefaultCodec().Decode(token)
+			if err != nil {
+				t.Fatalf("Decode rejected NFC path: %v", err)
+			}
+			if got.Paths[0] != tc.path {
+				t.Fatalf("decoded path = %q, want original bytes %q", got.Paths[0], tc.path)
+			}
+		})
+	}
+	// All three surfaces and all 20 allowlisted commands keep working with an
+	// NFC path; the existing duplicate and case rules remain intact.
+	for _, surface := range allSurfaces {
+		path := "/tmp/caf\u00e9"
+		if surface != SurfaceMacFinder {
+			path = "C:\\tmp\\caf\u00e9"
+		}
+		for _, spec := range Commands() {
+			req := Request{Version: Version, Surface: surface, Command: spec.ID, Paths: []string{path}}
+			if spec.ID == "archive.openWith" {
+				req.Params = &Params{OpenType: "#:e"}
+			}
+			token, err := DefaultCodec().Encode(req)
+			if err != nil {
+				t.Fatalf("Encode(%s, %s) NFC path: %v", surface, spec.ID, err)
+			}
+			got, err := DefaultCodec().Decode(token)
+			if err != nil {
+				t.Fatalf("Decode(%s, %s) NFC path: %v", surface, spec.ID, err)
+			}
+			if !reflect.DeepEqual(got, req) {
+				t.Fatalf("NFC round trip mismatch for %s/%s", surface, spec.ID)
+			}
+		}
+	}
+}
+
+func TestNonNFCPathRejectedViaJSONEscapes(t *testing.T) {
+	// JSON escapes decode to the same combining sequence; validation must run
+	// after decoding, not only on literal UTF-8 bytes in the payload.
+	raw := "{\"v\":1,\"surface\":\"mac.finder\",\"command\":\"archive.open\",\"paths\":[\"/tmp/cafe\\u0301\"]}"
+	if _, err := DefaultCodec().Decode(encodeRaw(t, raw)); !errors.Is(err, ErrNonNFCPath) {
+		t.Fatalf("escaped NFD decode error = %v, want ErrNonNFCPath", err)
+	}
+	rawWin := "{\"v\":1,\"surface\":\"win11.modern\",\"command\":\"archive.open\",\"paths\":[\"C:\\\\tmp\\\\cafe\\u0301\"]}"
+	if _, err := DefaultCodec().Decode(encodeRaw(t, rawWin)); !errors.Is(err, ErrNonNFCPath) {
+		t.Fatalf("escaped Windows NFD decode error = %v, want ErrNonNFCPath", err)
+	}
 }

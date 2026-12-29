@@ -3,6 +3,7 @@ package appui
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -538,5 +539,74 @@ func TestShellLegacyOnlyWithRealGetterMissingStateRefused(t *testing.T) {
 	}
 	if eng.planCount() != 0 {
 		t.Fatalf("legacy-only command planned with no trusted policy")
+	}
+}
+
+func TestShellNonNFCTokenRejectedWithoutSideEffects(t *testing.T) {
+	nfdMac := "/tmp/cafe\u0301"
+	nfdWin := "C:\\tmp\\cafe\u0301"
+	cases := []struct {
+		name    string
+		surface shellbridge.Surface
+		path    string
+	}{
+		{"mac.finder", shellbridge.SurfaceMacFinder, nfdMac},
+		{"win10.legacy", shellbridge.SurfaceWin10Legacy, nfdWin},
+		{"win11.modern", shellbridge.SurfaceWin11Modern, nfdWin},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			adapter := newUIIntAdapter("windows")
+			ctrl, tt, eng := newShellHarness(t, adapter, nil, dir)
+			sentinel := "f:" + filepath.Join(dir, "sentinel")
+			ctrl.panes[0].sel.Replace(sentinel)
+			locBefore := ctrl.panes[0].snapPeek().Loc.key()
+			activeBefore := ctrl.active.Peek()
+			req := shellReq(tc.surface, string(command.IDArchiveOpen), tc.path)
+			payload, err := json.Marshal(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			token := rawShellToken(string(payload))
+			err = ctrl.HandleShellToken(tc.surface, token)
+			if err == nil {
+				t.Fatalf("HandleShellToken accepted a non-NFC token")
+			}
+			if !errors.Is(err, shellbridge.ErrInvalidPath) {
+				t.Fatalf("error = %v, want ErrInvalidPath", err)
+			}
+			if !errors.Is(err, shellbridge.ErrNonNFCPath) {
+				t.Fatalf("error = %v, want ErrNonNFCPath", err)
+			}
+			if strings.Contains(err.Error(), tc.path) || strings.Contains(err.Error(), token) {
+				t.Fatalf("error echoes rejected path or token: %v", err)
+			}
+			tt.Frame()
+			if eng.planCount() != 0 {
+				t.Fatalf("non-NFC token planned %d requests", eng.planCount())
+			}
+			if len(ctrl.tasks.Peek()) != 0 {
+				t.Fatalf("non-NFC token queued tasks: %+v", ctrl.tasks.Peek())
+			}
+			if adapter.mutateCount() != 0 {
+				t.Fatalf("non-NFC token mutated system integration")
+			}
+			if ctrl.alert.Peek().Key != "" {
+				t.Fatalf("non-NFC token raised an alert: %+v", ctrl.alert.Peek())
+			}
+			if got := ctrl.panes[0].snapPeek().Loc.key(); got != locBefore {
+				t.Fatalf("pane location changed: before=%q after=%q", locBefore, got)
+			}
+			if got := ctrl.active.Peek(); got != activeBefore {
+				t.Fatalf("active pane changed: before=%d after=%d", activeBefore, got)
+			}
+			if got := ctrl.panes[0].selectionKeys(); len(got) != 1 || got[0] != sentinel {
+				t.Fatalf("pane selection changed: %v", got)
+			}
+			if len(ctrl.pendingShell) != 0 {
+				t.Fatalf("non-NFC token was queued: %d", len(ctrl.pendingShell))
+			}
+		})
 	}
 }

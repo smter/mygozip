@@ -9,6 +9,11 @@
 // same command registry resolution, Plan, gates, and confirmation path as any
 // other entry point. It never carries passwords or other secrets.
 //
+// Selected paths and the working directory must already be Unicode NFC.
+// Encode and Decode reject non-NFC input instead of normalizing it: a
+// normalized spelling could name a different object on Windows. Direct
+// filesystem browsing paths are outside this token contract.
+//
 // The package is deliberately passive: it does not start processes, build a
 // command line, construct a URL, or execute shell commands. Callers pass the
 // returned token as one opaque argument (Windows) or one URL query value
@@ -27,6 +32,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 
 	"mygozip/internal/archive"
 	"mygozip/internal/command"
@@ -70,6 +77,14 @@ var (
 	ErrPathsTooLarge      = errors.New("shellbridge: combined path length exceeds the limit")
 	ErrDuplicatePath      = errors.New("shellbridge: duplicate path")
 )
+
+// ErrNonNFCPath reports a token path (or working directory) that is valid
+// UTF-8 but not Unicode NFC. It wraps ErrInvalidPath so callers can still
+// classify it as an invalid path; native senders can match it explicitly to
+// reject a non-NFC selection before minting a token. The codec never
+// normalizes paths: on Windows a normalized spelling could name a different
+// filesystem object than the one the sender selected.
+var ErrNonNFCPath = fmt.Errorf("%w: path is not NFC-normalized", ErrInvalidPath)
 
 // Surface identifies the native entry point that produced a request.
 type Surface string
@@ -587,6 +602,12 @@ func isBase64URL(s string) bool {
 func validatePath(surface Surface, p string) error {
 	if p == "" || len(p) > MaxPathBytes || !utf8.ValidString(p) {
 		return ErrInvalidPath
+	}
+	// The wire contract is canonical NFC. Do not normalize here: silently
+	// rewriting a path could target another object on Windows. Direct
+	// filesystem browsing paths are outside this token contract.
+	if !norm.NFC.IsNormalString(p) {
+		return ErrNonNFCPath
 	}
 	for _, r := range p {
 		if r == 0 || unicode.IsControl(r) {

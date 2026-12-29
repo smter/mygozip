@@ -14,6 +14,21 @@
 #   dirs, and payload/cache/secret files. The source root is never modified and
 #   the copy never recurses into the work directory. The work dir must stay
 #   under <repo>/tmp.
+# - Fresh-work policy: the builder never reuses, replaces or deletes existing
+#   --work contents. --work must be absent or an existing empty, non-symlink
+#   directory; any existing entry (templates/modules/bin, src-*, run dirs,
+#   markers or unknown data) is refused before any source fetch or build. Use
+#   a new unique --work directory for each run. All staging (source archive,
+#   host-src, postmerge, caps-module, wine prefixes, assemble-sfx, template)
+#   lives in one private hidden per-run dir work/.run.XXXXXX/ created by
+#   mktemp -d; stable outputs (templates/, modules/<arch>/, bin/assemble-sfx)
+#   are created new in the fresh work dir and published only after verification.
+#   On failure (including INT/TERM) the trap removes only this invocation's run
+#   dir and the output dirs it created; it never deletes the source tree or any
+#   pre-existing work content. SIGKILL cannot be trapped: the leftover work dir
+#   must be removed by the user and the next run needs a fresh --work.
+#   Concurrent adversarial replacement of the work dir is out of scope and is
+#   not claimed to be protected against.
 # - Templates are unsigned, overlay-free, GUI-subsystem PE32+ files. Signing
 #   the final assembled EXE is a separate release gate.
 # - --manifest-mode full writes the host-Hello fields (capabilities/source/
@@ -41,14 +56,15 @@ CAPS_MODULE=""
 CUR_TEMPLATE=""
 CAPS_AMD64_SOURCE=""
 RUN_DIR=""
-GEN_MARK=""
 CREATED_DIRS=""
 
 usage() {
   cat <<'EOF'
 usage: native/sfx/build-sfx-host.sh [options]
   --arch amd64|arm64|both   architectures to build (default both)
-  --work DIR                private work dir under <repo>/tmp (default tmp/windows-sfx-runtime/build)
+  --work DIR                private fresh work dir under <repo>/tmp (default tmp/windows-sfx-runtime/build);
+                            must be absent or empty and not a symlink; existing entries are
+                            never reused or deleted (use a new unique dir per run)
   --commit SHA              exact source commit to archive (default: clean HEAD)
   --source-tree DIR         use an already-extracted source tree (local/WIP tests only);
                             the source root may contain --work; the work dir and generated
@@ -111,15 +127,51 @@ parse_args() {
 
 normalize_work() {
   # The work dir must stay under tmp/: never write build assets into tracked paths.
-  mkdir -p "$ROOT/tmp" "$WORK"
+  # It must be a fresh non-symlink directory (absent or empty); existing
+  # contents are never reused, replaced or deleted.
+  while [ -n "$WORK" ] && [ "${WORK%/}" != "$WORK" ]; do WORK="${WORK%/}"; done
+  [ -n "$WORK" ] || die "--work must be inside $ROOT/tmp"
+  if [ -L "$WORK" ]; then
+    die "--work is a symlink; pass a fresh non-symlink directory under <repo>/tmp"
+  fi
+  if [ -e "$WORK" ] && [ ! -d "$WORK" ]; then
+    die "--work exists and is not a directory: $WORK"
+  fi
   local real_root real_work
   real_root=$(cd "$ROOT" && pwd -P)
-  real_work=$(cd "$WORK" && pwd -P)
+  if [ -e "$WORK" ]; then
+    real_work=$(cd "$WORK" && pwd -P)
+  else
+    # Resolve the deepest existing parent without creating anything, so a path
+    # outside tmp is refused before mkdir writes anything.
+    local parent="$WORK" suffix="" base
+    while [ ! -e "$parent" ]; do
+      suffix="/$(basename "$parent")$suffix"
+      parent=$(dirname "$parent")
+    done
+    base=$(cd "$parent" && pwd -P) || die "--work parent is not a directory: $parent"
+    real_work="$base$suffix"
+  fi
   case "$real_work/" in
     "$real_root/tmp/"*) ;;
     *) die "--work must be inside $ROOT/tmp" ;;
   esac
-  WORK="$real_work"
+  mkdir -p "$real_root/tmp"
+  if [ ! -e "$real_work" ]; then mkdir -p "$real_work" || die "can't create work dir: $real_work"; fi
+  WORK=$(cd "$real_work" && pwd -P) || die "can't resolve work dir: $real_work"
+}
+
+# require_fresh_work enforces the fresh-work policy: the builder never reuses,
+# replaces or deletes pre-existing work contents. --work must be empty; any
+# existing entry (templates/modules/bin, src-*, run dirs, markers or unknown
+# data) is refused before any source fetch or build. The caller must choose a
+# new unique --work directory; this builder does not delete the old one.
+require_fresh_work() {
+  local entries
+  entries=$(find "$WORK" -mindepth 1 -maxdepth 1 -print -quit) || die "can't inspect work dir: $WORK"
+  if [ -n "$entries" ]; then
+    die "--work is not fresh: $WORK already contains entries (existing output or unknown data is never reused or deleted); pass a new empty --work directory"
+  fi
 }
 
 stage_core_root() {
@@ -151,8 +203,9 @@ resolve_source() {
       COMMIT=$(git -C "$ROOT" rev-parse HEAD)
     fi
     git -C "$ROOT" cat-file -e "$COMMIT^{commit}" 2>/dev/null || die "unknown commit $COMMIT"
-    SRC="$WORK/src-$COMMIT"
-    rm -rf -- "$SRC"
+    [ -n "${RUN_DIR:-}" ] || die "internal: RUN_DIR is not set"
+    SRC="$RUN_DIR/src-$COMMIT"
+    [ ! -e "$SRC" ] || die "run source dir already exists: $SRC"
     mkdir -p "$SRC"
     git -C "$ROOT" archive "$COMMIT" | tar -x -C "$SRC"
   fi
@@ -477,7 +530,7 @@ entries = [json.loads(line) for line in open(os.path.join(out, 'entries.jsonl'))
 doc = {
   'schema': 1,
   'note': 'Unsigned SFX host templates. Signing the final assembled EXE is a separate release gate; template-before-sign + append is forbidden.',
-  'capabilitiesProvenance': 'amd64 capabilities are a live worker --dump-capabilities under Wine (simulation, not a real Windows machine); capabilitiesRealWindowsVerified is false. arm64 capabilities are expected/unverified values derived from the amd64 capabilities dump named in capabilitiesSource/capabilitiesInputOrigin: this build\'s amd64 module dump (source-built-amd64 or official-msix-amd64) when amd64 is built, otherwise the official x64 MSIX dump. The arm64 worker is compile/static only and is never executed here. The runtime host compares live capabilities DeepEqual and fails closed; a formal arm64 release still requires a target dump and real-machine gate.',
+  'capabilitiesProvenance': 'amd64 capabilities are a live worker --dump-capabilities under Wine (simulation, not a real Windows machine); capabilitiesRealWindowsVerified is false. arm64 capabilities are expected/unverified values derived from the amd64 capabilities dump named in capabilitiesSource/capabilitiesInputOrigin: this build\'s amd64 module dump (source-built-amd64 or official-msix-amd64) when amd64 is built, otherwise the official x64 MSIX dump. The arm64 worker is compile/static only and is never executed here. The native worker compares the live capabilities it loaded against the full manifest declared capabilities (DeepEqual) and the enginehost host compares the worker Hello ack/completion capabilities against the build manifest capabilities (DeepEqual); both fail closed. A formal arm64 release still requires a target dump and real-machine gate.',
   'templateBuildId': 'mygozip-sfx-host-v1',
   'templates': entries,
 }
@@ -488,36 +541,24 @@ print(json.dumps(doc, indent=2))
 PY
 }
 
-# ensure_output_dir accepts a stable output directory under the work dir only
-# when it is absent or was created by a previous builder run (recorded in
-# $GEN_MARK). A pre-existing unmarked directory is refused and never deleted.
-ensure_output_dir() {
-  local rel="$1" dir="$WORK/$1"
-  if [ -e "$dir" ]; then
-    if [ ! -f "$GEN_MARK" ] || ! grep -qxF -- "$rel" "$GEN_MARK"; then
-      die "refusing to replace pre-existing work/$rel (not created by this builder); use a fresh --work or remove it yourself"
-    fi
-    return 0
-  fi
-  mkdir -p "$dir"
-  if [ ! -f "$GEN_MARK" ]; then : > "$GEN_MARK"; fi
-  printf '%s\n' "$rel" >> "$GEN_MARK"
-  CREATED_DIRS="$CREATED_DIRS$rel"$'\n'
-}
-
-# cleanup_on_failure removes only what this invocation created: its private
-# run directory (host-src/postmerge/caps-module/wine prefixes) and output
-# directories created by this invocation. Pre-existing files/dirs in --work
-# (including foreign host-src*/postmerge* content) and the source tree are
-# never deleted.
+# cleanup_on_failure removes only objects created by this invocation: its
+# private run directory (source archive, host-src/postmerge/caps-module/wine
+# prefixes, helper build, template) and the top-level output directories this
+# invocation created in the fresh --work dir (templates/modules/bin, recorded
+# in CREATED_DIRS). The source tree and any pre-existing work content are never
+# deleted: pre-existing work content is refused before the run starts, and a
+# path that has been swapped for a symlink is skipped rather than followed.
+# SIGKILL cannot be trapped: it leaves the work dir for the user to remove, and
+# the next run still requires a fresh --work.
 cleanup_on_failure() {
   local rc=$?
   if [ "$rc" -ne 0 ]; then
-    if [ -n "${RUN_DIR:-}" ] && [ -d "$RUN_DIR" ]; then rm -rf -- "$RUN_DIR" 2>/dev/null || true; fi
+    if [ -n "${RUN_DIR:-}" ] && [ -d "$RUN_DIR" ] && [ ! -L "$RUN_DIR" ]; then rm -rf -- "$RUN_DIR" 2>/dev/null || true; fi
     if [ -n "${CREATED_DIRS:-}" ]; then
       while IFS= read -r rel; do
         [ -n "$rel" ] || continue
-        if [ -d "$WORK/$rel" ]; then rm -rf -- "$WORK/$rel" 2>/dev/null || true; fi
+        case "$rel" in templates|modules|bin) ;; *) continue ;; esac
+        if [ -d "$WORK/$rel" ] && [ ! -L "$WORK/$rel" ]; then rm -rf -- "$WORK/$rel" 2>/dev/null || true; fi
       done <<< "$CREATED_DIRS"
     fi
   fi
@@ -634,12 +675,16 @@ if 'MyGoZip 源码重建、替换与对应源码说明'.encode('utf-8') not in d
 if b'notices placeholder' in data:
     raise SystemExit('host template still embeds the notices placeholder')
 PY
-  # Publish the verified template and module to the stable output dirs. Both
-  # dirs are absent or builder-owned (ensure_output_dir refuses foreign ones),
-  # so replacing the old generated content is safe.
+  # Publish the verified template and module. --work was verified fresh at the
+  # start, so these paths are created by this invocation; refuse to replace
+  # anything that unexpectedly exists (no overwrite, no rm of existing paths).
+  if [ -e "$OUT/mygozip-sfx-$arch.exe" ] || [ -L "$OUT/mygozip-sfx-$arch.exe" ]; then
+    die "refusing to replace existing $OUT/mygozip-sfx-$arch.exe"
+  fi
   cp -- "$CUR_TEMPLATE" "$OUT/mygozip-sfx-$arch.exe"
-  ensure_output_dir "modules/$arch"
-  rm -rf -- "$WORK/modules/$arch"
+  if [ -e "$WORK/modules/$arch" ] || [ -L "$WORK/modules/$arch" ]; then
+    die "refusing to replace existing $WORK/modules/$arch"
+  fi
   cp -R -- "$MOD" "$WORK/modules/$arch"
   CUR_TEMPLATE=""
   "$RUN_DIR/bin/assemble-sfx" --describe --module "$MOD" --arch "$arch" > "$OUT/describe-$arch.json"
@@ -671,16 +716,16 @@ PY
 main() {
   parse_args "$@"
   trap cleanup_on_failure EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   normalize_work
+  require_fresh_work
+  RUN_DIR=$(mktemp -d "$WORK/.run.XXXXXX") || die "can't create a private run directory under $WORK"
+  OUT="$WORK/templates"
+  mkdir -p "$OUT" "$WORK/modules" "$WORK/bin"
+  CREATED_DIRS=$'templates\nmodules\nbin\n'
   resolve_source
   stage_core_root
-
-  GEN_MARK="$WORK/.sfx-build-generated"
-  ensure_output_dir templates
-  ensure_output_dir modules
-  ensure_output_dir bin
-  OUT="$WORK/templates"
-  RUN_DIR=$(mktemp -d "$WORK/.run.XXXXXX") || die "can't create a private run directory under $WORK"
   mkdir -p "$RUN_DIR/bin" "$RUN_DIR/modules"
 
   echo "== building assemble-sfx helper from the exact source =="
@@ -715,6 +760,9 @@ PY
     build_arch "$arch"
   done
   write_templates_json
+  if [ -e "$WORK/bin/assemble-sfx" ] || [ -L "$WORK/bin/assemble-sfx" ]; then
+    die "refusing to replace existing $WORK/bin/assemble-sfx"
+  fi
   cp -- "$RUN_DIR/bin/assemble-sfx" "$WORK/bin/assemble-sfx"
   echo "templates written under $OUT (private tmp; never commit binaries); run dir $RUN_DIR kept as evidence"
 

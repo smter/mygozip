@@ -1,7 +1,7 @@
 # MyGoZip Windows SFX host rebuild guide (engineering record, not a legal opinion)
 
 Status: engineering instructions for the Windows SFX host templates built by
-`native/sfx/build-sfx-host.sh`. Owner: volce-sfx-runtime (ticket 190 / task-238).
+`native/sfx/build-sfx-host.sh`. Owner: volce-sfx-runtime (ticket 190 / task-238; work-dir ownership hardening ticket 197 / task-245).
 This file is embedded in the SFX host template as `SOURCE_INSTRUCTIONS.md` and
 is copied into the notices tree only; it is not a runtime resource. It is not a
 lawyer's opinion, not a compliance certification, and not a statement that the
@@ -110,25 +110,39 @@ Run `native/sfx/build-sfx-host.sh --help` for the current list. Supported option
 - `--manifest-mode full|basic` (default `full`; `basic` is for pure-runtime tests only and is rejected by the host Hello and runtime strict decoder);
 - `--built-at TIMESTAMP` (default: source commit time, else now), `--app-version TEXT` (default `0.1.0-dev`), `-h/--help`.
 
-`--source-tree` copies the source root to `work/host-src-<arch>` with a
+`--source-tree` copies the source root to `.run.XXXXXX/host-src-<arch>` with a
 deterministic exclusion list and then verifies required build inputs exist
 (`cmd/mygozip-sfx`, `internal/sfxruntime`, `internal/enginehost`, `go.mod`,
 `LICENSE`, `THIRD_PARTY_NOTICES.md`, `docs/legal/sfx-rebuilding.md`,
 `docs/legal/rebuilding.md`, `native/licenses/README.md`,
 `native/licenses/manifest.json`, `native/licenses/texts`,
 `native/windows/licenses`). If a required input is missing it fails; it never
-silently succeeds after dropping needed data. All staging (`host-src-<arch>`,
-`postmerge-amd64`, `caps-module-amd64`, `wine-*`, `bin/assemble-sfx`, the built
-template) lives in one private per-run directory `work/run.XXXXXX/` created by
-`mktemp -d`; it is kept on success as evidence and removed on failure. Stable
-outputs are published to `work/templates/`, `work/modules/<arch>/` and
-`work/bin/assemble-sfx`. `work/.sfx-build-generated` records the output
-directories this builder created: a pre-existing unmarked `templates`/`modules`/
-`bin` (or `modules/<arch>`) is refused, never deleted; a pre-existing marked
-output directory is builder-owned and may be replaced. Foreign content at
-`work/host-src*`, `work/postmerge*`, `work/caps-module*`, `work/wine-*` is never
-touched. On failure the trap removes only the run directory and output
-directories created by this invocation; it never deletes the source tree.
+silently succeeds after dropping needed data. All staging (source archive
+`src-<commit>`, `host-src-<arch>`, `postmerge-amd64`, `caps-module-amd64`,
+`wine-*`, `bin/assemble-sfx`, the built template) lives in one private hidden
+per-run directory `work/.run.XXXXXX/` created by `mktemp -d`; it is kept on
+success as evidence and removed on failure. Stable outputs (`work/templates/`,
+`work/modules/<arch>/`, `work/bin/assemble-sfx`) are created new in the fresh
+work dir and published only after verification.
+
+**Fresh-work policy (work directory ownership).** The builder never reuses,
+replaces or deletes existing `--work` contents. `--work` must be absent or an
+existing empty, non-symlink directory; any existing entry (`templates`,
+`modules`, `bin`, `src-*`, `.run.*`, an old `.sfx-build-generated` marker or
+unknown data) is refused before any source fetch or build (`--work is not fresh`).
+Old markers from the 3909fb39 builder grant no reuse authorization, and
+marked/replaced directories or symlinks to external directories are not
+accepted. Use a new unique `--work` directory for each run; the builder does not
+remove old work dirs for you. This is a build-convenience policy, not a
+reduction of product scope.
+
+**Cleanup.** On failure (EXIT trap, plus INT/TERM traps that exit 130/143) the
+builder removes only this invocation's private run dir and the top-level output
+dirs it created (`templates`, `modules`, `bin`, only when they are real dirs,
+not symlinks); it never deletes the source tree or any pre-existing work
+content. SIGKILL cannot be trapped: it leaves the work dir for you to remove,
+and the next run still requires a fresh `--work`. The builder does not claim
+protection against a concurrent adversarial swap of the work dir between checks.
 
 ## 7. Rebuild steps
 
@@ -143,6 +157,7 @@ MYGOZIP_WINCOM_WORK=$PWD/tmp/volce-sfx-build-hardening/wincore \
   native/scripts/fetch-windows-core.sh
 
 # 3. build both unsigned full-manifest templates from an exact commit
+#    (use a new empty --work dir per run; existing work contents are refused)
 native/sfx/build-sfx-host.sh --arch both \
   --commit <exact-sha> \
   --work $PWD/tmp/volce-sfx-build-hardening/build \
@@ -161,7 +176,7 @@ Outputs (all under the private `--work` dir; never commit binaries):
 - `templates/templates.json` — entries with `engineBuildId`, `sha256`, `bytes`, `resources`, `origin`, `sourceCommit`, `manifestMode`, `capabilitiesSource`, `capabilitiesInputOrigin`, `capabilitiesExecutedOnTargetArch`, `capabilitiesRealWindowsVerified`, and the top-level `capabilitiesProvenance` note;
 - `templates/pe-host-*.json`, `templates/pe-worker-*.json`, `templates/describe-*.json`, `templates/notices-test-*.log`, `templates/caps-*.json`;
 - `modules/<arch>/engine-build.json` (full manifest) and `modules/<arch>/engine-worker.exe` + pinned Core/support/licenses;
-- `run.XXXXXX/host-src-<arch>/` — private host source copy with `assets/embed/` and `assets/notices/` replaced (the run dir also holds `postmerge-amd64/`, `caps-module-amd64/`, `wine-*`, `bin/assemble-sfx`, `out/`; kept on success as evidence).
+- `.run.XXXXXX/host-src-<arch>/` — private host source copy with `assets/embed/` and `assets/notices/` replaced (the hidden run dir also holds `src-<commit>/`, `postmerge-amd64/`, `caps-module-amd64/`, `wine-*`, `bin/assemble-sfx`, `out/`; kept on success as evidence).
 
 ## 8. Capability provenance labels
 
@@ -182,9 +197,12 @@ is added; the runtime/worker full-manifest gates are unchanged):
     `official-msix-x64`;
   - `capabilitiesExecutedOnTargetArch` = `false`, `capabilitiesRealWindowsVerified` = `false`.
 
-`templates.json`'s `capabilitiesProvenance` states the same rule. The runtime
-host compares live capabilities DeepEqual and fails closed; a formal arm64
-release still requires a target dump and a real-machine gate. The source-built
+`templates.json`'s `capabilitiesProvenance` states the same rule. The native
+worker compares the live capabilities it loaded against the full manifest's
+declared capabilities (DeepEqual, fails closed), and the `enginehost` host
+compares the worker Hello ack/completion capabilities against the build
+manifest capabilities (DeepEqual, fails closed); a formal arm64 release still
+requires a target dump and a real-machine gate. The source-built
 single-Core amd64 module reports 63 formats / 26 codecs / 17 hashers, not the
 full 82-format product capability set.
 
@@ -218,9 +236,9 @@ secrets into the source tree or work dir copy.
 
 ```sh
 # builder probes on tiny fixtures (labels, source copy inside/outside work,
-# same/alias rejection, shell-metachar paths, exclusions, failure cleanup that
-# only removes own created/generated subtrees, foreign-output refusal, notices,
-# docs, schema)
+# same/alias rejection, shell-metachar paths, exclusions, fresh-work policy and
+# the 191 counterexamples, failure/TERM cleanup of only this run's objects,
+# notices, docs, schema)
 native/sfx/test-build-sfx-host.sh
 
 # pure runtime/assets tests
@@ -251,7 +269,8 @@ payload, plus temp cleanup and source preservation.
 - **Real Windows unverified**: protected DACL, GUI, manual extraction and signing
   are not tested on a real Windows machine; Wine x64 is a simulation.
 - **ARM64 not executed**: arm64 templates are compile/static only; capabilities are
-  expected/unverified; runtime live DeepEqual fails closed.
+  expected/unverified; the worker's live DeepEqual check and the enginehost
+  Hello ack comparison fail closed.
 - **Unsigned templates**: signing and OS trust are external release gates.
 - **No source archive bundled**: corresponding-source package/offer is not part of
   the EXE or this repository's current release output; legal/operator review
@@ -267,4 +286,5 @@ payload, plus temp cleanup and source preservation.
 - `THIRD_PARTY_NOTICES.md`, `native/licenses/README.md`, `native/licenses/manifest.json` — component inventory and texts;
 - `native/windows/release-pin.json` — pinned Core/support/licenses;
 - `native/worker/manifest_source.json` — upstream tag/commit/patches/dependency;
-- `.scratch/mygozip-implementation/issues/190-sfx-build-provenance-source-copy.md` — this hardening ticket (ticket not committed).
+- `.scratch/mygozip-implementation/issues/190-sfx-build-provenance-source-copy.md` and
+  `197-sfx-workdir-ownership.md` — hardening tickets (tickets not committed).

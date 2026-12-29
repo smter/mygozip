@@ -4,14 +4,18 @@
 # No full template build, no network, no Wine, no user payload: this script
 # sources the builder's helper functions (MYGOZIP_SFX_BUILD_LIB_ONLY=1) and
 # checks labels, safe --source-tree copying (inside/outside work, same/alias,
-# shell-metachar paths, exclusions without source writes), notices/docs content,
-# failure cleanup, and the unchanged runtime/worker full-manifest schema.
+# shell-metachar paths, exclusions without source writes), fresh-work policy
+# (pre-existing/marked/replaced/symlinked work contents are refused, never
+# reused or deleted; 191 counterexamples), failure/INT/TERM cleanup that only
+# removes this run's objects, notices/docs content, and the unchanged
+# runtime/worker full-manifest schema.
 set -euo pipefail
 
 HERE=$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(CDPATH= cd -- "$HERE/../.." && pwd)
 
-BASE="$ROOT/tmp/volce-sfx-build-hardening/test-run"
+# All test scratch stays under the repository tmp/ (override for a private run).
+BASE="${MYGOZIP_SFX_TEST_BASE:-$ROOT/tmp/windows-sfx-runtime/test-build-sfx-host}"
 # Resolve the shared module cache BEFORE overriding HOME: `go env` in this repo
 # would otherwise auto-select/download the Go 1.27.3 toolchain into the private
 # HOME. The fixture tests only use the shared read-only cache.
@@ -62,7 +66,9 @@ make_fixture() {
     "$d/docs/legal" "$d/native/licenses/texts" "$d/native/windows/licenses" \
     "$d/tmp" "$d/.scratch" "$d/.git" "$d/node_modules" "$d/dist" "$d/.cache" \
     "$d/fixtures" "$d/sub/.git" "$d/src"
-  printf 'module fixture\n' > "$d/go.mod"
+  printf 'module fixture\n\ngo 1.26\n' > "$d/go.mod"
+  mkdir -p "$d/native/sfx/assemble-sfx"
+  printf 'package main\n\nfunc main() {}\n' > "$d/native/sfx/assemble-sfx/main.go"
   printf 'license\n' > "$d/LICENSE"
   printf 'notices\n' > "$d/THIRD_PARTY_NOTICES.md"
   printf 'sfx guide\n' > "$d/docs/legal/sfx-rebuilding.md"
@@ -101,6 +107,13 @@ snapshot() {
   else
     ( cd "$d" && find . -type f -exec shasum -a 256 {} + | LC_ALL=C sort )
   fi
+}
+
+# snapshot_meta records names, file type, mtime and size (does not follow
+# symlinks); used to prove refused work/external dirs are untouched.
+snapshot_meta() {
+  local d="$1"
+  ( cd "$d" && find . -exec stat -f '%N|%HT|%m|%z' {} + | LC_ALL=C sort )
 }
 
 echo '== source copy: work outside the source root =='
@@ -172,42 +185,134 @@ expect_fail 'copy fails when SFX guide is missing' bash -c 'copy_source_tree "$1
 check 'source unchanged after failed copy' test "$beforeM" = "$(snapshot "$FXM")"
 expect_fail 'CLI fails when source tree lacks cmd/mygozip-sfx' bash -c 'mkdir -p "$1/empty"; "$2" --arch amd64 --source-tree "$1/empty" --work "$3"' _ "$BASE" "$HERE/build-sfx-host.sh" "$BASE/cli-empty-work"
 
-echo '== failure cleanup removes only own created/generated subtrees =='
-CLW="$BASE/cleanup-work"
-mkdir -p "$CLW/templates" "$CLW/modules" "$CLW/bin" "$CLW/host-src-amd64" "$CLW/postmerge-amd64" "$CLW/caps-module-amd64" "$CLW/wine-amd64" "$CLW/src" "$CLW/.run.test/out"
-printf 'prior-output\n' > "$CLW/templates/old.txt"
-printf 'user-foreign-host-src\n' > "$CLW/host-src-amd64/keep.txt"
-printf 'user-foreign-postmerge\n' > "$CLW/postmerge-amd64/keep.txt"
-printf 'user-foreign-caps\n' > "$CLW/caps-module-amd64/keep.txt"
-printf 'user-foreign-wine\n' > "$CLW/wine-amd64/keep.txt"
-printf 'keep\n' > "$CLW/src/keep.txt"
-printf 'run-staging\n' > "$CLW/.run.test/out/partial.exe"
-printf 'templates\nmodules\nbin\n' > "$CLW/.sfx-build-generated"
-( WORK="$CLW"; RUN_DIR="$CLW/.run.test"; CREATED_DIRS=$'templates\nmodules\nbin\n'; trap cleanup_on_failure EXIT; false ) >/dev/null 2>&1 || true
-check 'cleanup removed own run dir' test ! -e "$CLW/.run.test"
-check 'cleanup removed created templates dir' test ! -e "$CLW/templates"
-check 'cleanup removed created modules dir' test ! -e "$CLW/modules"
-check 'cleanup removed created bin dir' test ! -e "$CLW/bin"
-check 'cleanup kept foreign host-src-amd64' test -f "$CLW/host-src-amd64/keep.txt"
-check 'cleanup kept foreign postmerge-amd64' test -f "$CLW/postmerge-amd64/keep.txt"
-check 'cleanup kept foreign caps-module-amd64' test -f "$CLW/caps-module-amd64/keep.txt"
-check 'cleanup kept foreign wine-amd64' test -f "$CLW/wine-amd64/keep.txt"
-check 'cleanup kept source tree' test -f "$CLW/src/keep.txt"
+echo '== fresh-work policy: helper checks =='
+FW0="$BASE/fresh-absent"
+if ( WORK="$FW0"; normalize_work; require_fresh_work ) >/dev/null 2>&1; then pass 'absent work accepted and created'; else fail 'absent work accepted and created'; fi
+check 'absent work dir created' test -d "$FW0"
+FW1="$BASE/fresh-empty"; mkdir -p "$FW1"
+if ( WORK="$FW1"; normalize_work; require_fresh_work ) >/dev/null 2>&1; then pass 'empty work accepted'; else fail 'empty work accepted'; fi
+FW2="$BASE/fresh-nonempty"; mkdir -p "$FW2/templates"; printf 'user\n' > "$FW2/templates/user.txt"
+if ( WORK="$FW2"; normalize_work; require_fresh_work ) >/dev/null 2>&1; then fail 'non-empty work refused'; else pass 'non-empty work refused'; fi
+check 'non-empty work content kept' test -f "$FW2/templates/user.txt"
+FW3="$BASE/fresh-link-target"; mkdir -p "$FW3"; ln -s "$FW3" "$BASE/fresh-link"
+if ( WORK="$BASE/fresh-link"; normalize_work; require_fresh_work ) >/dev/null 2>&1; then fail 'symlink work refused'; else pass 'symlink work refused'; fi
+printf 'x\n' > "$BASE/fresh-file"
+if ( WORK="$BASE/fresh-file"; normalize_work; require_fresh_work ) >/dev/null 2>&1; then fail 'file work refused'; else pass 'file work refused'; fi
+OUTSIDE="$ROOT/outside-tmp-work-probe"
+if ( WORK="$OUTSIDE"; normalize_work ) >/dev/null 2>&1; then fail 'work outside tmp refused'; else pass 'work outside tmp refused'; fi
+check 'outside-tmp work not created' test ! -e "$OUTSIDE"
 
-echo '== output dirs: refuse foreign, mark own, keep pre-existing marked =='
-OW="$BASE/output-work"
-mkdir -p "$OW/templates"
-printf 'user-file\n' > "$OW/templates/user.txt"
-if ( WORK="$OW"; GEN_MARK="$OW/.sfx-build-generated"; CREATED_DIRS=""; ensure_output_dir templates ) >/dev/null 2>&1; then fail 'foreign templates dir refused'; else pass 'foreign templates dir refused'; fi
-check 'foreign templates content kept' test -f "$OW/templates/user.txt"
-OW2="$BASE/output-work2"
-mkdir -p "$OW2"
-( WORK="$OW2"; GEN_MARK="$OW2/.sfx-build-generated"; CREATED_DIRS=""; ensure_output_dir templates; ensure_output_dir modules ) >/dev/null 2>&1 || true
-check 'new output dirs created' test -d "$OW2/templates" -a -d "$OW2/modules"
-check 'new output dirs marked' bash -c 'grep -qxF templates "$1/.sfx-build-generated" && grep -qxF modules "$1/.sfx-build-generated"' _ "$OW2"
-( WORK="$OW2"; GEN_MARK="$OW2/.sfx-build-generated"; CREATED_DIRS=""; ensure_output_dir templates ) >/dev/null 2>&1 && pass 'marked output dir accepted on re-run' || fail 'marked output dir accepted on re-run'
-if ( WORK="$OW2"; GEN_MARK="$OW2/.sfx-build-generated"; CREATED_DIRS=""; mkdir -p "$OW2/modules/amd64"; printf 'foreign\n' > "$OW2/modules/amd64/keep.txt"; ensure_output_dir modules/amd64 ) >/dev/null 2>&1; then fail 'foreign unmarked modules/amd64 refused'; else pass 'foreign unmarked modules/amd64 refused'; fi
-check 'foreign modules/amd64 content kept' test -f "$OW2/modules/amd64/keep.txt"
+echo '== 191 counterexamples: fresh-work refusal keeps existing/external data =='
+# (1) marked work/templates replaced by a foreign real dir with user data: old 390
+# accepted and wrote into it; new must refuse before any fetch/build.
+OW1="$BASE/old1-templates"; mkdir -p "$OW1/templates"
+printf 'user-file\n' > "$OW1/templates/user.txt"
+printf 'templates\nmodules\nbin\n' > "$OW1/.sfx-build-generated"
+snap1=$(snapshot "$OW1"); meta1=$(snapshot_meta "$OW1")
+if "$HERE/build-sfx-host.sh" --arch amd64 --source-tree "$FX" --work "$OW1" > "$BASE/old1.log" 2>&1; then fail 'replaced marked templates dir refused'; else pass 'replaced marked templates dir refused'; fi
+check 'replaced marked templates: content unchanged' test "$snap1" = "$(snapshot "$OW1")"
+check 'replaced marked templates: mtime/layout unchanged' test "$meta1" = "$(snapshot_meta "$OW1")"
+check 'replaced marked templates: user file kept' test -f "$OW1/templates/user.txt"
+check 'replaced marked templates: refusal says not fresh' grep -q 'not fresh' "$BASE/old1.log"
+check 'replaced marked templates: no run dir created' bash -c '! ls -d "$1"/.run.* >/dev/null 2>&1' _ "$OW1"
+# (2) marked templates/modules replaced by symlinks to external keep dirs: old 390
+# wrote external templates and rm -rf deleted external modules/amd64/keep.txt.
+OW2="$BASE/old2-symlink"; EXT2="$BASE/old2-external"
+mkdir -p "$OW2" "$EXT2/templates" "$EXT2/modules/amd64"
+printf 'external-templates\n' > "$EXT2/templates/keep.txt"
+printf 'external-module\n' > "$EXT2/modules/amd64/keep.txt"
+ln -s "$EXT2/templates" "$OW2/templates"
+ln -s "$EXT2/modules" "$OW2/modules"
+printf 'templates\nmodules\nmodules/amd64\n' > "$OW2/.sfx-build-generated"
+ext2_snap=$(snapshot "$EXT2"); ext2_meta=$(snapshot_meta "$EXT2")
+if "$HERE/build-sfx-host.sh" --arch amd64 --source-tree "$FX" --work "$OW2" > "$BASE/old2.log" 2>&1; then fail 'symlinked templates/modules refused'; else pass 'symlinked templates/modules refused'; fi
+check 'symlinked work: external content unchanged' test "$ext2_snap" = "$(snapshot "$EXT2")"
+check 'symlinked work: external mtime/layout unchanged' test "$ext2_meta" = "$(snapshot_meta "$EXT2")"
+check 'symlinked work: external keep.txt kept' test -f "$EXT2/modules/amd64/keep.txt"
+check 'symlinked work: symlink entries untouched' test -L "$OW2/templates" -a -L "$OW2/modules"
+check 'symlinked work: no run dir created' bash -c '! ls -d "$1"/.run.* >/dev/null 2>&1' _ "$OW2"
+# (3) foreign work/src-<commit>: old 390 unconditionally rm -rf'd it; new refuses.
+HEAD_SHA=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)
+check 'git HEAD available for src-<commit> probe' test -n "$HEAD_SHA"
+if [ -n "$HEAD_SHA" ]; then
+  OW3="$BASE/old3-src"; mkdir -p "$OW3/src-$HEAD_SHA"
+  printf 'foreign-src\n' > "$OW3/src-$HEAD_SHA/keep.txt"
+  snap3=$(snapshot_meta "$OW3")
+  if "$HERE/build-sfx-host.sh" --arch amd64 --commit "$HEAD_SHA" --work "$OW3" > "$BASE/old3.log" 2>&1; then fail 'foreign work/src-<commit> refused'; else pass 'foreign work/src-<commit> refused'; fi
+  check 'foreign work/src-<commit> kept' test -f "$OW3/src-$HEAD_SHA/keep.txt"
+  check 'foreign work/src-<commit> unchanged' test "$snap3" = "$(snapshot_meta "$OW3")"
+  check 'foreign work/src-<commit> refusal says not fresh' grep -q 'not fresh' "$BASE/old3.log"
+fi
+
+echo '== git-mode source lives in the private run dir (no work/src-<commit>) =='
+if [ -n "$HEAD_SHA" ]; then
+  RW="$BASE/resolve-run-work"; mkdir -p "$RW/.run.test"
+  if ( WORK="$RW"; RUN_DIR="$RW/.run.test"; COMMIT="$HEAD_SHA"; SOURCE_TREE=""; BUILT_AT=""; resolve_source ) > "$BASE/resolve-git.log" 2>&1; then pass 'git-mode resolve_source'; else fail 'git-mode resolve_source'; fi
+  check 'git-mode source extracted under .run.*' test -f "$RW/.run.test/src-$HEAD_SHA/go.mod"
+  check 'git-mode no work/src-<commit>' test ! -e "$RW/src-$HEAD_SHA"
+fi
+
+echo '== failure cleanup in a fresh work dir removes only this run objects =='
+WCF="$BASE/wincore-fixture"; mkdir -p "$WCF/source-built" "$WCF/official/x64" "$WCF/official/arm64"
+for f in source-built/NanaZip.Core.dll official/x64/NanaZip.Core.dll official/arm64/NanaZip.Core.dll; do printf 'dll\n' > "$WCF/$f"; done
+CLW="$BASE/cleanup-fresh"; mkdir -p "$CLW"
+SRC_BEFORE=$(snapshot "$FX"); SRC_META_BEFORE=$(snapshot_meta "$FX")
+if "$HERE/build-sfx-host.sh" --arch amd64 --source-tree "$FX" --work "$CLW" --core-root "$WCF" --prepared-tree "$BASE/no-such-prepared" --manifest-mode full > "$BASE/cleanup-fresh.log" 2>&1; then fail 'fresh work failure exits nonzero'; else pass 'fresh work failure exits nonzero'; fi
+check 'failure: run dir removed' bash -c '! ls -d "$1"/.run.* >/dev/null 2>&1' _ "$CLW"
+check 'failure: created templates removed' test ! -e "$CLW/templates"
+check 'failure: created modules removed' test ! -e "$CLW/modules"
+check 'failure: created bin removed' test ! -e "$CLW/bin"
+check 'failure: work left empty' bash -c '[ -z "$(ls -A "$1")" ]' _ "$CLW"
+check 'failure: source content unchanged' test "$SRC_BEFORE" = "$(snapshot "$FX")"
+check 'failure: source mtime/layout unchanged' test "$SRC_META_BEFORE" = "$(snapshot_meta "$FX")"
+
+echo '== TERM trap cleans only this run objects (SIGKILL residual is documented) =='
+TERMW="$BASE/term-work"; mkdir -p "$TERMW"
+SHIM="$BASE/slowbin"; mkdir -p "$SHIM"
+printf '#!/bin/sh\necho $$ > "%s/shim.pid"\ntrap "exit 143" TERM\nsleep 60 &\nwait\n' "$BASE" > "$SHIM/go"
+chmod +x "$SHIM/go"
+rm -f "$BASE/shim.pid"
+PATH="$SHIM:$PATH" "$HERE/build-sfx-host.sh" --arch amd64 --source-tree "$FX" --work "$TERMW" --core-root "$WCF" --prepared-tree "$BASE/no-such-prepared" --manifest-mode full > "$BASE/term.log" 2>&1 &
+TPID=$!
+for i in $(seq 1 200); do
+  if ls -d "$TERMW"/.run.* >/dev/null 2>&1 && [ -f "$BASE/shim.pid" ]; then break; fi
+  sleep 0.05
+done
+if ls -d "$TERMW"/.run.* >/dev/null 2>&1 && [ -f "$BASE/shim.pid" ]; then
+  kill -TERM "$TPID" 2>/dev/null || true
+  kill -TERM "$(cat "$BASE/shim.pid" 2>/dev/null)" 2>/dev/null || true
+  TRC=0; if wait "$TPID"; then TRC=0; else TRC=$?; fi
+  kill -KILL "$(cat "$BASE/shim.pid" 2>/dev/null)" 2>/dev/null || true
+  check 'TERM exits 143' test "$TRC" -eq 143
+  check 'TERM: run dir removed' bash -c '! ls -d "$1"/.run.* >/dev/null 2>&1' _ "$TERMW"
+  check 'TERM: created templates removed' test ! -e "$TERMW/templates"
+  check 'TERM: created modules removed' test ! -e "$TERMW/modules"
+  check 'TERM: created bin removed' test ! -e "$TERMW/bin"
+  check 'TERM: work left empty' bash -c '[ -z "$(ls -A "$1")" ]' _ "$TERMW"
+  check 'TERM: source unchanged' test "$SRC_BEFORE" = "$(snapshot "$FX")"
+else
+  fail 'TERM probe did not reach the run dir/shim'
+  kill -KILL "$TPID" 2>/dev/null || true
+  kill -KILL "$(cat "$BASE/shim.pid" 2>/dev/null)" 2>/dev/null || true
+  wait "$TPID" 2>/dev/null || true
+fi
+
+echo '== cleanup helper removes only listed created dirs, skips swapped symlinks =='
+CLW2="$BASE/cleanup-own"; mkdir -p "$CLW2/templates" "$CLW2/modules" "$CLW2/bin" "$CLW2/.run.test/out" "$CLW2/foreign-keep"
+printf 'x\n' > "$CLW2/foreign-keep/keep.txt"
+printf 'y\n' > "$CLW2/.run.test/out/partial.exe"
+( WORK="$CLW2"; RUN_DIR="$CLW2/.run.test"; CREATED_DIRS=$'templates\nmodules\nbin\n'; trap cleanup_on_failure EXIT; false ) >/dev/null 2>&1 || true
+check 'cleanup removed own run dir' test ! -e "$CLW2/.run.test"
+check 'cleanup removed created templates' test ! -e "$CLW2/templates"
+check 'cleanup removed created modules' test ! -e "$CLW2/modules"
+check 'cleanup removed created bin' test ! -e "$CLW2/bin"
+check 'cleanup kept unlisted foreign dir' test -f "$CLW2/foreign-keep/keep.txt"
+CLW3="$BASE/cleanup-symlink"; mkdir -p "$CLW3" "$BASE/cleanup-symlink-ext"
+ln -s "$BASE/cleanup-symlink-ext" "$CLW3/templates"
+printf 'keep\n' > "$BASE/cleanup-symlink-ext/keep.txt"
+( WORK="$CLW3"; RUN_DIR=""; CREATED_DIRS=$'templates\n'; trap cleanup_on_failure EXIT; false ) >/dev/null 2>&1 || true
+check 'cleanup skipped swapped symlink templates' test -L "$CLW3/templates"
+check 'cleanup kept external target content' test -f "$BASE/cleanup-symlink-ext/keep.txt"
 echo '== notices population (private host source copy) =='
 NH="$BASE/notices-host"
 mkdir -p "$NH/cmd/mygozip-sfx/assets/embed" "$NH/cmd/mygozip-sfx/assets/notices" "$NH/docs/legal" "$NH/native/licenses/texts" "$NH/native/windows/licenses"
@@ -256,6 +361,22 @@ for s in 'docs/legal/sfx-rebuilding.md' 'test-build-sfx-host.sh' 'SOURCE_INSTRUC
   has_text "README has: $s" "$README" "$s"
 done
 
+echo '== fresh-work docs and worker/host compare-responsibility wording =='
+for s in 'Fresh-work policy' 'is not fresh' '.run.XXXXXX' 'SIGKILL' 'INT/TERM' 'never reuses' 'symlinks to external'; do
+  has_text "SFX guide has fresh-work: $s" "$DOC" "$s"
+done
+for s in 'Fresh-work policy' 'is not fresh' '.run.XXXXXX' 'SIGKILL' 'INT/TERM' 'never reuses'; do
+  has_text "README has fresh-work: $s" "$README" "$s"
+done
+check 'guide removes old marker reuse wording' bash -c '! grep -q "builder-owned and may be replaced" "$1"' _ "$DOC"
+check 'README removes old marker reuse wording' bash -c '! grep -q "builder-owned and may be replaced" "$1"' _ "$README"
+check 'guide no longer says runtime host compares live capabilities' bash -c '! grep -q "runtime host compares live capabilities" "$1"' _ "$DOC"
+check 'guide states worker live DeepEqual responsibility' grep -q 'worker compares the live capabilities' "$DOC"
+check 'guide states enginehost Hello ack responsibility' grep -q 'enginehost' "$DOC"
+check 'README states worker live DeepEqual responsibility' grep -q 'worker compares the live capabilities' "$README"
+check 'README states enginehost Hello ack responsibility' grep -q 'enginehost' "$README"
+check 'guide no longer says runtime live DeepEqual' bash -c '! grep -q "runtime live DeepEqual" "$1"' _ "$DOC"
+
 echo '== runtime/worker full-manifest schema unchanged (read-only checks) =='
 check 'runtime strict decoder present' grep -q 'DisallowUnknownFields' "$ROOT/internal/sfxruntime/self.go"
 check 'runtime strict decoder covers capabilities too' bash -c '[ "$(grep -c "DisallowUnknownFields" "$1/internal/sfxruntime/self.go")" -ge 2 ]' _ "$ROOT"
@@ -267,6 +388,13 @@ check 'assembler still collects worker/core/support/licenses' grep -q 'RoleLicen
 check 'builder keeps notices out of engine-build artifacts' bash -c '! grep -q "notices" "$1/native/sfx/assemble-sfx/main.go" && ! grep -q "runtime/notices" "$1/native/sfx/build-sfx-host.sh"' _ "$ROOT"
 check 'builder label tokens present' grep -q 'source-built-amd64-live-dump-derived-expected-unverified' "$HERE/build-sfx-host.sh"
 check 'builder official-only label present' grep -q 'official-x64-live-dump-derived-expected-unverified' "$HERE/build-sfx-host.sh"
+check 'builder enforces fresh work' grep -q 'require_fresh_work' "$HERE/build-sfx-host.sh"
+check 'builder refuses non-fresh work' grep -q 'is not fresh' "$HERE/build-sfx-host.sh"
+check 'builder has no marker reuse' bash -c '! grep -q ".sfx-build-generated\|GEN_MARK\|ensure_output_dir" "$1"' _ "$HERE/build-sfx-host.sh"
+check 'builder has no unconditional src rm' bash -c '! grep -q "rm -rf -- \"\$SRC\"" "$1"' _ "$HERE/build-sfx-host.sh"
+check 'builder traps INT and TERM' bash -c 'grep -q "trap .exit 130. INT" "$1" && grep -q "trap .exit 143. TERM" "$1"' _ "$HERE/build-sfx-host.sh"
+check 'builder source archive goes under the run dir' grep -q 'SRC="\$RUN_DIR/src-\$COMMIT"' "$HERE/build-sfx-host.sh"
+check 'templates.json note names worker and enginehost responsibilities' bash -c 'grep -q "native worker compares" "$1" && grep -q "enginehost host compares" "$1" && ! grep -q "runtime host compares live capabilities" "$1"' _ "$HERE/build-sfx-host.sh"
 
 echo "RESULT: PASS=$PASS FAIL=$FAIL"
 if [ "$FAIL" -ne 0 ]; then exit 1; fi

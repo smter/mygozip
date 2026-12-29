@@ -39,8 +39,10 @@ and `cmd/mygozip-sfx`.
 - `test-build-sfx-host.sh` — tiny-fixture probes for the builder: capability
   provenance labels, safe `--source-tree` copying (inside/outside work,
   same/alias rejection, shell-metachar paths, exclusions without source writes),
-  failure cleanup, notices/docs content, and unchanged runtime/worker
-  full-manifest schema. It sources the builder with
+  fresh-work policy and the 191 counterexamples (marked/replaced dirs, symlinks
+  to external dirs, foreign `src-<commit>` are refused with data untouched),
+  failure and TERM cleanup of only this run's objects, notices/docs content, and
+  unchanged runtime/worker full-manifest schema. It sources the builder with
   `MYGOZIP_SFX_BUILD_LIB_ONLY=1` and needs no full build, Wine or network.
 - `docs/legal/sfx-rebuilding.md` — dedicated Windows SFX host rebuild guide
   (embedded in the notices tree as `SOURCE_INSTRUCTIONS.md`; the existing macOS
@@ -49,20 +51,26 @@ and `cmd/mygozip-sfx`.
 
 ## Build
 
+`--work` must be a **fresh** directory under `<repo>/tmp` (absent or empty, not
+a symlink) — the builder refuses pre-existing work contents and never reuses or
+deletes them, so use a new unique `--work` dir for every run (re-running with
+the same non-empty work dir fails with `--work is not fresh`).
+
 ```sh
 # amd64 full manifest (default). Needs the native worker full-manifest gate
 # (task-216) and the prepared source tree.
-native/sfx/build-sfx-host.sh --arch amd64 --work tmp/windows-sfx-runtime/build
+native/sfx/build-sfx-host.sh --arch amd64 --work tmp/windows-sfx-runtime/build-1
 
 # arm64 compile/static only (never executed here)
-native/sfx/build-sfx-host.sh --arch arm64 --work tmp/windows-sfx-runtime/build-arm64
+native/sfx/build-sfx-host.sh --arch arm64 --work tmp/windows-sfx-runtime/build-arm64-1
 
 # local/WIP tree without committing first (pure runtime tests only)
 native/sfx/build-sfx-host.sh --arch amd64 --source-tree tmp/windows-sfx-runtime/src-wip \
-  --work tmp/windows-sfx-runtime/build-wip
+  --work tmp/windows-sfx-runtime/build-wip-1
 ```
 
-Options: `--arch amd64|arm64|both`, `--work` (must be under `<repo>/tmp`),
+Options: `--arch amd64|arm64|both`, `--work` (fresh private dir under
+`<repo>/tmp`; existing entries refused, never deleted),
 `--commit SHA` (clean HEAD by default; `git archive`), `--source-tree DIR`
 (already-extracted source tree, label `local-tree`), `--amd64-origin`,
 `--core-root`, `--prepared-tree`, `--manifest-mode full|basic`, `--built-at`,
@@ -73,7 +81,7 @@ Wine 11.0, Python 3.14.3, 7zz 26.06 for fixtures).
 `--source-tree` safety rules: the source root may contain `--work`; the builder
 resolves both paths physically, rejects `--source-tree` and `--work` resolving to
 the same directory (including symlink aliases), and copies the source root into
-`work/run.XXXXXX/host-src-<arch>` while excluding the work directory, top-level
+`.run.XXXXXX/host-src-<arch>` while excluding the work directory, top-level
 `tmp`/`.scratch`/`.git`, generated/cache dirs (`node_modules`, `dist`, `.cache`),
 payload archives (`.7z`, `.zip`, `.rar`, `.tar`, `.gz`, `.xz`, `.bz2`, `.zst`,
 `.br`, `.lz4`, `.lz5`, `.liz`, `.cab`, `.msix*`, `.nupkg`, `.exe`, `.dll`) and
@@ -82,18 +90,32 @@ not copied. The source is only read (never modified), the copy never recurses
 into the work directory, and required build inputs are verified after copying
 (missing inputs fail; nothing silently succeeds). `--prepared-tree` and
 `--core-root` are explicit external inputs and are not copied into the host
-source copy. All staging (`host-src-<arch>`, `postmerge-amd64`,
-`caps-module-amd64`, `wine-*`, `bin/assemble-sfx`, the built template) lives in
-one private per-run directory `work/run.XXXXXX/` created by `mktemp -d`; it is
-kept on success as evidence and removed on failure. Stable outputs are published
-to `work/templates/`, `work/modules/<arch>/` and `work/bin/assemble-sfx`.
-`work/.sfx-build-generated` records the output directories this builder created:
-a pre-existing unmarked `templates`/`modules`/`bin` (or `modules/<arch>`) is
-refused, never deleted; a pre-existing marked output directory is builder-owned
-and may be replaced. Foreign content at `work/host-src*`, `work/postmerge*`,
-`work/caps-module*`, `work/wine-*` is never touched (staging is only under the
-per-run dir). On failure the trap removes only the run directory and output
-directories created by this invocation; it never deletes the source tree.
+source copy. All staging (source archive `src-<commit>`, `host-src-<arch>`,
+`postmerge-amd64`, `caps-module-amd64`, `wine-*`, `bin/assemble-sfx`, the built
+template) lives in one private hidden per-run directory `work/.run.XXXXXX/`
+created by `mktemp -d`; it is kept on success as evidence and removed on failure.
+Stable outputs (`work/templates/`, `work/modules/<arch>/`,
+`work/bin/assemble-sfx`) are created new in the fresh work dir and published
+only after verification.
+
+**Fresh-work policy (work directory ownership).** The builder never reuses,
+replaces or deletes existing `--work` contents. `--work` must be absent or an
+existing empty, non-symlink directory; any existing entry (`templates`,
+`modules`, `bin`, `src-*`, `.run.*`, an old `.sfx-build-generated` marker or
+unknown data) is refused before any source fetch or build (`--work is not
+fresh`). Old markers from the 3909fb39 builder grant no reuse authorization, and
+marked/replaced directories or symlinks to external directories are not
+accepted. Use a new unique `--work` directory for each run; the builder does not
+remove old work dirs for you. This is a build-convenience policy, not a
+reduction of product scope.
+
+**Cleanup.** On failure (EXIT trap, plus INT/TERM traps that exit 130/143) the
+builder removes only this invocation's private run dir and the top-level output
+dirs it created (`templates`, `modules`, `bin`, only when they are real dirs,
+not symlinks); it never deletes the source tree or any pre-existing work
+content. SIGKILL cannot be trapped: it leaves the work dir for you to remove,
+and the next run still requires a fresh `--work`. The builder does not claim
+protection against a concurrent adversarial swap of the work dir between checks.
 
 The builder:
 1. builds `assemble-sfx` from the exact source;
@@ -105,7 +127,7 @@ The builder:
    `engine-build.json` (the old writer is not modified);
 6. in `full` mode re-runs the amd64 worker against the merged manifest to prove
    it accepts the full document before building the host;
-7. copies the source to `run.XXXXXX/host-src-<arch>`, replaces
+7. copies the source to `.run.XXXXXX/host-src-<arch>`, replaces
    `cmd/mygozip-sfx/assets/embed` with the module directory and builds the host
    with `-ldflags "-s -w -H=windowsgui"` in the run dir, then publishes the
    verified template and module to `work/templates/` and `work/modules/<arch>/`;
@@ -159,10 +181,13 @@ unknown field is added to `engine-build.json`:
     `official-x64-live-dump-derived-expected-unverified` (input origin
     `official-msix-x64`).
   The token is recorded next to `caps-amd64.json` (`caps-amd64.source`) by the
-  producer of the dump, so the label always names the actual input. The runtime
-  compares live capabilities DeepEqual and fails closed, so a formal arm64
-  release still requires a target dump and a real-machine gate. Do not describe
-  arm64 capabilities as verified.
+  producer of the dump, so the label always names the actual input. The native
+  worker compares the live capabilities it loaded against the full manifest's
+  declared capabilities (DeepEqual, fails closed), and the `enginehost` host
+  compares the worker Hello ack/completion capabilities against the build
+  manifest capabilities (DeepEqual, fails closed); a formal arm64 release still
+  requires a target dump and a real-machine gate. Do not describe arm64
+  capabilities as verified.
 
 The current source-built single-Core amd64 module reports 63 formats / 26 codecs /
 17 hashers. That is not the full 82-format product capability set; SFX only needs

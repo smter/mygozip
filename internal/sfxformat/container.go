@@ -94,7 +94,11 @@ func copyRangeTo(w io.Writer, r io.ReaderAt, size int64, off, n uint64) error {
 	buf := make([]byte, 64<<10)
 	var copied uint64
 	for {
+		remaining := n - copied
 		nr, err := sr.Read(buf)
+		if nr < 0 || nr > len(buf) || uint64(nr) > remaining {
+			return fmt.Errorf("%w: copy read returned invalid count", ErrIO)
+		}
 		if nr > 0 {
 			if werr := writeAll(w, buf[:nr]); werr != nil {
 				return werr
@@ -155,7 +159,29 @@ func WriteContainer(w io.Writer, template io.ReaderAt, templateSize int64, paylo
 		return zero, err
 	}
 	var sig [6]byte
-	if _, err := io.ReadFull(payload, sig[:]); err != nil {
+	sigRead := 0
+	for sigRead < len(sig) {
+		n, rerr := payload.Read(sig[sigRead:])
+		if n < 0 || n > len(sig)-sigRead {
+			return zero, fmt.Errorf("%w: payload read returned invalid count", ErrIO)
+		}
+		if n > 0 {
+			sigRead += n
+		}
+		if sigRead == len(sig) {
+			break
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return zero, fmt.Errorf("%w: can not read 7z payload signature", ErrIO)
+		}
+		if n == 0 {
+			return zero, fmt.Errorf("%w: payload made no progress", ErrIO)
+		}
+	}
+	if sigRead != len(sig) {
 		return zero, fmt.Errorf("%w: can not read 7z payload signature", ErrIO)
 	}
 	if !bytes.Equal(sig[:], sevenZipSignature) {
@@ -180,6 +206,9 @@ func WriteContainer(w io.Writer, template io.ReaderAt, templateSize int64, paylo
 	buf := make([]byte, 64<<10)
 	for {
 		n, rerr := payload.Read(buf)
+		if n < 0 || n > len(buf) {
+			return zero, fmt.Errorf("%w: payload read returned invalid count", ErrIO)
+		}
 		if n > 0 {
 			if uint64(n) > maxPayload-payloadLen {
 				return zero, fmt.Errorf("%w: payload makes the container too large", ErrLimit)

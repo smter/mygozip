@@ -18,9 +18,10 @@ permissions:
 
 jobs:
   macos-arm64:
-    # GitHub-hosted Apple Silicon (arm64) runner; ci-package-macos.sh requires
-    # a darwin-arm64 host.
-    runs-on: macos-15
+    # macos-latest is the GitHub-hosted macOS 26 Arm64 runner (runner-images
+    # README); macos-15 queued without starting for the release run.
+    # ci-package-macos.sh still rejects any host that is not darwin-arm64.
+    runs-on: macos-latest
     permissions:
       contents: read
     steps:

@@ -33,6 +33,19 @@ var (
 	buildType  = "development"
 )
 
+// Platform integration identity injected by release packaging with
+// -ldflags "-X main.appGroup=... -X main.teamID=... -X main.msixIdentity=...
+// -X main.msixPublisher=... -X main.msixVersion=...". Empty values are missing
+// prerequisites: macOS still constructs its real adapter (blocked), Windows
+// cannot construct it and falls back to the fail-closed unavailable wrapper.
+var (
+	appGroup      = ""
+	teamID        = ""
+	msixIdentity  = ""
+	msixPublisher = ""
+	msixVersion   = ""
+)
+
 // verifiedGates are the stage gates this composition root turns on. Reading,
 // safe extraction and creation on the verified main profile, the app/UI command
 // path, the system share sheet, the filesystem operations (create folder/file,
@@ -59,28 +72,8 @@ func verifiedGates() archive.StageGates {
 }
 
 func main() {
-	// The private override must be in place before MyGo loads window state,
-	// writes a crash log or publishes automation discovery. With the variable
-	// unset this changes nothing; with an invalid value the app fails here
-	// instead of touching the user's real directories.
-	if _, err := configureUserData(os.LookupEnv, os.Setenv, mygo.App.SetPath); err != nil {
-		log.Printf("mygozip: %v", err)
-		os.Exit(2)
-	}
-	var cleanup func()
-	mygo.App.WhenReady(func() {
-		c, err := startApp()
-		if err != nil {
-			showStartupError(err)
-			return
-		}
-		cleanup = c
-	})
-	if err := mygo.App.Run(); err != nil {
-		log.Printf("mygozip: %v", err)
-	}
-	if cleanup != nil {
-		cleanup()
+	if code := runMain(os.Args[1:], mainRuntime{}); code != 0 {
+		os.Exit(code)
 	}
 }
 
@@ -114,7 +107,7 @@ func configureUserData(lookup func(string) (string, bool), setenv func(string, s
 // startApp wires the real engine, settings, application service and native UI,
 // then opens the one main window. It returns the cleanup that stops the
 // controller, service and engine after the event loop ends.
-func startApp() (func(), error) {
+func startApp(start appStart) (func(), error) {
 	plat, display, err := hostPlatform()
 	if err != nil {
 		return nil, err
@@ -131,6 +124,14 @@ func startApp() (func(), error) {
 	}
 	if err := os.MkdirAll(userData, 0o700); err != nil {
 		return nil, fmt.Errorf("the user data folder cannot be created: %w", err)
+	}
+	// Platform integration is always attempted. A missing bundle or build
+	// identity never stops the application: the UI receives a fail-closed
+	// unavailable adapter and shows it as unavailable/unconfigured.
+	integrationFacade, err := newIntegrationForStartup(start.platform, productionAdapterConfig(start.platform), userData, appVersion)
+	if err != nil {
+		log.Printf("mygozip: platform integration is unavailable")
+		integrationFacade = nil
 	}
 	store, err := settings.Open(filepath.Join(userData, "settings.json"))
 	if err != nil {
@@ -171,7 +172,8 @@ func startApp() (func(), error) {
 		Platform:     display,
 		OS:           runtime.GOOS,
 		Arch:         runtime.GOARCH,
-		InitialPaths: launchPaths(),
+		InitialPaths: start.initialPaths,
+		Integration:  integrationFacade,
 	})
 	if err != nil {
 		_ = svc.Close()
@@ -204,10 +206,13 @@ func startApp() (func(), error) {
 			ctrl.PromptQuit()
 		}
 	})
-	mygo.App.OnOpenFiles(func(paths []string) {
-		ctrl.HandleOpenFiles(paths)
-	})
+	if start.events != nil {
+		start.events.attach(ctrl)
+	}
 	cleanup := func() {
+		if start.events != nil {
+			start.events.close()
+		}
 		ctrl.Close()
 		_ = svc.Close()
 		_ = eng.Close()
@@ -297,20 +302,6 @@ func workerExecutable(path string) error {
 		return fmt.Errorf("%s is not executable", path)
 	}
 	return nil
-}
-
-// launchPaths are the filesystem paths passed on the command line, such as a
-// development run with an archive argument.
-func launchPaths() []string {
-	args := os.Args[1:]
-	paths := make([]string, 0, len(args))
-	for _, a := range args {
-		if a == "" || strings.HasPrefix(a, "-") {
-			continue
-		}
-		paths = append(paths, a)
-	}
-	return paths
 }
 
 // showStartupError opens a small honest window when the engine or data folder

@@ -18,17 +18,27 @@
 #   --work contents. --work must be absent or an existing empty, non-symlink
 #   directory; any existing entry (templates/modules/bin, src-*, run dirs,
 #   markers or unknown data) is refused before any source fetch or build. Use
-#   a new unique --work directory for each run. All staging (source archive,
-#   host-src, postmerge, caps-module, wine prefixes, assemble-sfx, template)
-#   lives in one private hidden per-run dir work/.run.XXXXXX/ created by
-#   mktemp -d; stable outputs (templates/, modules/<arch>/, bin/assemble-sfx)
-#   are created new in the fresh work dir and published only after verification.
-#   On failure (including INT/TERM) the trap removes only this invocation's run
-#   dir and the output dirs it created; it never deletes the source tree or any
-#   pre-existing work content. SIGKILL cannot be trapped: the leftover work dir
-#   must be removed by the user and the next run needs a fresh --work.
-#   Concurrent adversarial replacement of the work dir is out of scope and is
-#   not claimed to be protected against.
+#   a new unique --work directory for each run. All build outputs and staging
+#   (source archive, host-src, postmerge, caps-module, wine prefixes,
+#   assemble-sfx, template, templates.json, logs) are written inside one
+#   private hidden per-run dir work/.run.XXXXXX/ created by mktemp -d. The
+#   stable outputs (templates/, modules/<arch>/, bin/assemble-sfx) are created
+#   at the end by native/sfx/publish-sfx.py, which opens --work and the run dir
+#   with O_DIRECTORY|O_NOFOLLOW, verifies their recorded dev:ino identity,
+#   requires templates/modules/bin to be absent (any pre-existing entry is
+#   refused and left untouched), and creates dirs/files relative to the work
+#   dirfd with O_NOFOLLOW / O_CREAT|O_EXCL (no overwrite). It journals every
+#   created object (dev:ino) in the run dir. On failure (including INT/TERM)
+#   cleanup removes only journaled regular files whose on-disk identity still
+#   matches and rmdirs journaled directories only when empty; it never
+#   recurses, never deletes unknown/planted/replaced entries, and keeps the
+#   private run dir as a residual diagnostic (not auto-deleted; remove it
+#   yourself; the next run needs a fresh --work). SIGKILL cannot be trapped and
+#   leaves the same residual plus the incremental journal. This is not a
+#   sandbox and does not claim universal same-UID race immunity for build-phase
+#   writes inside the private run dir; every testable prepublish plant of the
+#   publish parents or targets fails closed with zero writes/deletes outside
+#   the work/run dirs.
 # - Templates are unsigned, overlay-free, GUI-subsystem PE32+ files. Signing
 #   the final assembled EXE is a separate release gate.
 # - --manifest-mode full writes the host-Hello fields (capabilities/source/
@@ -56,7 +66,8 @@ CAPS_MODULE=""
 CUR_TEMPLATE=""
 CAPS_AMD64_SOURCE=""
 RUN_DIR=""
-CREATED_DIRS=""
+WORK_ID=""
+RUN_ID=""
 
 usage() {
   cat <<'EOF'
@@ -172,6 +183,18 @@ require_fresh_work() {
   if [ -n "$entries" ]; then
     die "--work is not fresh: $WORK already contains entries (existing output or unknown data is never reused or deleted); pass a new empty --work directory"
   fi
+}
+
+# file_id prints the DEV:INO identity of an existing non-symlink directory.
+# The publish helper compares it before creating or removing anything.
+file_id() {
+  python3 - "$1" <<'PY'
+import os, stat, sys
+st = os.lstat(sys.argv[1])
+if not stat.S_ISDIR(st.st_mode):
+    raise SystemExit('not a non-symlink directory: %s' % sys.argv[1])
+print('%d:%d' % (st.st_dev, st.st_ino))
+PY
 }
 
 stage_core_root() {
@@ -541,25 +564,24 @@ print(json.dumps(doc, indent=2))
 PY
 }
 
-# cleanup_on_failure removes only objects created by this invocation: its
-# private run directory (source archive, host-src/postmerge/caps-module/wine
-# prefixes, helper build, template) and the top-level output directories this
-# invocation created in the fresh --work dir (templates/modules/bin, recorded
-# in CREATED_DIRS). The source tree and any pre-existing work content are never
-# deleted: pre-existing work content is refused before the run starts, and a
-# path that has been swapped for a symlink is skipped rather than followed.
-# SIGKILL cannot be trapped: it leaves the work dir for the user to remove, and
-# the next run still requires a fresh --work.
+# cleanup_on_failure removes only identity-matched objects this invocation
+# published, using the dirfd-based publish helper and its journal (dev:ino per
+# created file/dir). It never recursively deletes a directory, never deletes
+# unknown/planted/replaced entries, and keeps the private run dir as a residual
+# diagnostic (not auto-deleted; remove it yourself). The next run still needs a
+# fresh --work. SIGKILL cannot be trapped and leaves the same residual; the
+# journal is written incrementally so a partial publish can be inspected and
+# cleaned manually with native/sfx/publish-sfx.py cleanup.
 cleanup_on_failure() {
   local rc=$?
   if [ "$rc" -ne 0 ]; then
-    if [ -n "${RUN_DIR:-}" ] && [ -d "$RUN_DIR" ] && [ ! -L "$RUN_DIR" ]; then rm -rf -- "$RUN_DIR" 2>/dev/null || true; fi
-    if [ -n "${CREATED_DIRS:-}" ]; then
-      while IFS= read -r rel; do
-        [ -n "$rel" ] || continue
-        case "$rel" in templates|modules|bin) ;; *) continue ;; esac
-        if [ -d "$WORK/$rel" ] && [ ! -L "$WORK/$rel" ]; then rm -rf -- "$WORK/$rel" 2>/dev/null || true; fi
-      done <<< "$CREATED_DIRS"
+    if [ -n "${WORK:-}" ] && [ -n "${WORK_ID:-}" ] && [ -n "${RUN_DIR:-}" ] && [ -n "${RUN_ID:-}" ]; then
+      if [ -f "$HERE/publish-sfx.py" ]; then
+        python3 "$HERE/publish-sfx.py" cleanup \
+          --work "$WORK" --work-id "$WORK_ID" \
+          --run "$RUN_DIR" --run-id "$RUN_ID" >&2 || true
+      fi
+      echo "build-sfx-host: cleanup removed only identity-matched published files; private run dir kept as residual diagnostic (not auto-deleted): $RUN_DIR" >&2
     fi
   fi
   exit "$rc"
@@ -650,8 +672,8 @@ PY
   ( cd "$HOST" && GOWORK=off go test ./cmd/mygozip-sfx/assets ) > "$OUT/notices-test-$arch.log" 2>&1 || { echo "build-sfx-host: embedded notices test failed" >&2; cat "$OUT/notices-test-$arch.log" >&2; exit 2; }
 
   echo "== building SFX host template ($arch) =="
-  mkdir -p "$RUN_DIR/out"
-  CUR_TEMPLATE="$RUN_DIR/out/mygozip-sfx-$arch.exe"
+  mkdir -p "$OUT"
+  CUR_TEMPLATE="$OUT/mygozip-sfx-$arch.exe"
   ( cd "$HOST" && GOWORK=off CGO_ENABLED=0 GOOS=windows GOARCH="$arch" go build -trimpath -buildvcs=false -ldflags "-s -w -H=windowsgui" -o "$CUR_TEMPLATE" ./cmd/mygozip-sfx )
   python3 "$HERE/pe_check.py" --expect-arch "$arch" --expect-subsystem 2 --no-overlay --no-cert --no-nanazip-import "$CUR_TEMPLATE" > "$OUT/pe-host-$arch.json"
   # The host must embed the exact module metadata (not the source placeholder),
@@ -675,17 +697,8 @@ if 'MyGoZip 源码重建、替换与对应源码说明'.encode('utf-8') not in d
 if b'notices placeholder' in data:
     raise SystemExit('host template still embeds the notices placeholder')
 PY
-  # Publish the verified template and module. --work was verified fresh at the
-  # start, so these paths are created by this invocation; refuse to replace
-  # anything that unexpectedly exists (no overwrite, no rm of existing paths).
-  if [ -e "$OUT/mygozip-sfx-$arch.exe" ] || [ -L "$OUT/mygozip-sfx-$arch.exe" ]; then
-    die "refusing to replace existing $OUT/mygozip-sfx-$arch.exe"
-  fi
-  cp -- "$CUR_TEMPLATE" "$OUT/mygozip-sfx-$arch.exe"
-  if [ -e "$WORK/modules/$arch" ] || [ -L "$WORK/modules/$arch" ]; then
-    die "refusing to replace existing $WORK/modules/$arch"
-  fi
-  cp -R -- "$MOD" "$WORK/modules/$arch"
+  # Outputs stay in the private run dir; the stable work outputs are published
+  # once at the end by native/sfx/publish-sfx.py (dirfd/noFollow/O_EXCL).
   CUR_TEMPLATE=""
   "$RUN_DIR/bin/assemble-sfx" --describe --module "$MOD" --arch "$arch" > "$OUT/describe-$arch.json"
 
@@ -720,13 +733,13 @@ main() {
   trap 'exit 143' TERM
   normalize_work
   require_fresh_work
+  WORK_ID=$(file_id "$WORK") || die "can't record work dir identity: $WORK"
   RUN_DIR=$(mktemp -d "$WORK/.run.XXXXXX") || die "can't create a private run directory under $WORK"
-  OUT="$WORK/templates"
-  mkdir -p "$OUT" "$WORK/modules" "$WORK/bin"
-  CREATED_DIRS=$'templates\nmodules\nbin\n'
+  RUN_ID=$(file_id "$RUN_DIR") || die "can't record run dir identity: $RUN_DIR"
+  OUT="$RUN_DIR/out"
+  mkdir -p "$OUT" "$RUN_DIR/modules" "$RUN_DIR/bin"
   resolve_source
   stage_core_root
-  mkdir -p "$RUN_DIR/bin" "$RUN_DIR/modules"
 
   echo "== building assemble-sfx helper from the exact source =="
   ( cd "$SRC" && GOWORK=off go build -trimpath -buildvcs=false -o "$RUN_DIR/bin/assemble-sfx" ./native/sfx/assemble-sfx )
@@ -760,11 +773,11 @@ PY
     build_arch "$arch"
   done
   write_templates_json
-  if [ -e "$WORK/bin/assemble-sfx" ] || [ -L "$WORK/bin/assemble-sfx" ]; then
-    die "refusing to replace existing $WORK/bin/assemble-sfx"
-  fi
-  cp -- "$RUN_DIR/bin/assemble-sfx" "$WORK/bin/assemble-sfx"
-  echo "templates written under $OUT (private tmp; never commit binaries); run dir $RUN_DIR kept as evidence"
+  python3 "$HERE/publish-sfx.py" publish \
+    --work "$WORK" --work-id "$WORK_ID" \
+    --run "$RUN_DIR" --run-id "$RUN_ID" \
+    --archs "$ARCHS"
+  echo "templates published under $WORK/templates (private tmp; never commit binaries); run dir $RUN_DIR kept as evidence"
 
 }
 

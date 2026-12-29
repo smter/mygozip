@@ -28,6 +28,15 @@ and `cmd/mygozip-sfx`.
 ## Layout
 
 - `build-sfx-host.sh` — reproducible template builder (private tmp source copy).
+- `publish-sfx.py` — dirfd-based publish/cleanup helper for the builder: opens
+  `--work` and the private run dir with `O_DIRECTORY|O_NOFOLLOW`, verifies their
+  recorded `dev:ino` identity, requires `templates`/`modules`/`bin` to be absent
+  (any pre-existing entry is refused and left untouched), creates dirs/files
+  relative to the work dirfd with `O_NOFOLLOW`/`O_CREAT|O_EXCL` (no overwrite),
+  and journals every created object (`dev:ino`) in the run dir. Its `cleanup`
+  mode removes only journaled regular files whose identity still matches and
+  rmdirs journaled directories only when empty; it never recurses and never
+  deletes unknown/replaced entries.
 - `pe_check.py` — PE32+ template checks (arch, subsystem, overlay, certificate
   table, imports).
 - `assemble-sfx/` — assembles one unsigned SFX file from a template, a 7z payload
@@ -41,7 +50,9 @@ and `cmd/mygozip-sfx`.
   same/alias rejection, shell-metachar paths, exclusions without source writes),
   fresh-work policy and the 191 counterexamples (marked/replaced dirs, symlinks
   to external dirs, foreign `src-<commit>` are refused with data untouched),
-  failure and TERM cleanup of only this run's objects, notices/docs content, and
+  `publish-sfx.py` dirfd publish/cleanup (planted publish parents/targets
+  refused with external data untouched; unknown/replaced entries kept; residual
+  run dir kept), failure/INT/TERM residual semantics, notices/docs content, and
   unchanged runtime/worker full-manifest schema. It sources the builder with
   `MYGOZIP_SFX_BUILD_LIB_ONLY=1` and needs no full build, Wine or network.
 - `docs/legal/sfx-rebuilding.md` — dedicated Windows SFX host rebuild guide
@@ -90,13 +101,27 @@ not copied. The source is only read (never modified), the copy never recurses
 into the work directory, and required build inputs are verified after copying
 (missing inputs fail; nothing silently succeeds). `--prepared-tree` and
 `--core-root` are explicit external inputs and are not copied into the host
-source copy. All staging (source archive `src-<commit>`, `host-src-<arch>`,
-`postmerge-amd64`, `caps-module-amd64`, `wine-*`, `bin/assemble-sfx`, the built
-template) lives in one private hidden per-run directory `work/.run.XXXXXX/`
-created by `mktemp -d`; it is kept on success as evidence and removed on failure.
-Stable outputs (`work/templates/`, `work/modules/<arch>/`,
-`work/bin/assemble-sfx`) are created new in the fresh work dir and published
-only after verification.
+source copy. All build outputs and staging (source archive `src-<commit>`,
+`host-src-<arch>`, `postmerge-amd64`, `caps-module-amd64`, `wine-*`,
+`bin/assemble-sfx`, the built template, `templates.json` and logs) live in one
+private hidden per-run directory `work/.run.XXXXXX/` created by `mktemp -d`;
+the run dir is kept on success as evidence and on failure as a residual
+diagnostic (not auto-deleted). During the build nothing is written to
+`work/templates`, `work/modules` or `work/bin`.
+
+**Publish phase (dirfd/identity).** After all verification, `publish-sfx.py
+publish` opens `--work` and the run dir with `O_DIRECTORY|O_NOFOLLOW` and
+verifies their recorded `dev:ino` identity. The publish parents `templates`,
+`modules` and `bin` must be absent; any pre-existing entry (symlink, file or
+directory) is refused and left untouched (`work/templates already exists`).
+Directories and files are created relative to the work dirfd with `O_NOFOLLOW`
+and `O_CREAT|O_EXCL` (never overwritten), and each created object's `dev:ino`
+is journaled in `run/publish-journal.jsonl`. On any conflict the helper rolls
+back only its own identity-matched creations; planted/unknown entries are kept.
+Every testable prepublish plant of the publish parents or targets therefore
+fails closed with zero writes or deletes outside the work/run dirs. This is
+not a sandbox and does not claim universal same-UID race immunity for
+build-phase writes inside the private run dir.
 
 **Fresh-work policy (work directory ownership).** The builder never reuses,
 replaces or deletes existing `--work` contents. `--work` must be absent or an
@@ -109,13 +134,21 @@ accepted. Use a new unique `--work` directory for each run; the builder does not
 remove old work dirs for you. This is a build-convenience policy, not a
 reduction of product scope.
 
-**Cleanup.** On failure (EXIT trap, plus INT/TERM traps that exit 130/143) the
-builder removes only this invocation's private run dir and the top-level output
-dirs it created (`templates`, `modules`, `bin`, only when they are real dirs,
-not symlinks); it never deletes the source tree or any pre-existing work
-content. SIGKILL cannot be trapped: it leaves the work dir for you to remove,
-and the next run still requires a fresh `--work`. The builder does not claim
-protection against a concurrent adversarial swap of the work dir between checks.
+**Cleanup (journal/identity, residual run dir).** On failure (EXIT trap, plus
+INT/TERM traps that exit 130/143) the builder calls `publish-sfx.py cleanup`,
+which verifies the work/run identity, reads the publish journal and removes
+only journaled regular files whose on-disk identity (`dev:ino`) still matches;
+it rmdirs journaled directories only when they are empty. It never recurses,
+never `rm -rf`s a directory, and never deletes unknown, planted or replaced
+entries (those are kept and reported as kept/residual). The private
+`.run.XXXXXX/` directory is kept on failure as a residual diagnostic (not
+auto-deleted): the build outputs inside it are not itemized, so they are not
+deleted; remove the residual yourself and use a fresh `--work` for the next
+run. SIGKILL cannot be trapped and leaves the same residual plus the
+incrementally written journal; a partial publish can be inspected/cleaned
+manually with `publish-sfx.py cleanup`. The builder does not claim universal
+same-UID race immunity or sandbox isolation during build-phase writes inside
+the private run dir.
 
 The builder:
 1. builds `assemble-sfx` from the exact source;
@@ -129,10 +162,13 @@ The builder:
    it accepts the full document before building the host;
 7. copies the source to `.run.XXXXXX/host-src-<arch>`, replaces
    `cmd/mygozip-sfx/assets/embed` with the module directory and builds the host
-   with `-ldflags "-s -w -H=windowsgui"` in the run dir, then publishes the
-   verified template and module to `work/templates/` and `work/modules/<arch>/`;
+   with `-ldflags "-s -w -H=windowsgui"` into `.run.XXXXXX/out/`;
 8. checks the PE (expected machine, subsystem 2, no overlay, no certificate table,
-   no NanaZip imports) and writes `templates/templates.json`.
+   no NanaZip imports) and writes `.run.XXXXXX/out/templates.json`;
+9. publishes `.run.XXXXXX/out/*` to `work/templates/`, each `.run.XXXXXX/modules/<arch>/`
+   tree to `work/modules/<arch>/` and `.run.XXXXXX/bin/assemble-sfx` to
+   `work/bin/assemble-sfx` through `publish-sfx.py` (dirfd, `O_NOFOLLOW`,
+   `O_EXCL`, identity journal).
 
 Templates must be unsigned, overlay-free, GUI-subsystem PE32+ files. Signing the
 final assembled EXE is a release gate; template-before-sign + append is forbidden.
@@ -271,7 +307,10 @@ operator/legal review remains a release gate.
 ## Tests
 
 ```sh
-# builder probes on tiny fixtures (no full build, no Wine, no network)
+# builder probes on tiny fixtures (no full build, no Wine, no network):
+# labels, source copy, fresh-work, 191 counterexamples, publish-sfx.py
+# dirfd publish/cleanup (planted parents/targets refused, unknown kept),
+# failure/TERM residual run dir, notices/docs, schema
 native/sfx/test-build-sfx-host.sh
 
 # pure runtime + unit tests (macOS/Linux)
@@ -324,5 +363,13 @@ payload error with temp cleanup and source preservation.
   arbitrary DLL or edit the pin; see `docs/legal/sfx-rebuilding.md`.
 - The protected-DACL gate cannot be confirmed under Wine and is INCONCLUSIVE
   there; it must be re-verified on a real Windows machine.
+- Publish/cleanup hardening is not a sandbox: publish uses dirfd
+  `O_NOFOLLOW`/`O_EXCL` plus recorded `dev:ino` identity so testable prepublish
+  plants of `templates`/`modules`/`bin` or a publish target fail closed with zero
+  external writes/deletes; build-phase writes inside the private run dir do not
+  claim universal same-UID race immunity. Failure/INT/TERM/SIGKILL keep the
+  `.run.XXXXXX` residual diagnostic (not auto-deleted; remove it yourself; next
+  run needs a fresh `--work`); cleanup removes only identity-matched journaled
+  files and empty journaled dirs, never recursive unknown content.
 - `cmd/mygozip-sfx` depends on the A3 `enginehost.OpenSfxEngine` bridge; until
   that bridge is committed, templates built here are local candidates only.

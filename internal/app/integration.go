@@ -17,6 +17,12 @@ import (
 // includes a path, token, or secret.
 var ErrIntegrationUnsupported = errors.New("app: platform integration operation is not supported")
 
+// integrationOwnershipLogName is the core integration ownership log file name
+// (stateFileName in internal/integration/state.go). The facade uses it only to
+// bind a macOS registration cleanup plan to the configured StateDir; it never
+// reads or writes the log itself.
+const integrationOwnershipLogName = "integration-state.json"
+
 // IntegrationOptions configures the platform-integration facade. StateDir is
 // the caller's explicit absolute private state directory shared with the core
 // Manager; it is never defaulted from the app support directory or the home
@@ -170,6 +176,9 @@ func (i *Integration) RemoveOwnedRegistration(ctx context.Context, plan Registra
 	if confirm.PlanDigest == "" || plan.Digest == "" || confirm.PlanDigest != plan.Digest {
 		return RegistrationCleanupResult{}, integration.ErrConfirmationMismatch
 	}
+	if i.stateDir == "" || !filepath.IsAbs(i.stateDir) || plan.OwnershipLogPath != integrationOwnershipLogPath(i.stateDir) {
+		return RegistrationCleanupResult{}, fmt.Errorf("%w: registration cleanup plan is not bound to the configured state directory", integration.ErrStalePlan)
+	}
 	result, err := i.cleaner.RemoveOwnedRegistration(ctx, cloneRegistrationCleanupPlan(plan), confirm)
 	return cloneRegistrationCleanupResult(result), err
 }
@@ -187,6 +196,10 @@ func integrationContext(ctx context.Context) context.Context {
 		return context.Background()
 	}
 	return ctx
+}
+
+func integrationOwnershipLogPath(stateDir string) string {
+	return filepath.Join(stateDir, integrationOwnershipLogName)
 }
 
 func cloneIntegrationPlan(in integration.Plan) integration.Plan {

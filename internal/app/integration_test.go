@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"testing"
 
 	"mygozip/internal/integration"
+	"mygozip/internal/integrationmac"
 )
 
 // The tests in this file use only in-memory fake adapters and a private
@@ -1762,5 +1764,544 @@ func TestIntegrationCloneHelpersPreserveStrictValueSemantics(t *testing.T) {
 	regResultClone.Warnings[0] = "warning2"
 	if regResult.Steps[0].Step.Target != "target" || regResult.Warnings[0] != "warning" {
 		t.Fatal("registration result clone aliased slices")
+	}
+}
+
+func (c *integrationCleanerFake) removeCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.removeCalls
+}
+
+func TestIntegrationOwnershipLogNameMatchesCoreFile(t *testing.T) {
+	ctx := context.Background()
+	fake := newIntegrationFake("foo")
+	stateDir := filepath.Join(t.TempDir(), "state")
+	it := integrationFakeNewFacade(t, fake, stateDir)
+	plan, err := it.Plan(ctx, integration.Desired{OpenWith: true})
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if _, err := it.Apply(ctx, plan, integrationFakeConfirm(plan)); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if integrationOwnershipLogName != "integration-state.json" {
+		t.Fatalf("ownership log name = %q, want the core fixed name", integrationOwnershipLogName)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "integration-state.json")); err != nil {
+		t.Fatalf("core state file is not at the literal expected path: %v", err)
+	}
+	if _, err := os.Stat(integrationOwnershipLogPath(stateDir)); err != nil {
+		t.Fatalf("facade ownership log path does not match the core file: %v", err)
+	}
+}
+
+func TestIntegrationRegistrationPlanBindingRejectsOtherRootAndAliases(t *testing.T) {
+	ctx := context.Background()
+	fake := newIntegrationFake("foo")
+	cleaner := newIntegrationCleanerFake(fake)
+	stateDirA := filepath.Join(t.TempDir(), "state-a")
+	stateDirB := filepath.Join(t.TempDir(), "state-b")
+	it := integrationFakeNewFacade(t, cleaner, stateDirA)
+
+	applyPlan, err := it.Plan(ctx, integration.Desired{OpenWith: true})
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if _, err := it.Apply(ctx, applyPlan, integrationFakeConfirm(applyPlan)); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	integrationFakeRequireClaims(t, stateDirA, "openwith:progid:foo", "openwith:value:foo")
+	stateBefore, ok := integrationFakeStateBytes(t, stateDirA)
+	if !ok {
+		t.Fatal("state A missing after Apply")
+	}
+
+	cleaner.setPlan(integrationFakeRegistrationPlan(stateDirA))
+	cleaner.setRemoveResult(integrationFakeRegistrationResult())
+	planA, err := it.PlanRegistrationCleanup(ctx)
+	if err != nil {
+		t.Fatalf("PlanRegistrationCleanup(A): %v", err)
+	}
+	if planA.OwnershipLogPath != filepath.Join(stateDirA, "integration-state.json") {
+		t.Fatalf("A plan ownership log = %q, want configured A path", planA.OwnershipLogPath)
+	}
+	planB := integrationFakeRegistrationPlan(stateDirB)
+	removeBefore := cleaner.removeCount()
+	planBPath := planB.OwnershipLogPath
+	res, err := it.RemoveOwnedRegistration(ctx, planB, integration.Confirmation{Explicit: true, PlanDigest: planB.Digest})
+	if !errors.Is(err, integration.ErrStalePlan) {
+		t.Fatalf("RemoveOwnedRegistration(A facade, B plan) error = %v, want ErrStalePlan", err)
+	}
+	if res.Complete {
+		t.Fatal("B plan removal reported complete")
+	}
+	if got := cleaner.removeCount(); got != removeBefore {
+		t.Fatalf("B plan reached the cleaner: %d calls", got-removeBefore)
+	}
+	if strings.Contains(err.Error(), stateDirA) || strings.Contains(err.Error(), stateDirB) || strings.Contains(err.Error(), "integration-state.json") {
+		t.Fatalf("binding error echoed a path: %v", err)
+	}
+	if planB.OwnershipLogPath != planBPath {
+		t.Fatal("rejected plan input was mutated")
+	}
+	stateAfter, ok := integrationFakeStateBytes(t, stateDirA)
+	if !ok || !bytes.Equal(stateBefore, stateAfter) {
+		t.Fatal("rejected B plan changed A ownership state")
+	}
+	integrationFakeRequireClaims(t, stateDirA, "openwith:progid:foo", "openwith:value:foo")
+
+	changedPath := cloneRegistrationCleanupPlan(planA)
+	changedPath.OwnershipLogPath = filepath.Join(stateDirB, "integration-state.json")
+	if res, err := it.RemoveOwnedRegistration(ctx, changedPath, integration.Confirmation{Explicit: true, PlanDigest: changedPath.Digest}); !errors.Is(err, integration.ErrStalePlan) || res.Complete {
+		t.Fatalf("changed-path plan: complete=%v err=%v, want ErrStalePlan", res.Complete, err)
+	}
+	recomputed := cloneRegistrationCleanupPlan(planA)
+	recomputed.OwnershipLogPath = filepath.Join(stateDirB, "integration-state.json")
+	recomputed.Digest = "sha256:" + strings.Repeat("b", 64)
+	if res, err := it.RemoveOwnedRegistration(ctx, recomputed, integration.Confirmation{Explicit: true, PlanDigest: recomputed.Digest}); !errors.Is(err, integration.ErrStalePlan) || res.Complete {
+		t.Fatalf("recomputed-digest B plan: complete=%v err=%v, want ErrStalePlan", res.Complete, err)
+	}
+	if got := cleaner.removeCount(); got != removeBefore {
+		t.Fatalf("changed-path or recomputed-digest plan reached the cleaner: %d calls", got-removeBefore)
+	}
+
+	sep := string(filepath.Separator)
+	badPaths := []struct {
+		name string
+		path string
+	}{
+		{"empty", ""},
+		{"relative", "integration-state.json"},
+		{"nonclean-dot", stateDirA + sep + "." + sep + "integration-state.json"},
+		{"noncanonical-parent", stateDirA + sep + "sub" + sep + ".." + sep + "integration-state.json"},
+		{"wrong-file-same-root", filepath.Join(stateDirA, "other.json")},
+		{"parent-root", filepath.Join(filepath.Dir(stateDirA), "integration-state.json")},
+		{"other-root", filepath.Join(stateDirB, "integration-state.json")},
+		{"other-root-alias", stateDirB + sep + "." + sep + "integration-state.json"},
+	}
+	for _, tc := range badPaths {
+		plan := cloneRegistrationCleanupPlan(planA)
+		plan.OwnershipLogPath = tc.path
+		res, err := it.RemoveOwnedRegistration(ctx, plan, integration.Confirmation{Explicit: true, PlanDigest: plan.Digest})
+		if !errors.Is(err, integration.ErrStalePlan) {
+			t.Fatalf("%s: error = %v, want ErrStalePlan", tc.name, err)
+		}
+		if res.Complete {
+			t.Fatalf("%s: reported complete", tc.name)
+		}
+		if tc.path != "" && strings.Contains(err.Error(), tc.path) {
+			t.Fatalf("%s: error echoed the path: %v", tc.name, err)
+		}
+		if got := cleaner.removeCount(); got != removeBefore {
+			t.Fatalf("%s: cleaner called %d times", tc.name, got-removeBefore)
+		}
+	}
+
+	if _, err := it.RemoveOwnedRegistration(ctx, planB, integration.Confirmation{PlanDigest: planB.Digest}); !errors.Is(err, integration.ErrConfirmationRequired) {
+		t.Fatalf("missing explicit with B plan error = %v, want ErrConfirmationRequired", err)
+	}
+	if _, err := it.RemoveOwnedRegistration(ctx, planB, integration.Confirmation{Explicit: true, PlanDigest: "sha256:" + strings.Repeat("0", 64)}); !errors.Is(err, integration.ErrConfirmationMismatch) {
+		t.Fatalf("wrong digest with B plan error = %v, want ErrConfirmationMismatch", err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := it.RemoveOwnedRegistration(canceled, planB, integration.Confirmation{Explicit: true, PlanDigest: planB.Digest}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled B plan error = %v, want context.Canceled", err)
+	}
+	if got := cleaner.removeCount(); got != removeBefore {
+		t.Fatalf("precedence checks reached the cleaner: %d calls", got-removeBefore)
+	}
+
+	cleanupPlan, err := it.PlanCleanup(ctx)
+	if err != nil {
+		t.Fatalf("PlanCleanup: %v", err)
+	}
+	if _, err := it.Cleanup(ctx, cleanupPlan, integrationFakeConfirm(cleanupPlan)); err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+	integrationFakeRequireNoClaims(t, stateDirA)
+	if got := cleaner.removeCount(); got != removeBefore {
+		t.Fatalf("ordinary Cleanup reached the registration cleaner: %d calls", got-removeBefore)
+	}
+
+	cleaner.setPlan(integrationFakeRegistrationPlan(stateDirA))
+	planA, err = it.PlanRegistrationCleanup(ctx)
+	if err != nil {
+		t.Fatalf("re-plan A: %v", err)
+	}
+	res, err = it.RemoveOwnedRegistration(ctx, planA, integration.Confirmation{Explicit: true, PlanDigest: planA.Digest})
+	if err != nil || !res.Complete {
+		t.Fatalf("same-root A removal: complete=%v err=%v", res.Complete, err)
+	}
+	if got := cleaner.removeCount(); got != removeBefore+1 {
+		t.Fatalf("same-root A removal calls = %d, want %d", got, removeBefore+1)
+	}
+
+	failErr := errors.New("registration removal failed")
+	cleaner.setRemoveErr(failErr)
+	if _, err := it.RemoveOwnedRegistration(ctx, planA, integration.Confirmation{Explicit: true, PlanDigest: planA.Digest}); !errors.Is(err, failErr) {
+		t.Fatalf("failed removal error = %v, want adapter error", err)
+	}
+	cleaner.setRemoveErr(nil)
+	res, err = it.RemoveOwnedRegistration(ctx, planA, integration.Confirmation{Explicit: true, PlanDigest: planA.Digest})
+	if err != nil || !res.Complete {
+		t.Fatalf("retry removal: complete=%v err=%v", res.Complete, err)
+	}
+}
+
+type integrationMacTestRunner struct {
+	mu sync.Mutex
+
+	bundlePath string
+	appexPath  string
+	registered bool
+	election   string
+	commands   []integrationmac.Command
+}
+
+func (r *integrationMacTestRunner) Run(ctx context.Context, cmd integrationmac.Command) (integrationmac.CommandResult, error) {
+	if err := ctx.Err(); err != nil {
+		return integrationmac.CommandResult{}, err
+	}
+	r.mu.Lock()
+	r.commands = append(r.commands, cmd)
+	r.mu.Unlock()
+	switch cmd.Kind {
+	case integrationmac.CmdPlutilJSON:
+		if len(cmd.Args) != 5 {
+			return integrationmac.CommandResult{}, fmt.Errorf("integrationMacTestRunner: malformed plutil args")
+		}
+		switch cmd.Args[4] {
+		case filepath.Join(r.bundlePath, "Contents", "Info.plist"):
+			return integrationmac.CommandResult{Stdout: []byte(`{"CFBundleIdentifier":"` + integrationmac.AppBundleIdentifier + `","CFBundleDocumentTypes":[]}`)}, nil
+		case filepath.Join(r.appexPath, "Contents", "Info.plist"):
+			stdout := fmt.Sprintf(`{"CFBundleIdentifier":%q,"NSExtension":{"NSExtensionPointIdentifier":%q,"NSExtensionPrincipalClass":%q}}`, integrationmac.ExtensionBundleIdentifier, integrationmac.ExtensionPointIdentifier, integrationmac.ExtensionPrincipalClass)
+			return integrationmac.CommandResult{Stdout: []byte(stdout)}, nil
+		default:
+			return integrationmac.CommandResult{}, fmt.Errorf("integrationMacTestRunner: unexpected plutil target")
+		}
+	case integrationmac.CmdPluginkitMatch:
+		r.mu.Lock()
+		registered := r.registered
+		appex := r.appexPath
+		election := r.election
+		r.mu.Unlock()
+		if !registered {
+			return integrationmac.CommandResult{Stdout: []byte("  (no matches)\n")}, nil
+		}
+		if election == "" {
+			election = "-"
+		}
+		line := election + "    " + integrationmac.ExtensionBundleIdentifier + "(1.0)\t11111111-1111-1111-1111-111111111111\t2026-12-29 00:00:00 +0000\t" + appex + "\n (1 plug-in)\n"
+		return integrationmac.CommandResult{Stdout: []byte(line)}, nil
+	case integrationmac.CmdPluginkitRemove:
+		r.mu.Lock()
+		if len(cmd.Args) == 2 && cmd.Args[1] == r.appexPath {
+			r.registered = false
+		}
+		r.mu.Unlock()
+		return integrationmac.CommandResult{}, nil
+	case integrationmac.CmdLSRegisterUnregister:
+		return integrationmac.CommandResult{}, nil
+	default:
+		return integrationmac.CommandResult{}, fmt.Errorf("integrationMacTestRunner: unexpected command %s", cmd.Kind)
+	}
+}
+
+func (r *integrationMacTestRunner) snapshot() []integrationmac.Command {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]integrationmac.Command(nil), r.commands...)
+}
+
+func (r *integrationMacTestRunner) setElection(election string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.election = election
+}
+
+func integrationMacTestRequireNoMutation(t *testing.T, commands []integrationmac.Command) {
+	t.Helper()
+	for _, cmd := range commands {
+		switch cmd.Kind {
+		case integrationmac.CmdPluginkitRemove, integrationmac.CmdLSRegisterUnregister, integrationmac.CmdPluginkitElectUse, integrationmac.CmdPluginkitElectIgnore, integrationmac.CmdDefaultsWrite, integrationmac.CmdDefaultsDelete:
+			t.Fatalf("unexpected mutating command: %+v", cmd)
+		}
+	}
+}
+
+type integrationMacTestSignatures struct {
+	mu        sync.Mutex
+	team      string
+	group     string
+	untrusted bool
+}
+
+func (s *integrationMacTestSignatures) Read(ctx context.Context, bundlePath string) (integrationmac.SignatureInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return integrationmac.SignatureInfo{}, err
+	}
+	s.mu.Lock()
+	untrusted, team, group := s.untrusted, s.team, s.group
+	s.mu.Unlock()
+	if untrusted {
+		return integrationmac.SignatureInfo{}, errors.New("integrationMacTestSignatures: untrusted signature")
+	}
+	authority := "Developer ID Application: Integration Test (" + team + ")"
+	if strings.HasSuffix(bundlePath, ".appex") {
+		return integrationmac.SignatureInfo{
+			Identifier:  integrationmac.ExtensionBundleIdentifier,
+			TeamID:      team,
+			Authorities: []string{authority},
+			AppGroups:   []string{group},
+			Sandbox:     true,
+		}, nil
+	}
+	return integrationmac.SignatureInfo{
+		Identifier:  integrationmac.AppBundleIdentifier,
+		TeamID:      team,
+		Authorities: []string{authority},
+		AppGroups:   []string{group},
+	}, nil
+}
+
+func (s *integrationMacTestSignatures) setUntrusted(untrusted bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.untrusted = untrusted
+}
+
+type integrationMacTestStore struct{}
+
+func (integrationMacTestStore) ReadPolicy(ctx context.Context, appGroup string) (integrationmac.PolicyState, error) {
+	if err := ctx.Err(); err != nil {
+		return integrationmac.PolicyState{}, err
+	}
+	return integrationmac.PolicyState{}, nil
+}
+
+func (integrationMacTestStore) WritePolicy(ctx context.Context, appGroup, value string) error {
+	return errors.New("integrationMacTestStore: unexpected policy write")
+}
+
+func (integrationMacTestStore) DeletePolicy(ctx context.Context, appGroup string) error {
+	return errors.New("integrationMacTestStore: unexpected policy delete")
+}
+
+func integrationMacTestEnv(t *testing.T) (root, home, bundle, appex, team, group string, manifest []byte) {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp root: %v", err)
+	}
+	root = resolved
+	home = filepath.Join(root, "home")
+	bundle = filepath.Join(root, "MyGoZip.app")
+	appex = filepath.Join(bundle, filepath.FromSlash(integrationmac.ExtensionRelativePath))
+	team = "ABCDE12345"
+	group = team + ".com.mygozip.app.shared"
+	for _, dir := range []string{
+		filepath.Join(bundle, "Contents"),
+		filepath.Join(appex, "Contents"),
+		filepath.Join(home, "Library", "Group Containers", group, "Library", "Preferences"),
+	} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	for _, path := range []string{
+		filepath.Join(bundle, "Contents", "Info.plist"),
+		filepath.Join(appex, "Contents", "Info.plist"),
+	} {
+		if err := os.WriteFile(path, []byte("integration-test-placeholder"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+	manifest, err = os.ReadFile(filepath.Join("..", "..", "native", "shell", "generated", "shell-menu.json"))
+	if err != nil {
+		t.Fatalf("read generated shell manifest: %v", err)
+	}
+	return root, home, bundle, appex, team, group, manifest
+}
+
+func integrationMacTestWriteOwnershipLog(t *testing.T, stateDir, manifestVersion, appVersion string, entries []map[string]any) string {
+	t.Helper()
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatalf("mkdir state dir: %v", err)
+	}
+	if entries == nil {
+		entries = []map[string]any{}
+	}
+	log := map[string]any{
+		"schema":          1,
+		"platform":        integrationmac.Platform,
+		"appVersion":      appVersion,
+		"manifestVersion": manifestVersion,
+		"desired":         map[string]any{"openWith": false, "contextMenu": false},
+		"entries":         entries,
+	}
+	data, err := json.Marshal(log)
+	if err != nil {
+		t.Fatalf("marshal ownership log: %v", err)
+	}
+	path := filepath.Join(stateDir, "integration-state.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("write ownership log: %v", err)
+	}
+	return path
+}
+
+func TestIntegrationRealMacRegistrationBindingAndRemoval(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS adapter registration cleanup test")
+	}
+	ctx := context.Background()
+	root, home, bundle, appex, team, group, manifest := integrationMacTestEnv(t)
+	runner := &integrationMacTestRunner{bundlePath: bundle, appexPath: appex, registered: true}
+	signatures := &integrationMacTestSignatures{team: team, group: group}
+	adapter, err := integrationmac.New(integrationmac.Config{
+		BundlePath:     bundle,
+		AppGroup:       group,
+		ExpectedTeamID: team,
+		Manifest:       manifest,
+	}, integrationmac.Deps{
+		Runner:     runner,
+		Signatures: signatures,
+		Store:      integrationMacTestStore{},
+		HomeDir:    home,
+	})
+	if err != nil {
+		t.Fatalf("integrationmac.New: %v", err)
+	}
+	info, err := adapter.Info(ctx)
+	if err != nil {
+		t.Fatalf("adapter.Info: %v", err)
+	}
+	if info.Platform != integrationmac.Platform || info.ManifestVersion == "" {
+		t.Fatalf("adapter info = %+v", info)
+	}
+
+	stateDirA := filepath.Join(root, "state-a")
+	stateDirB := filepath.Join(root, "state-b")
+	logA := integrationMacTestWriteOwnershipLog(t, stateDirA, info.ManifestVersion, "1.0.0", []map[string]any{{
+		"component":   "contextMenu",
+		"id":          "policy",
+		"fingerprint": "sha256:" + strings.Repeat("a", 64),
+	}})
+	logB := integrationMacTestWriteOwnershipLog(t, stateDirB, info.ManifestVersion, "1.0.0", nil)
+	if _, err := adapter.PlanRegistrationCleanup(ctx, integrationmac.RegistrationCleanupRequest{StateDir: stateDirA}); !errors.Is(err, integrationmac.ErrRegistrationCleanupNotReady) {
+		t.Fatalf("adapter PlanRegistrationCleanup(A) error = %v, want ErrRegistrationCleanupNotReady", err)
+	}
+	it, err := NewIntegration(adapter, IntegrationOptions{StateDir: stateDirA, AppVersion: "1.0.0"})
+	if err != nil {
+		t.Fatalf("NewIntegration: %v", err)
+	}
+	if _, err := it.PlanRegistrationCleanup(ctx); !errors.Is(err, integrationmac.ErrRegistrationCleanupNotReady) {
+		t.Fatalf("facade PlanRegistrationCleanup(A) error = %v, want ErrRegistrationCleanupNotReady", err)
+	}
+	planB, err := adapter.PlanRegistrationCleanup(ctx, integrationmac.RegistrationCleanupRequest{StateDir: stateDirB})
+	if err != nil {
+		t.Fatalf("adapter PlanRegistrationCleanup(B): %v", err)
+	}
+	if planB.OwnershipLogPath != logB {
+		t.Fatalf("B plan ownership log = %q, want %q", planB.OwnershipLogPath, logB)
+	}
+	before := len(runner.snapshot())
+	res, err := it.RemoveOwnedRegistration(ctx, planB, integration.Confirmation{Explicit: true, PlanDigest: planB.Digest})
+	if !errors.Is(err, integration.ErrStalePlan) {
+		t.Fatalf("RemoveOwnedRegistration(A facade, B plan) error = %v, want ErrStalePlan", err)
+	}
+	if res.Complete {
+		t.Fatal("B plan removal reported complete")
+	}
+	if strings.Contains(err.Error(), stateDirA) || strings.Contains(err.Error(), stateDirB) || strings.Contains(err.Error(), "integration-state.json") {
+		t.Fatalf("binding error echoed a path: %v", err)
+	}
+	if got := len(runner.snapshot()); got != before {
+		t.Fatalf("binding rejection ran %d runner command(s), want 0", got-before)
+	}
+	if data, err := os.ReadFile(logA); err != nil || !bytes.Contains(data, []byte(`"policy"`)) {
+		t.Fatalf("A ownership log changed or missing: err=%v data=%s", err, data)
+	}
+	if data, err := os.ReadFile(logB); err != nil || !bytes.Contains(data, []byte(`"entries":[]`)) {
+		t.Fatalf("B ownership log changed or missing: err=%v data=%s", err, data)
+	}
+
+	logA = integrationMacTestWriteOwnershipLog(t, stateDirA, info.ManifestVersion, "1.0.0", nil)
+	planA, err := it.PlanRegistrationCleanup(ctx)
+	if err != nil {
+		t.Fatalf("PlanRegistrationCleanup(A empty): %v", err)
+	}
+	if planA.OwnershipLogPath != logA || planA.OwnershipLogPath != filepath.Join(stateDirA, "integration-state.json") {
+		t.Fatalf("A plan ownership log = %q, want %q", planA.OwnershipLogPath, logA)
+	}
+	runner.setElection("+")
+	before = len(runner.snapshot())
+	res, err = it.RemoveOwnedRegistration(ctx, planA, integration.Confirmation{Explicit: true, PlanDigest: planA.Digest})
+	if !errors.Is(err, integrationmac.ErrRegistrationCleanupNotReady) {
+		t.Fatalf("election-use removal error = %v, want ErrRegistrationCleanupNotReady", err)
+	}
+	if res.Complete {
+		t.Fatal("election-use removal reported complete")
+	}
+	integrationMacTestRequireNoMutation(t, runner.snapshot()[before:])
+	runner.setElection("")
+	signatures.setUntrusted(true)
+	before = len(runner.snapshot())
+	res, err = it.RemoveOwnedRegistration(ctx, planA, integration.Confirmation{Explicit: true, PlanDigest: planA.Digest})
+	if !errors.Is(err, integrationmac.ErrSelfIdentity) {
+		t.Fatalf("untrusted-signature removal error = %v, want ErrSelfIdentity", err)
+	}
+	if res.Complete {
+		t.Fatal("untrusted-signature removal reported complete")
+	}
+	integrationMacTestRequireNoMutation(t, runner.snapshot()[before:])
+	signatures.setUntrusted(false)
+	integrationMacTestWriteOwnershipLog(t, stateDirA, info.ManifestVersion, "2.0.0", nil)
+	before = len(runner.snapshot())
+	res, err = it.RemoveOwnedRegistration(ctx, planA, integration.Confirmation{Explicit: true, PlanDigest: planA.Digest})
+	if !errors.Is(err, integration.ErrStalePlan) {
+		t.Fatalf("stale A removal error = %v, want ErrStalePlan", err)
+	}
+	if res.Complete {
+		t.Fatal("stale A removal reported complete")
+	}
+	for _, cmd := range runner.snapshot()[before:] {
+		switch cmd.Kind {
+		case integrationmac.CmdPluginkitRemove, integrationmac.CmdLSRegisterUnregister, integrationmac.CmdPluginkitElectUse, integrationmac.CmdPluginkitElectIgnore, integrationmac.CmdDefaultsWrite, integrationmac.CmdDefaultsDelete:
+			t.Fatalf("stale A removal ran mutating command: %+v", cmd)
+		}
+	}
+
+	logA = integrationMacTestWriteOwnershipLog(t, stateDirA, info.ManifestVersion, "1.0.0", nil)
+	planA, err = it.PlanRegistrationCleanup(ctx)
+	if err != nil {
+		t.Fatalf("re-plan A: %v", err)
+	}
+	before = len(runner.snapshot())
+	res, err = it.RemoveOwnedRegistration(ctx, planA, integration.Confirmation{Explicit: true, PlanDigest: planA.Digest})
+	if err != nil || !res.Complete {
+		t.Fatalf("A removal: complete=%v err=%v", res.Complete, err)
+	}
+	hasRemove, hasUnregister := false, false
+	for _, cmd := range runner.snapshot()[before:] {
+		switch cmd.Kind {
+		case integrationmac.CmdPluginkitRemove:
+			hasRemove = true
+			if len(cmd.Args) != 2 || cmd.Args[1] != appex {
+				t.Fatalf("pluginkit remove args = %v, want self appex", cmd.Args)
+			}
+		case integrationmac.CmdLSRegisterUnregister:
+			hasUnregister = true
+			if len(cmd.Args) != 2 || cmd.Args[1] != bundle {
+				t.Fatalf("lsregister unregister args = %v, want self bundle", cmd.Args)
+			}
+		case integrationmac.CmdPluginkitElectUse, integrationmac.CmdPluginkitElectIgnore, integrationmac.CmdDefaultsWrite, integrationmac.CmdDefaultsDelete:
+			t.Fatalf("explicit registration removal ran unexpected command: %+v", cmd)
+		}
+	}
+	if !hasRemove || !hasUnregister {
+		t.Fatalf("explicit removal commands: remove=%v unregister=%v", hasRemove, hasUnregister)
 	}
 }

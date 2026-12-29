@@ -109,6 +109,10 @@ func (b *winComBackend) init(moduleDir string) error {
 	if err != nil {
 		return err
 	}
+	if err := mod.verifyLiveCapabilities(caps); err != nil {
+		winFreeLibrary(core)
+		return err
+	}
 	b.moduleDir = mod.dir
 	b.module = mod
 	b.core = core

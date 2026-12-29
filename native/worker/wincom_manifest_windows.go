@@ -14,10 +14,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -39,6 +42,27 @@ const (
 	winReadOnlyOpsCSV  = "init,capabilities,inspect,test"
 	winWriteOpsCSV     = "extractApproved,createToStage"
 	winReadWriteOpsCSV = "init,capabilities,inspect,test,extractApproved,createToStage"
+
+	// The full Windows manifest embeds the live capabilities snapshot and is
+	// carried inside the helloAck manifest frame (host/worker frame limit is
+	// 8 MiB). The SFX runtime reads engine-build.json with a 1 MiB bound, so
+	// this gate uses the same explicit 1 MiB limit: large enough for the real
+	// capability payload plus future registered modules, and bounded well
+	// below the frame limit. Duplicate/unknown/trailing field rejection and
+	// UTF-8 validation follow the strict SFX JSON model.
+	winEngineBuildMaxBytes          = 1 << 20
+	winEngineBuildMaxJSONDepth      = 32
+	winEngineBuildMaxJSONKeys       = 4096
+	winEngineBuildMaxJSONArrayItems = 4096
+
+	// These constants are the pinned source provenance of the embedded
+	// manifest_source.json patches and dependency, computed with the exact
+	// algorithms in native/scripts/write-build-manifest.mjs:
+	// patchOverallSha256 = sha256(concat patch files in manifest order),
+	// mileMobilityCommit = dependency.commit. wincom_manifest_full_windows_test.go
+	// re-reads the real patch files and checks this constant against them.
+	winExpectedPatchOverallSHA256 = "5cf93de72a1fc26b31e565e6425f49bf9f800355c657553099d096035deaf91f"
+	winExpectedMileMobilityCommit = "e4f1c2eb60e902bfe5c8a4f0cbf492656018d3ce"
 )
 
 type winPinnedFile struct {
@@ -188,6 +212,31 @@ type winBuildDoc struct {
 	Origin   winBuildOrigin             `json:"origin"`
 	Licenses map[string]winBuildLicense `json:"licenses"`
 	Adapter  winBuildAdapter            `json:"adapter"`
+
+	// Full-manifest fields required by the host Hello validation. RawMessage
+	// distinguishes an absent field from a present null/partial field so the
+	// four fields can only be accepted as a complete group.
+	Source       json.RawMessage `json:"source"`
+	Patches      json.RawMessage `json:"patches"`
+	Artifacts    json.RawMessage `json:"artifacts"`
+	Capabilities json.RawMessage `json:"capabilities"`
+}
+
+type winBuildProvenance struct {
+	PreparedTreeCommit string `json:"preparedTreeCommit"`
+	FileCount          int    `json:"fileCount"`
+	PatchOverallSHA256 string `json:"patchOverallSha256"`
+	MileMobilityCommit string `json:"mileMobilityCommit"`
+}
+
+type winBuildPatch struct {
+	File   string `json:"file"`
+	SHA256 string `json:"sha256"`
+}
+
+type winBuildArtifact struct {
+	SHA256 string `json:"sha256"`
+	Bytes  int64  `json:"bytes"`
 }
 
 type winModuleFile struct {
@@ -206,6 +255,8 @@ type winModule struct {
 	files        []winModuleFile
 	licenses     []string
 	writeEnabled bool
+	fullManifest bool
+	declaredCaps *Capabilities
 }
 
 func winSHA256Hex(data []byte) string {
@@ -279,10 +330,451 @@ func winSameStringSet(a, b []string) bool {
 	return len(seen) == 0
 }
 
+func winIsLowerHex(s string, n int) bool {
+	if len(s) != n {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// winValidateEngineBuildJSON applies the same strict JSON model as the SFX
+// manifest parser: bounded size, valid UTF-8, duplicate-field rejection at any
+// nesting depth, bounded nesting/keys/items, and no trailing data.
+func winValidateEngineBuildJSON(data []byte) error {
+	if len(data) == 0 {
+		return fmt.Errorf("engine-build.json is empty")
+	}
+	if len(data) > winEngineBuildMaxBytes {
+		return fmt.Errorf("engine-build.json exceeds %d bytes", winEngineBuildMaxBytes)
+	}
+	if !utf8.Valid(data) {
+		return fmt.Errorf("engine-build.json is not valid UTF-8")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := winScanEngineBuildJSON(dec, 0); err != nil {
+		return err
+	}
+	tok, err := dec.Token()
+	if err == io.EOF {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("engine-build.json: malformed JSON")
+	}
+	_ = tok
+	return fmt.Errorf("engine-build.json: trailing data")
+}
+
+func winScanEngineBuildJSON(dec *json.Decoder, depth int) error {
+	if depth > winEngineBuildMaxJSONDepth {
+		return fmt.Errorf("engine-build.json: JSON nesting too deep")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("engine-build.json: malformed JSON")
+	}
+	switch v := tok.(type) {
+	case json.Delim:
+		switch v {
+		case '{':
+			seen := make(map[string]struct{}, 8)
+			for dec.More() {
+				ktok, err := dec.Token()
+				if err != nil {
+					return fmt.Errorf("engine-build.json: malformed JSON")
+				}
+				key, ok := ktok.(string)
+				if !ok {
+					return fmt.Errorf("engine-build.json: malformed JSON object key")
+				}
+				if _, dup := seen[key]; dup {
+					return fmt.Errorf("engine-build.json: duplicate JSON field")
+				}
+				if len(seen) >= winEngineBuildMaxJSONKeys {
+					return fmt.Errorf("engine-build.json: too many JSON fields")
+				}
+				seen[key] = struct{}{}
+				if err := winScanEngineBuildJSON(dec, depth+1); err != nil {
+					return err
+				}
+			}
+			end, err := dec.Token()
+			if err != nil {
+				return fmt.Errorf("engine-build.json: malformed JSON")
+			}
+			if d, ok := end.(json.Delim); !ok || d != '}' {
+				return fmt.Errorf("engine-build.json: malformed JSON object")
+			}
+		case '[':
+			count := 0
+			for dec.More() {
+				count++
+				if count > winEngineBuildMaxJSONArrayItems {
+					return fmt.Errorf("engine-build.json: too many JSON array items")
+				}
+				if err := winScanEngineBuildJSON(dec, depth+1); err != nil {
+					return err
+				}
+			}
+			end, err := dec.Token()
+			if err != nil {
+				return fmt.Errorf("engine-build.json: malformed JSON")
+			}
+			if d, ok := end.(json.Delim); !ok || d != ']' {
+				return fmt.Errorf("engine-build.json: malformed JSON array")
+			}
+		default:
+			return fmt.Errorf("engine-build.json: unexpected JSON delimiter")
+		}
+	}
+	return nil
+}
+
+// winDecodeStrictField decodes one full-manifest field after the top-level
+// strict scan. Nested unknown fields, null values and trailing data are
+// rejected; the field name is safe to include in the error, values are not.
+func winDecodeStrictField(raw json.RawMessage, name string, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return fmt.Errorf("engine-build.json: %s must not be null or empty", name)
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	dec.UseNumber()
+	if err := dec.Decode(dst); err != nil {
+		return fmt.Errorf("engine-build.json: %s is invalid", name)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return fmt.Errorf("engine-build.json: %s has trailing data", name)
+	}
+	return nil
+}
+
+func winSafeArtifactSegment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." {
+		return false
+	}
+	if strings.TrimSpace(seg) != seg || strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+		return false
+	}
+	if strings.ContainsAny(seg, "\\:/*?\"<>|") {
+		return false
+	}
+	for _, r := range seg {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	base := seg
+	if i := strings.IndexByte(base, '.'); i >= 0 {
+		base = base[:i]
+	}
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+		// Windows also reserves the superscript-digit aliases and the console
+		// device names; reject them rather than treating them as ordinary files.
+		"COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
+		"CONIN$", "CONOUT$":
+		return false
+	}
+	return true
+}
+
+// winSafeArtifactKey accepts only canonical forward-slash relative keys under
+// the module build root. Backslashes, drive/ADS colons, absolute paths,
+// traversal/empty/dot segments, trailing dots/spaces and reserved Windows
+// device names are rejected so one file cannot be addressed by two keys.
+func winSafeArtifactKey(key string) bool {
+	if key == "" || strings.TrimSpace(key) != key {
+		return false
+	}
+	if strings.Contains(key, "\\") || strings.HasPrefix(key, "/") || strings.HasSuffix(key, "/") {
+		return false
+	}
+	if path.IsAbs(key) || path.Clean(key) != key {
+		return false
+	}
+	for _, seg := range strings.Split(key, "/") {
+		if !winSafeArtifactSegment(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+// winValidateFullSource checks the full-manifest source and patch provenance
+// against the embedded manifest_source.json. The patch overall digest is a
+// pinned constant because the worker embeds only the patch metadata, not the
+// patch bytes; the Windows test re-computes it from the real patch files.
+func winValidateFullSource(src winBuildProvenance, patches []winBuildPatch) error {
+	var source struct {
+		Upstream struct {
+			Commit string `json:"commit"`
+		} `json:"upstream"`
+		Dependency struct {
+			Commit string `json:"commit"`
+		} `json:"dependency"`
+		Patches []struct {
+			File   string `json:"file"`
+			SHA256 string `json:"sha256"`
+		} `json:"patches"`
+	}
+	if err := json.Unmarshal(sourceManifestJSON, &source); err != nil {
+		return fmt.Errorf("embedded source manifest is invalid")
+	}
+	if src.PreparedTreeCommit != winUpstreamCommit || src.PreparedTreeCommit != source.Upstream.Commit {
+		return fmt.Errorf("engine-build.json: source preparedTreeCommit does not match the pinned upstream")
+	}
+	if src.MileMobilityCommit != winExpectedMileMobilityCommit || src.MileMobilityCommit != source.Dependency.Commit {
+		return fmt.Errorf("engine-build.json: source mileMobilityCommit does not match the pinned dependency")
+	}
+	if !winIsLowerHex(src.PatchOverallSHA256, 64) || src.PatchOverallSHA256 != winExpectedPatchOverallSHA256 {
+		return fmt.Errorf("engine-build.json: source patchOverallSha256 does not match the pinned patches")
+	}
+	if src.FileCount <= 0 {
+		return fmt.Errorf("engine-build.json: source fileCount must be positive")
+	}
+	if len(source.Patches) == 0 || len(patches) != len(source.Patches) {
+		return fmt.Errorf("engine-build.json: patches do not match the pinned source patch list")
+	}
+	for i, p := range patches {
+		want := source.Patches[i]
+		if p.File == "" || p.File != want.File || !winIsLowerHex(p.SHA256, 64) || p.SHA256 != want.SHA256 {
+			return fmt.Errorf("engine-build.json: patches do not match the pinned source patch list")
+		}
+	}
+	return nil
+}
+
+func winValidateDeclaredCapabilities(caps Capabilities) error {
+	if len(caps.Formats) == 0 {
+		return fmt.Errorf("engine-build.json: capabilities have no formats")
+	}
+	seen := make(map[string]struct{}, len(caps.Formats))
+	for _, f := range caps.Formats {
+		if f.Name == "" {
+			return fmt.Errorf("engine-build.json: capabilities contain an empty format name")
+		}
+		if _, dup := seen[f.Name]; dup {
+			return fmt.Errorf("engine-build.json: capabilities contain a duplicate format")
+		}
+		seen[f.Name] = struct{}{}
+		for _, ext := range f.Extensions {
+			if ext == "" {
+				return fmt.Errorf("engine-build.json: capabilities contain an empty extension")
+			}
+		}
+	}
+	seen = make(map[string]struct{}, len(caps.Codecs))
+	for _, c := range caps.Codecs {
+		if c.Name == "" {
+			return fmt.Errorf("engine-build.json: capabilities contain an empty codec name")
+		}
+		if _, dup := seen[c.Name]; dup {
+			return fmt.Errorf("engine-build.json: capabilities contain a duplicate codec")
+		}
+		seen[c.Name] = struct{}{}
+	}
+	seen = make(map[string]struct{}, len(caps.Hashers))
+	for _, h := range caps.Hashers {
+		if h.Name == "" {
+			return fmt.Errorf("engine-build.json: capabilities contain an empty hasher name")
+		}
+		if _, dup := seen[h.Name]; dup {
+			return fmt.Errorf("engine-build.json: capabilities contain a duplicate hasher")
+		}
+		seen[h.Name] = struct{}{}
+	}
+	return nil
+}
+
+// winValidateFullArtifacts requires the artifact set to be exactly the worker
+// executable plus the pinned origin files and licenses, addressed relative to
+// filepath.Dir(moduleDir). Origin/license files were already hashed against
+// their pins above; the worker executable is hashed here. No extra, missing,
+// aliased or unsafe key is accepted.
+func winValidateFullArtifacts(artifacts map[string]winBuildArtifact, pin winPinnedOrigin, abs, workerPath string) error {
+	moduleBase := filepath.Base(abs)
+	if !winSafeArtifactSegment(moduleBase) {
+		return fmt.Errorf("engine-build.json: module directory name is not usable for artifact keys")
+	}
+	buildRoot := filepath.Dir(abs)
+	if workerPath == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return fmt.Errorf("engine-build.json: can't locate the worker executable")
+		}
+		workerPath = exe
+	}
+	workerAbs, err := filepath.Abs(workerPath)
+	if err != nil {
+		return fmt.Errorf("engine-build.json: can't resolve the worker executable")
+	}
+	workerRel, err := filepath.Rel(buildRoot, workerAbs)
+	if err != nil || workerRel == "." || workerRel == ".." || strings.HasPrefix(workerRel, ".."+string(filepath.Separator)) || filepath.IsAbs(workerRel) {
+		return fmt.Errorf("engine-build.json: worker executable is outside the module build root")
+	}
+	workerKey := filepath.ToSlash(workerRel)
+	if !winSafeArtifactKey(workerKey) {
+		return fmt.Errorf("engine-build.json: worker executable path is not a safe artifact key")
+	}
+	size, err := winRegularFile(workerAbs)
+	if err != nil {
+		return fmt.Errorf("worker executable: %w", err)
+	}
+	sum, n, err := winHashFile(workerAbs)
+	if err != nil {
+		return fmt.Errorf("worker executable: %w", err)
+	}
+	if n != size {
+		return fmt.Errorf("worker executable: size changed while hashing")
+	}
+	expected := make(map[string]winBuildArtifact, 1+len(pin.files)+len(pin.licenseKeys))
+	expected[workerKey] = winBuildArtifact{SHA256: sum, Bytes: n}
+	for _, f := range pin.files {
+		key := moduleBase + "/" + f.name
+		if _, dup := expected[key]; dup {
+			return fmt.Errorf("engine-build.json: artifact keys collide")
+		}
+		expected[key] = winBuildArtifact{SHA256: f.sha256, Bytes: f.bytes}
+	}
+	for _, lk := range pin.licenseKeys {
+		pl := winPinnedLicenses[lk]
+		key := moduleBase + "/" + pl.path
+		if _, dup := expected[key]; dup {
+			return fmt.Errorf("engine-build.json: artifact keys collide")
+		}
+		expected[key] = winBuildArtifact{SHA256: pl.sha256, Bytes: pl.bytes}
+	}
+	if len(artifacts) != len(expected) {
+		return fmt.Errorf("engine-build.json: artifacts do not match the pinned module resources")
+	}
+	for key, art := range artifacts {
+		if !winSafeArtifactKey(key) {
+			return fmt.Errorf("engine-build.json: unsafe artifact path")
+		}
+		want, ok := expected[key]
+		if !ok {
+			return fmt.Errorf("engine-build.json: unexpected artifact path")
+		}
+		if art.Bytes <= 0 || !winIsLowerHex(art.SHA256, 64) || art.Bytes != want.Bytes || art.SHA256 != want.SHA256 {
+			return fmt.Errorf("engine-build.json: artifact does not match the pinned module resource")
+		}
+	}
+	for key := range expected {
+		if _, ok := artifacts[key]; !ok {
+			return fmt.Errorf("engine-build.json: artifacts are missing a pinned module resource")
+		}
+	}
+	return nil
+}
+
+// winApplyFullManifest validates the full group as a unit. Any present field
+// requires all four; all absent keeps the legacy basic manifest accepted.
+func winApplyFullManifest(doc winBuildDoc, m *winModule, pin winPinnedOrigin, abs, workerPath string) error {
+	present := 0
+	if len(bytes.TrimSpace(doc.Source)) > 0 {
+		present++
+	}
+	if len(bytes.TrimSpace(doc.Patches)) > 0 {
+		present++
+	}
+	if len(bytes.TrimSpace(doc.Artifacts)) > 0 {
+		present++
+	}
+	if len(bytes.TrimSpace(doc.Capabilities)) > 0 {
+		present++
+	}
+	if present == 0 {
+		return nil
+	}
+	if present != 4 {
+		return fmt.Errorf("engine-build.json: source, patches, artifacts and capabilities must all be present")
+	}
+	var src winBuildProvenance
+	if err := winDecodeStrictField(doc.Source, "source", &src); err != nil {
+		return err
+	}
+	var patches []winBuildPatch
+	if err := winDecodeStrictField(doc.Patches, "patches", &patches); err != nil {
+		return err
+	}
+	var artifacts map[string]winBuildArtifact
+	if err := winDecodeStrictField(doc.Artifacts, "artifacts", &artifacts); err != nil {
+		return err
+	}
+	var caps Capabilities
+	if err := winDecodeStrictField(doc.Capabilities, "capabilities", &caps); err != nil {
+		return err
+	}
+	if err := winValidateFullSource(src, patches); err != nil {
+		return err
+	}
+	if err := winValidateDeclaredCapabilities(caps); err != nil {
+		return err
+	}
+	if err := winValidateFullArtifacts(artifacts, pin, abs, workerPath); err != nil {
+		return err
+	}
+	m.declaredCaps = &caps
+	m.fullManifest = true
+	return nil
+}
+
+var procFreeLibrary = kernel32.NewProc("FreeLibrary")
+
+func winFreeLibrary(h uintptr) {
+	if h != 0 {
+		procFreeLibrary.Call(h)
+	}
+}
+
+// verifyLiveCapabilities enforces that a full manifest's declared capability
+// snapshot is exactly what the loaded Core reports. Legacy basic manifests
+// have no declaration and keep their existing behavior.
+func (m *winModule) verifyLiveCapabilities(live Capabilities) error {
+	if m == nil || m.declaredCaps == nil {
+		return nil
+	}
+	// Normalize the live snapshot through the same wire shape the host sees in
+	// helloAck before comparing. This keeps nil/empty slice semantics identical
+	// to the host DeepEqual without masking any value or order difference.
+	raw, err := json.Marshal(live)
+	if err != nil {
+		return fmt.Errorf("engine-build.json capabilities can't be compared")
+	}
+	var liveWire Capabilities
+	if err := json.Unmarshal(raw, &liveWire); err != nil {
+		return fmt.Errorf("engine-build.json capabilities can't be compared")
+	}
+	if !reflect.DeepEqual(*m.declaredCaps, liveWire) {
+		return fmt.Errorf("engine-build.json capabilities do not match the loaded engine")
+	}
+	return nil
+}
+
 // validateWindowsModule checks engine-build.json, the pinned origin, the DLL
 // bytes/versions and the license texts before any DLL is loaded. It is the
 // worker-startup gate; the host protocol never sees a partially validated set.
 func validateWindowsModule(moduleDir string) (*winModule, error) {
+	return validateWindowsModuleAt(moduleDir, "")
+}
+
+// validateWindowsModuleAt is validateWindowsModule with an explicit worker
+// executable path. Production passes "" and resolves os.Executable(); tests use
+// a synthetic worker file so full-manifest artifact keys can be exercised
+// without running the real worker binary.
+func validateWindowsModuleAt(moduleDir, workerPath string) (*winModule, error) {
 	abs, err := filepath.Abs(moduleDir)
 	if err != nil {
 		return nil, fmt.Errorf("module directory: %w", err)
@@ -291,9 +783,13 @@ func validateWindowsModule(moduleDir string) (*winModule, error) {
 	if err != nil {
 		return nil, fmt.Errorf("engine-build.json: %w", err)
 	}
+	if err := winValidateEngineBuildJSON(data); err != nil {
+		return nil, err
+	}
 	var doc winBuildDoc
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
+	dec.UseNumber()
 	if err := dec.Decode(&doc); err != nil {
 		return nil, fmt.Errorf("engine-build.json: %w", err)
 	}
@@ -476,6 +972,9 @@ func validateWindowsModule(moduleDir string) (*winModule, error) {
 	m := &winModule{dir: abs, originKind: pin.kind, arch: pin.arch, licenses: licenses, writeEnabled: writeEnabled}
 	for _, pf := range pin.files {
 		m.files = append(m.files, winModuleFile{name: pf.name, role: pf.role, sha256: pf.sha256, version: pf.version, versionSource: pf.versionSource})
+	}
+	if err := winApplyFullManifest(doc, m, pin, abs, workerPath); err != nil {
+		return nil, err
 	}
 	return m, nil
 }

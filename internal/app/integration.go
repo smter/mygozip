@@ -138,6 +138,20 @@ func (i *Integration) Cleanup(ctx context.Context, plan integration.Plan, confir
 	return cloneIntegrationResult(result), err
 }
 
+// CurrentPolicy returns the core's read-only trusted policy view. It never
+// mutates, never creates the state directory, and never calls the registration
+// cleaner. The returned view is a deep copy; callers must fail closed unless
+// trusted is true. Errors are reserved for context, state, adapter
+// observation/compile failures, or invalid adapter data; untrusted observable
+// states return trusted=false with a stable view.Reason.
+func (i *Integration) CurrentPolicy(ctx context.Context) (integration.PolicyView, bool, error) {
+	view, trusted, err := i.manager.CurrentPolicy(ctx)
+	if err != nil {
+		return integration.PolicyView{}, false, err
+	}
+	return cloneIntegrationPolicyView(view), trusted, nil
+}
+
 // PlanRegistrationCleanup returns the macOS uninstall registration cleanup
 // plan bound to the facade's configured StateDir. It is read-only and is not
 // part of core integration.Manager; a non-macOS adapter (or any adapter that
@@ -187,6 +201,20 @@ func cloneIntegrationDesired(in integration.Desired) integration.Desired {
 	out := in
 	if in.CommandIDs != nil {
 		out.CommandIDs = append([]string{}, in.CommandIDs...)
+	}
+	return out
+}
+
+func cloneIntegrationPolicyView(in integration.PolicyView) integration.PolicyView {
+	out := in
+	out.Policy = cloneIntegrationPolicy(in.Policy)
+	return out
+}
+
+func cloneIntegrationPolicy(in integration.Policy) integration.Policy {
+	out := in
+	if in.CommandIDs != nil {
+		out.CommandIDs = append([]string(nil), in.CommandIDs...)
 	}
 	return out
 }

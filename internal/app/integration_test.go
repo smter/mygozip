@@ -3,26 +3,32 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf16"
 
 	"mygozip/internal/integration"
 	"mygozip/internal/integrationmac"
+	"mygozip/internal/integrationwin"
 )
 
-// The tests in this file use only in-memory fake adapters and a private
-// t.TempDir state directory. They never execute pluginkit, lsregister,
-// defaults, PowerShell, registry or package operations, and they never call
-// the real integrationwin/integrationmac adapters.
+// The tests in this file use in-memory fake adapters and private t.TempDir
+// state directories. A few adapter-level tests construct the real
+// integrationmac/integrationwin adapters with fake dependencies; they never
+// execute pluginkit, lsregister, defaults, PowerShell, registry or package
+// operations.
 
 type integrationFakeKey struct {
 	component integration.Component
@@ -216,6 +222,11 @@ func (a *integrationFakeAdapter) Compile(ctx context.Context, desired integratio
 		)
 	}
 	return out, nil
+}
+
+// PolicyItemID is the pure explicit selector used by the trusted policy view.
+func (a *integrationFakeAdapter) PolicyItemID() integration.ItemID {
+	return "menu:policy"
 }
 
 func (a *integrationFakeAdapter) Mutate(ctx context.Context, m integration.Mutation) error {
@@ -2002,6 +2013,18 @@ func (r *integrationMacTestRunner) Run(ctx context.Context, cmd integrationmac.C
 		}
 		r.mu.Unlock()
 		return integrationmac.CommandResult{}, nil
+	case integrationmac.CmdPluginkitElectUse, integrationmac.CmdPluginkitElectIgnore:
+		r.mu.Lock()
+		if len(cmd.Args) == 4 && cmd.Args[0] == "-e" && cmd.Args[2] == "-i" && cmd.Args[3] == integrationmac.ExtensionBundleIdentifier {
+			switch cmd.Args[1] {
+			case "use":
+				r.election = "+"
+			case "ignore":
+				r.election = "-"
+			}
+		}
+		r.mu.Unlock()
+		return integrationmac.CommandResult{}, nil
 	case integrationmac.CmdLSRegisterUnregister:
 		return integrationmac.CommandResult{}, nil
 	default:
@@ -2303,5 +2326,744 @@ func TestIntegrationRealMacRegistrationBindingAndRemoval(t *testing.T) {
 	}
 	if !hasRemove || !hasUnregister {
 		t.Fatalf("explicit removal commands: remove=%v unregister=%v", hasRemove, hasUnregister)
+	}
+}
+
+func integrationPolicyDesired(legacy bool, lang integration.Language) integration.Desired {
+	ids := []string{"archive.open", "archive.extract.smart"}
+	if legacy {
+		ids = append(ids, integration.LegacyPolicyCommandIDs()...)
+	}
+	return integration.Desired{
+		ContextMenu:  true,
+		CommandIDs:   ids,
+		LegacyExtras: legacy,
+		Language:     lang,
+	}
+}
+
+func integrationPolicyRequireTrusted(t *testing.T, it *Integration, desired integration.Desired) integration.PolicyView {
+	t.Helper()
+	want, err := integration.ResolvePolicy(desired, "manifest-1")
+	if err != nil {
+		t.Fatalf("ResolvePolicy: %v", err)
+	}
+	view, trusted, err := it.CurrentPolicy(context.Background())
+	if err != nil {
+		t.Fatalf("CurrentPolicy error = %v", err)
+	}
+	if !trusted {
+		t.Fatalf("CurrentPolicy trusted = false reason=%q, want true", view.Reason)
+	}
+	if view.Reason != "" {
+		t.Fatalf("trusted view reason = %q, want empty", view.Reason)
+	}
+	if view.Platform != "testos" {
+		t.Fatalf("platform = %q, want testos", view.Platform)
+	}
+	if !reflect.DeepEqual(view.Policy, want) {
+		t.Fatalf("policy = %+v, want %+v", view.Policy, want)
+	}
+	if err := view.Policy.Validate(); err != nil {
+		t.Fatalf("trusted policy Validate: %v", err)
+	}
+	return view
+}
+
+func integrationPolicyRequireUntrusted(t *testing.T, it *Integration, wantReason string) integration.PolicyView {
+	t.Helper()
+	view, trusted, err := it.CurrentPolicy(context.Background())
+	if err != nil {
+		t.Fatalf("CurrentPolicy error = %v, want false/nil", err)
+	}
+	if trusted {
+		t.Fatalf("CurrentPolicy trusted = true, want false (%s); view=%+v", wantReason, view)
+	}
+	if view.Reason != wantReason {
+		t.Fatalf("reason = %q, want %q", view.Reason, wantReason)
+	}
+	if view.Policy.Version != 0 || view.Policy.ManifestVersion != "" || view.Policy.Language != "" || view.Policy.LegacyExtras || len(view.Policy.CommandIDs) != 0 {
+		t.Fatalf("untrusted view carries policy: %+v", view.Policy)
+	}
+	return view
+}
+
+func TestIntegrationCurrentPolicyTrustedDeepCopyAndNoSideEffects(t *testing.T) {
+	ctx := context.Background()
+	fa := newIntegrationFake("zip")
+	cleaner := newIntegrationCleanerFake(fa)
+	stateDir := filepath.Join(t.TempDir(), "state")
+	it := integrationFakeNewFacade(t, cleaner, stateDir)
+	desired := integrationPolicyDesired(true, integration.LanguageChineseSimplified)
+	plan, err := it.Plan(ctx, desired)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	res, err := it.Apply(ctx, plan, integrationFakeConfirm(plan))
+	if err != nil || !res.Complete {
+		t.Fatalf("Apply: complete=%v err=%v result=%+v", res.Complete, err, res)
+	}
+	before := fa.counts()
+	planCallsBefore, removeCallsBefore := cleaner.counts()
+	view := integrationPolicyRequireTrusted(t, it, desired)
+	if !view.Policy.LegacyExtras || view.Policy.Language != integration.LanguageChineseSimplified {
+		t.Fatalf("trusted policy flags = legacy:%v language:%q", view.Policy.LegacyExtras, view.Policy.Language)
+	}
+	after := fa.counts()
+	if after.mutateAttempts != before.mutateAttempts || after.applied != before.applied {
+		t.Fatalf("CurrentPolicy mutated adapter: before=%+v after=%+v", before, after)
+	}
+	planCallsAfter, removeCallsAfter := cleaner.counts()
+	if planCallsAfter != planCallsBefore || removeCallsAfter != removeCallsBefore {
+		t.Fatalf("CurrentPolicy called registration cleaner: before=%d/%d after=%d/%d", planCallsBefore, removeCallsBefore, planCallsAfter, removeCallsAfter)
+	}
+	if len(view.Policy.CommandIDs) == 0 {
+		t.Fatal("trusted policy has no command IDs")
+	}
+	view.Policy.CommandIDs[0] = "mutated.command"
+	view.Policy.LegacyExtras = false
+	again := integrationPolicyRequireTrusted(t, it, desired)
+	if again.Policy.CommandIDs[0] == "mutated.command" || !again.Policy.LegacyExtras {
+		t.Fatalf("returned policy aliases internal state: %+v", again.Policy)
+	}
+}
+
+func TestIntegrationCurrentPolicyReflectsCurrentAppliedPolicy(t *testing.T) {
+	ctx := context.Background()
+	fa := newIntegrationFake("zip")
+	stateDir := filepath.Join(t.TempDir(), "state")
+	it := integrationFakeNewFacade(t, fa, stateDir)
+	plain := integrationPolicyDesired(false, integration.LanguageEnglish)
+	plan, err := it.Plan(ctx, plain)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if res, err := it.Apply(ctx, plan, integrationFakeConfirm(plan)); err != nil || !res.Complete {
+		t.Fatalf("Apply plain: complete=%v err=%v", res.Complete, err)
+	}
+	view := integrationPolicyRequireTrusted(t, it, plain)
+	if view.Policy.LegacyExtras {
+		t.Fatalf("legacy flag unexpectedly true: %+v", view.Policy)
+	}
+	legacy := integrationPolicyDesired(true, integration.LanguageChineseSimplified)
+	plan, err = it.Plan(ctx, legacy)
+	if err != nil {
+		t.Fatalf("Plan legacy: %v", err)
+	}
+	if res, err := it.Apply(ctx, plan, integrationFakeConfirm(plan)); err != nil || !res.Complete {
+		t.Fatalf("Apply legacy: complete=%v err=%v", res.Complete, err)
+	}
+	view = integrationPolicyRequireTrusted(t, it, legacy)
+	if !view.Policy.LegacyExtras || view.Policy.Language != integration.LanguageChineseSimplified {
+		t.Fatalf("updated policy flags = legacy:%v language:%q", view.Policy.LegacyExtras, view.Policy.Language)
+	}
+	plan, err = it.Plan(ctx, plain)
+	if err != nil {
+		t.Fatalf("Plan plain again: %v", err)
+	}
+	if res, err := it.Apply(ctx, plan, integrationFakeConfirm(plan)); err != nil || !res.Complete {
+		t.Fatalf("Apply plain again: complete=%v err=%v", res.Complete, err)
+	}
+	view = integrationPolicyRequireTrusted(t, it, plain)
+	if view.Policy.LegacyExtras {
+		t.Fatalf("legacy flag stuck true: %+v", view.Policy)
+	}
+}
+
+func TestIntegrationCurrentPolicyUntrustedAndErrors(t *testing.T) {
+	ctx := context.Background()
+	t.Run("no state", func(t *testing.T) {
+		fa := newIntegrationFake("zip")
+		stateDir := filepath.Join(t.TempDir(), "missing")
+		it := integrationFakeNewFacade(t, fa, stateDir)
+		view, trusted, err := it.CurrentPolicy(ctx)
+		if err != nil || trusted {
+			t.Fatalf("CurrentPolicy = trusted:%v err:%v, want false/nil", trusted, err)
+		}
+		if view.Reason != integration.PolicyReasonNoState {
+			t.Fatalf("reason = %q, want %q", view.Reason, integration.PolicyReasonNoState)
+		}
+		if _, statErr := os.Stat(stateDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("CurrentPolicy created state dir: stat err=%v", statErr)
+		}
+		counts := fa.counts()
+		if counts.compile != 0 || counts.mutateAttempts != 0 || counts.applied != 0 {
+			t.Fatalf("adapter counts = %+v, want no compile/mutate", counts)
+		}
+	})
+	t.Run("context disabled", func(t *testing.T) {
+		fa := newIntegrationFake("zip")
+		it := integrationFakeNewFacade(t, fa, filepath.Join(t.TempDir(), "state"))
+		plan, err := it.Plan(ctx, integration.Desired{OpenWith: true})
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		if res, err := it.Apply(ctx, plan, integrationFakeConfirm(plan)); err != nil || !res.Complete {
+			t.Fatalf("Apply: complete=%v err=%v", res.Complete, err)
+		}
+		integrationPolicyRequireUntrusted(t, it, integration.PolicyReasonContextDisabled)
+	})
+	t.Run("read only", func(t *testing.T) {
+		fa := newIntegrationFake("zip")
+		it := integrationFakeNewFacade(t, fa, filepath.Join(t.TempDir(), "state"))
+		desired := integrationPolicyDesired(false, integration.LanguageEnglish)
+		plan, err := it.Plan(ctx, desired)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		if res, err := it.Apply(ctx, plan, integrationFakeConfirm(plan)); err != nil || !res.Complete {
+			t.Fatalf("Apply: complete=%v err=%v", res.Complete, err)
+		}
+		fa.setInfo(func(p *integration.PlatformInfo) { p.ContextMenu.ReadOnly = true })
+		integrationPolicyRequireUntrusted(t, it, integration.PolicyReasonReadOnly)
+	})
+	t.Run("manifest mismatch", func(t *testing.T) {
+		fa := newIntegrationFake("zip")
+		it := integrationFakeNewFacade(t, fa, filepath.Join(t.TempDir(), "state"))
+		desired := integrationPolicyDesired(false, integration.LanguageEnglish)
+		plan, err := it.Plan(ctx, desired)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		if res, err := it.Apply(ctx, plan, integrationFakeConfirm(plan)); err != nil || !res.Complete {
+			t.Fatalf("Apply: complete=%v err=%v", res.Complete, err)
+		}
+		fa.setInfo(func(p *integration.PlatformInfo) { p.ManifestVersion = "manifest-2" })
+		integrationPolicyRequireUntrusted(t, it, integration.PolicyReasonManifestMismatch)
+	})
+	t.Run("other target missing", func(t *testing.T) {
+		fa := newIntegrationFake("zip")
+		it := integrationFakeNewFacade(t, fa, filepath.Join(t.TempDir(), "state"))
+		desired := integrationPolicyDesired(false, integration.LanguageEnglish)
+		plan, err := it.Plan(ctx, desired)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		if res, err := it.Apply(ctx, plan, integrationFakeConfirm(plan)); err != nil || !res.Complete {
+			t.Fatalf("Apply: complete=%v err=%v", res.Complete, err)
+		}
+		fa.removeItem(integration.ComponentContextMenu, "menu:handler")
+		integrationPolicyRequireUntrusted(t, it, integration.PolicyReasonItemMissing)
+	})
+	t.Run("drift and restore", func(t *testing.T) {
+		fa := newIntegrationFake("zip")
+		it := integrationFakeNewFacade(t, fa, filepath.Join(t.TempDir(), "state"))
+		desired := integrationPolicyDesired(false, integration.LanguageEnglish)
+		plan, err := it.Plan(ctx, desired)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		if res, err := it.Apply(ctx, plan, integrationFakeConfirm(plan)); err != nil || !res.Complete {
+			t.Fatalf("Apply: complete=%v err=%v", res.Complete, err)
+		}
+		original, ok := fa.liveItem(integration.ComponentContextMenu, "menu:policy")
+		if !ok {
+			t.Fatal("policy item missing after apply")
+		}
+		fa.setItem(integration.Item{Component: integration.ComponentContextMenu, ID: "menu:policy", Value: "drift"})
+		integrationPolicyRequireUntrusted(t, it, integration.PolicyReasonFingerprintMismatch)
+		fa.setItem(original)
+		integrationPolicyRequireTrusted(t, it, desired)
+	})
+	t.Run("info error", func(t *testing.T) {
+		fa := newIntegrationFake("zip")
+		it := integrationFakeNewFacade(t, fa, filepath.Join(t.TempDir(), "state"))
+		boom := errors.New("info boom")
+		fa.setInfoErr(boom)
+		_, trusted, err := it.CurrentPolicy(ctx)
+		if !errors.Is(err, boom) || trusted {
+			t.Fatalf("CurrentPolicy = trusted:%v err:%v, want info boom", trusted, err)
+		}
+	})
+	t.Run("inspect error", func(t *testing.T) {
+		fa := newIntegrationFake("zip")
+		it := integrationFakeNewFacade(t, fa, filepath.Join(t.TempDir(), "state"))
+		boom := errors.New("inspect boom")
+		fa.setInspectErr(boom)
+		_, trusted, err := it.CurrentPolicy(ctx)
+		if !errors.Is(err, boom) || trusted {
+			t.Fatalf("CurrentPolicy = trusted:%v err:%v, want inspect boom", trusted, err)
+		}
+	})
+	t.Run("compile error", func(t *testing.T) {
+		fa := newIntegrationFake("zip")
+		it := integrationFakeNewFacade(t, fa, filepath.Join(t.TempDir(), "state"))
+		desired := integrationPolicyDesired(false, integration.LanguageEnglish)
+		plan, err := it.Plan(ctx, desired)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		if res, err := it.Apply(ctx, plan, integrationFakeConfirm(plan)); err != nil || !res.Complete {
+			t.Fatalf("Apply: complete=%v err=%v", res.Complete, err)
+		}
+		boom := errors.New("compile boom")
+		fa.mu.Lock()
+		fa.compileErr = boom
+		fa.mu.Unlock()
+		_, trusted, err := it.CurrentPolicy(ctx)
+		if !errors.Is(err, boom) || trusted {
+			t.Fatalf("CurrentPolicy = trusted:%v err:%v, want compile boom", trusted, err)
+		}
+	})
+	t.Run("context canceled", func(t *testing.T) {
+		fa := newIntegrationFake("zip")
+		it := integrationFakeNewFacade(t, fa, filepath.Join(t.TempDir(), "state"))
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		_, trusted, err := it.CurrentPolicy(canceled)
+		if !errors.Is(err, context.Canceled) || trusted {
+			t.Fatalf("CurrentPolicy = trusted:%v err:%v, want context.Canceled", trusted, err)
+		}
+	})
+}
+
+func TestIntegrationCurrentPolicyPerCallHints(t *testing.T) {
+	ctx := context.Background()
+	fa := newIntegrationFake("zip")
+	stateDir := filepath.Join(t.TempDir(), "state")
+	it := integrationFakeNewFacade(t, fa, stateDir)
+	desired := integrationPolicyDesired(false, integration.LanguageEnglish)
+	plan, err := it.Plan(ctx, desired)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if res, err := it.Apply(ctx, plan, integrationFakeConfirm(plan)); err != nil || !res.Complete {
+		t.Fatalf("Apply: complete=%v err=%v", res.Complete, err)
+	}
+	policyItem, ok := fa.liveItem(integration.ComponentContextMenu, "menu:policy")
+	if !ok {
+		t.Fatal("policy item missing after apply")
+	}
+	fa.hide(policyItem)
+	fa.resetHints()
+	integrationPolicyRequireTrusted(t, it, desired)
+	hints := fa.hints()
+	if len(hints) != 1 {
+		t.Fatalf("hint calls = %d, want 1", len(hints))
+	}
+	claimIDs := integrationFakeClaimIDs(t, stateDir)
+	want := make([]integration.ItemID, len(claimIDs))
+	for i, id := range claimIDs {
+		want[i] = integration.ItemID(id)
+	}
+	if !integrationFakeEqualIDs(hints[0], want) {
+		t.Fatalf("hint ids = %v, want sorted state ids %v", hints[0], want)
+	}
+}
+
+type integrationMacPolicyStore struct {
+	mu            sync.Mutex
+	policy        string
+	policyPresent bool
+	marker        string
+	markerPresent bool
+	writes        int
+}
+
+func (s *integrationMacPolicyStore) ReadPolicy(ctx context.Context, appGroup string) (integrationmac.PolicyState, error) {
+	if err := ctx.Err(); err != nil {
+		return integrationmac.PolicyState{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return integrationmac.PolicyState{
+		Policy:        s.policy,
+		PolicyPresent: s.policyPresent,
+		Marker:        s.marker,
+		MarkerPresent: s.markerPresent,
+	}, nil
+}
+
+func (s *integrationMacPolicyStore) WritePolicy(ctx context.Context, appGroup, value string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.policy = value
+	s.policyPresent = true
+	s.marker = integrationmac.SelfMarkerValue
+	s.markerPresent = true
+	s.writes++
+	return nil
+}
+
+func (s *integrationMacPolicyStore) DeletePolicy(ctx context.Context, appGroup string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.policy = ""
+	s.policyPresent = false
+	s.marker = ""
+	s.markerPresent = false
+	return nil
+}
+
+func (s *integrationMacPolicyStore) writeCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writes
+}
+
+func TestIntegrationRealMacCurrentPolicySelectorAndTrustedView(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS adapter trusted policy test uses the macOS platform observation")
+	}
+	ctx := context.Background()
+	root, home, bundle, appex, team, group, manifest := integrationMacTestEnv(t)
+	runner := &integrationMacTestRunner{bundlePath: bundle, appexPath: appex, registered: true}
+	signatures := &integrationMacTestSignatures{team: team, group: group}
+	store := &integrationMacPolicyStore{}
+	adapter, err := integrationmac.New(integrationmac.Config{
+		BundlePath:     bundle,
+		AppGroup:       group,
+		ExpectedTeamID: team,
+		Manifest:       manifest,
+	}, integrationmac.Deps{
+		Runner:     runner,
+		Signatures: signatures,
+		Store:      store,
+		HomeDir:    home,
+	})
+	if err != nil {
+		t.Fatalf("integrationmac.New: %v", err)
+	}
+	if got, want := adapter.PolicyItemID(), integration.ItemID(integrationmac.PolicyItemID); got != want {
+		t.Fatalf("mac PolicyItemID = %q, want %q", got, want)
+	}
+	desired := integration.Desired{ContextMenu: true, CommandIDs: []string{"archive.open", "archive.extract.smart"}, LegacyExtras: false, Language: integration.LanguageEnglish}
+	target, err := adapter.Compile(ctx, desired)
+	if err != nil {
+		t.Fatalf("mac Compile: %v", err)
+	}
+	selectorMatches := 0
+	for _, item := range target {
+		if item.ID != adapter.PolicyItemID() {
+			continue
+		}
+		selectorMatches++
+		if item.Component != integration.ComponentContextMenu {
+			t.Fatalf("mac policy selector item component = %q, want contextMenu", item.Component)
+		}
+	}
+	if selectorMatches != 1 {
+		t.Fatalf("mac Compile policy selector matches = %d, want 1; target=%+v", selectorMatches, target)
+	}
+	info, err := adapter.Info(ctx)
+	if err != nil {
+		t.Fatalf("mac Info: %v", err)
+	}
+	stateDir := filepath.Join(root, "state-policy")
+	it := integrationFakeNewFacade(t, adapter, stateDir)
+	plan, err := it.Plan(ctx, desired)
+	if err != nil {
+		t.Fatalf("mac Plan: %v", err)
+	}
+	if len(plan.Blockers) != 0 {
+		t.Fatalf("mac Plan blockers = %+v", plan.Blockers)
+	}
+	res, err := it.Apply(ctx, plan, integrationFakeConfirm(plan))
+	if err != nil || !res.Complete {
+		t.Fatalf("mac Apply: complete=%v err=%v result=%+v", res.Complete, err, res)
+	}
+	writesBefore := store.writeCount()
+	commandsBefore := len(runner.snapshot())
+	view, trusted, err := it.CurrentPolicy(ctx)
+	if err != nil {
+		t.Fatalf("mac CurrentPolicy: %v", err)
+	}
+	if !trusted {
+		t.Fatalf("mac CurrentPolicy trusted = false reason=%q", view.Reason)
+	}
+	if view.Platform != info.Platform {
+		t.Fatalf("mac view platform = %q, want %q", view.Platform, info.Platform)
+	}
+	want, err := integration.ResolvePolicy(desired, info.ManifestVersion)
+	if err != nil {
+		t.Fatalf("ResolvePolicy: %v", err)
+	}
+	if !reflect.DeepEqual(view.Policy, want) {
+		t.Fatalf("mac policy = %+v, want %+v", view.Policy, want)
+	}
+	if err := view.Policy.Validate(); err != nil {
+		t.Fatalf("mac policy Validate: %v", err)
+	}
+	if store.writeCount() != writesBefore {
+		t.Fatalf("mac CurrentPolicy wrote policy store: before=%d after=%d", writesBefore, store.writeCount())
+	}
+	integrationMacTestRequireNoMutation(t, runner.snapshot()[commandsBefore:])
+}
+
+// ---- real integrationwin adapter with fake dependencies ------------------
+
+type integrationWinRegKey struct {
+	key  string
+	name string
+}
+
+type integrationWinTestRegistry struct {
+	mu   sync.Mutex
+	vals map[integrationWinRegKey]integrationwin.RegistryValue
+}
+
+func newIntegrationWinTestRegistry() *integrationWinTestRegistry {
+	return &integrationWinTestRegistry{vals: map[integrationWinRegKey]integrationwin.RegistryValue{}}
+}
+
+func integrationWinCloneValue(v integrationwin.RegistryValue) integrationwin.RegistryValue {
+	return integrationwin.RegistryValue{Type: v.Type, Data: append([]byte(nil), v.Data...)}
+}
+
+func (r *integrationWinTestRegistry) Get(ctx context.Context, key, name string) (integrationwin.RegistryValue, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return integrationwin.RegistryValue{}, false, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	v, ok := r.vals[integrationWinRegKey{key: key, name: name}]
+	if !ok {
+		return integrationwin.RegistryValue{}, false, nil
+	}
+	return integrationWinCloneValue(v), true, nil
+}
+
+func (r *integrationWinTestRegistry) Set(ctx context.Context, key, name string, value integrationwin.RegistryValue) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.vals[integrationWinRegKey{key: key, name: name}] = integrationWinCloneValue(value)
+	return nil
+}
+
+func (r *integrationWinTestRegistry) Delete(ctx context.Context, key, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	k := integrationWinRegKey{key: key, name: name}
+	if _, ok := r.vals[k]; !ok {
+		return errors.New("integrationWinTestRegistry: value does not exist")
+	}
+	delete(r.vals, k)
+	return nil
+}
+
+func (r *integrationWinTestRegistry) DeleteKeyIfEmpty(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for k := range r.vals {
+		if k.key == key || strings.HasPrefix(k.key, key+`\`) {
+			return nil
+		}
+	}
+	return nil
+}
+
+func (r *integrationWinTestRegistry) ListValues(ctx context.Context, key string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var names []string
+	for k := range r.vals {
+		if k.key == key {
+			names = append(names, k.name)
+		}
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+type integrationWinTestFiles struct {
+	mu    sync.Mutex
+	files map[string][]byte
+}
+
+func (f *integrationWinTestFiles) Stat(ctx context.Context, path string) (integrationwin.FileStat, error) {
+	if err := ctx.Err(); err != nil {
+		return integrationwin.FileStat{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	data, ok := f.files[path]
+	if !ok {
+		return integrationwin.FileStat{}, errors.New("integrationWinTestFiles: file does not exist")
+	}
+	return integrationwin.FileStat{Size: int64(len(data))}, nil
+}
+
+func (f *integrationWinTestFiles) ReadAt(ctx context.Context, path string, offset int64, length int) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	data, ok := f.files[path]
+	if !ok {
+		return nil, errors.New("integrationWinTestFiles: file does not exist")
+	}
+	if offset < 0 || offset > int64(len(data)) {
+		return nil, errors.New("integrationWinTestFiles: offset out of range")
+	}
+	end := int(offset) + length
+	if end > len(data) {
+		end = len(data)
+	}
+	return append([]byte(nil), data[int(offset):end]...), nil
+}
+
+func integrationWinPEDLL(machine uint16) []byte {
+	data := make([]byte, 0x100)
+	data[0] = 'M'
+	data[1] = 'Z'
+	binary.LittleEndian.PutUint32(data[0x3c:0x40], 0x80)
+	copy(data[0x80:], []byte{'P', 'E', 0, 0})
+	binary.LittleEndian.PutUint16(data[0x84:0x86], machine)
+	return data
+}
+
+type integrationWinTestSystem struct {
+	build int
+	arch  integrationwin.Arch
+}
+
+func (s integrationWinTestSystem) OSBuild(ctx context.Context) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return s.build, nil
+}
+
+func (s integrationWinTestSystem) NativeArch(ctx context.Context) (integrationwin.Arch, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return s.arch, nil
+}
+
+type integrationWinTestProcesses struct{}
+
+func (integrationWinTestProcesses) Run(ctx context.Context, cmd integrationwin.Command) (integrationwin.CommandResult, error) {
+	if err := ctx.Err(); err != nil {
+		return integrationwin.CommandResult{}, err
+	}
+	if len(cmd.Args) == 5 && cmd.Args[3] == "-EncodedCommand" {
+		raw, err := base64.StdEncoding.DecodeString(cmd.Args[4])
+		if err == nil && len(raw)%2 == 0 {
+			units := make([]uint16, len(raw)/2)
+			for i := range units {
+				units[i] = binary.LittleEndian.Uint16(raw[i*2:])
+			}
+			script := string(utf16.Decode(units))
+			if strings.Contains(script, "Get-AppxPackage") {
+				return integrationwin.CommandResult{ExitCode: 0, Stdout: []byte("[]")}, nil
+			}
+		}
+	}
+	return integrationwin.CommandResult{}, fmt.Errorf("unexpected PowerShell invocation: %v", cmd.Args)
+}
+
+func TestIntegrationRealWindowsCurrentPolicySelectorAndTrustedView(t *testing.T) {
+	ctx := context.Background()
+	const installDir = `C:\Program Files\MyGoZip`
+	reg := newIntegrationWinTestRegistry()
+	files := &integrationWinTestFiles{files: map[string][]byte{
+		installDir + `\shell\MyGoZipShell.dll`: integrationWinPEDLL(0x8664),
+	}}
+	manifest := integrationwin.GeneratedManifest{
+		ManifestVersion:    "sha256:" + strings.Repeat("a1", 32),
+		ReadableExtensions: []string{"7z", "zip"},
+		LegacyCLSID:        "b943b142-32e7-4894-b9d9-e9845d0f31d7",
+		ModernCLSID:        "1eb64d24-4892-464e-82b7-fae84ee29b39",
+	}
+	adapter, err := integrationwin.New(integrationwin.Options{
+		InstallDir:    installDir,
+		AppVersion:    "1.2.3",
+		PowerShellExe: `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`,
+		Manifest:      manifest,
+		Package: integrationwin.PackageConfig{
+			IdentityName: "MyGoZip.Shell",
+			Publisher:    "CN=MyGoZip Test",
+			Version:      "1.2.3.4",
+		},
+		Deps: integrationwin.Deps{
+			Registry:  reg,
+			Processes: integrationWinTestProcesses{},
+			Files:     files,
+			System:    integrationWinTestSystem{build: 19045, arch: integrationwin.ArchAMD64},
+		},
+	})
+	if err != nil {
+		t.Fatalf("integrationwin.New: %v", err)
+	}
+	if got, want := adapter.PolicyItemID(), integration.ItemID("reg:Software\\MyGoZip\\Integration|Policy"); got != want {
+		t.Fatalf("windows PolicyItemID = %q, want %q", got, want)
+	}
+	desired := integration.Desired{ContextMenu: true, CommandIDs: []string{"archive.open", "archive.extract.smart"}, LegacyExtras: false, Language: integration.LanguageEnglish}
+	target, err := adapter.Compile(ctx, desired)
+	if err != nil {
+		t.Fatalf("windows Compile: %v", err)
+	}
+	selectorMatches := 0
+	for _, item := range target {
+		if item.ID != adapter.PolicyItemID() {
+			continue
+		}
+		selectorMatches++
+		if item.Component != integration.ComponentContextMenu {
+			t.Fatalf("windows policy selector item component = %q, want contextMenu", item.Component)
+		}
+	}
+	if selectorMatches != 1 {
+		t.Fatalf("windows Compile policy selector matches = %d, want 1; target=%+v", selectorMatches, target)
+	}
+	info, err := adapter.Info(ctx)
+	if err != nil {
+		t.Fatalf("windows Info: %v", err)
+	}
+	if info.Platform != integrationwin.PlatformName || info.ContextMenu.Mode != integrationwin.ModeLegacyContextMenu {
+		t.Fatalf("windows info = %+v, want legacy context menu", info)
+	}
+	stateDir := filepath.Join(t.TempDir(), "state")
+	it := integrationFakeNewFacade(t, adapter, stateDir)
+	plan, err := it.Plan(ctx, desired)
+	if err != nil {
+		t.Fatalf("windows Plan: %v", err)
+	}
+	if len(plan.Blockers) != 0 {
+		t.Fatalf("windows Plan blockers = %+v", plan.Blockers)
+	}
+	res, err := it.Apply(ctx, plan, integrationFakeConfirm(plan))
+	if err != nil || !res.Complete {
+		t.Fatalf("windows Apply: complete=%v err=%v result=%+v", res.Complete, err, res)
+	}
+	view, trusted, err := it.CurrentPolicy(ctx)
+	if err != nil {
+		t.Fatalf("windows CurrentPolicy: %v", err)
+	}
+	if !trusted {
+		t.Fatalf("windows CurrentPolicy trusted = false reason=%q", view.Reason)
+	}
+	if view.Platform != info.Platform {
+		t.Fatalf("windows view platform = %q, want %q", view.Platform, info.Platform)
+	}
+	want, err := integration.ResolvePolicy(desired, info.ManifestVersion)
+	if err != nil {
+		t.Fatalf("ResolvePolicy: %v", err)
+	}
+	if !reflect.DeepEqual(view.Policy, want) {
+		t.Fatalf("windows policy = %+v, want %+v", view.Policy, want)
+	}
+	if err := view.Policy.Validate(); err != nil {
+		t.Fatalf("windows policy Validate: %v", err)
 	}
 }

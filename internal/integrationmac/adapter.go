@@ -404,6 +404,13 @@ func (a *Adapter) Inspect(ctx context.Context) (integration.Snapshot, error) {
 	return integration.Snapshot{Items: items}, nil
 }
 
+// PolicyItemID is a pure read-only capability used by the core trusted policy
+// view. It names the stable context-menu item carrying the canonical shared
+// policy document; it performs no I/O, reads no value, and grants no ownership.
+func (a *Adapter) PolicyItemID() integration.ItemID {
+	return integration.ItemID(PolicyItemID)
+}
+
 // Compile implements integration.Adapter. Open With is read-only and never
 // yields items; the context menu yields the canonical policy item and the use
 // election only when every prerequisite is satisfied.

@@ -474,6 +474,13 @@ func (a *Adapter) livePackageItem(ctx context.Context) (integration.Item, bool, 
 	}, true, nil
 }
 
+// PolicyItemID is a pure read-only capability used by the core trusted policy
+// view. It names the stable context-menu registry item carrying the canonical
+// policy value; it performs no I/O, reads no value, and grants no ownership.
+func (a *Adapter) PolicyItemID() integration.ItemID {
+	return integration.ItemID(regItemID(integrationKeyPath, policyValueName))
+}
+
 // Compile translates the desired configuration into the complete set of
 // target items, honouring the user's explicit per-component choice and the
 // adapter's capability/blockers: no items are returned for a disabled,

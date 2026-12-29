@@ -79,6 +79,14 @@ jobs:
         with:
           # package-windows.sh uses Python 3 for the manifest merge, zip and hashes.
           python-version: "3.12"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          # mygo.config.ts imports defineConfig from mygo-cli; install the
+          # bun.lock-pinned Node dependencies before `go tool mygo build`.
+          bun-version: "1.3.14"
+      - name: Install Node dependencies
+        shell: bash
+        run: bun install --frozen-lockfile
       - name: Build Windows x64 release package
         shell: bash
         env:

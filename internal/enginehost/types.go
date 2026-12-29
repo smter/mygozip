@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"mygozip/internal/archive"
+	"mygozip/internal/benchmark"
 )
 
 const (
@@ -66,6 +67,10 @@ const (
 	// the stage is cleaned up by its owner. I/O and invalid-request failures
 	// keep their own codes even when a cleanup also failed.
 	CodeQuotaExceeded ErrorCode = "QuotaExceeded"
+	// CodeBenchmarkFailed reports that a real benchmark ran and failed without a
+	// more specific typed status. Cancellation, unsupported method, out-of-memory
+	// admission and invalid arguments keep their own codes.
+	CodeBenchmarkFailed ErrorCode = "BenchmarkFailed"
 )
 
 // RawStatus is a status value reported by a worker done frame.
@@ -220,6 +225,10 @@ type Progress struct {
 	Completed uint64
 	Total     uint64
 	Path      string
+	// Phase and Sample are set only by benchmark progress frames; the
+	// legacy progress frame leaves them zero.
+	Phase  benchmark.Phase
+	Sample uint32
 }
 
 // Prompt is one worker prompt delivered to a Prompter. Password prompts carry

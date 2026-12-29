@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 
+	"mygozip/internal/benchmark"
 	"mygozip/internal/resourcebudget"
 )
 
@@ -265,6 +266,14 @@ type capabilitiesMsg struct {
 	ID   uint64 `json:"id"`
 }
 
+// benchmarkMsg runs one codec benchmark against the loaded codecs. It mirrors
+// the typed benchmark request and carries no path, user data or password.
+type benchmarkMsg struct {
+	Type string `json:"type"`
+	ID   uint64 `json:"id"`
+	benchmark.Request
+}
+
 type answerMsg struct {
 	Type     string  `json:"type"`
 	PromptID uint64  `json:"promptId"`
@@ -298,6 +307,7 @@ var allowedKeys = map[string]map[string]bool{
 	"cancel":          {"type": true, "id": true},
 	"inspectPaged":    {"type": true, "id": true, "path": true},
 	"itemMetadata":    {"type": true, "id": true, "path": true, "includeAttrib": true},
+	"benchmark":       {"type": true, "id": true, "method": true, "level": true, "dictionaryBytes": true, "threads": true, "iterations": true, "warmupSamples": true, "samples": true, "memoryCapBytes": true, "properties": true},
 }
 
 // decodeInbound rejects unknown message types, unknown fields, wrong JSON
@@ -367,6 +377,8 @@ func decodeInbound(payload []byte) (any, *protoError) {
 		target = &inspectPagedMsg{}
 	case "itemMetadata":
 		target = &itemMetadataMsg{}
+	case "benchmark":
+		target = &benchmarkMsg{}
 	}
 	strict := json.NewDecoder(bytes.NewReader(payload))
 	strict.DisallowUnknownFields()
@@ -421,6 +433,8 @@ func requestID(m any) uint64 {
 	case *inspectPagedMsg:
 		return v.ID
 	case *itemMetadataMsg:
+		return v.ID
+	case *benchmarkMsg:
 		return v.ID
 	}
 	return 0
@@ -484,6 +498,9 @@ type doneMsg struct {
 	// Metadata is present only in responses to itemMetadata. Legacy
 	// inspect/inspectPaged/create/extract/hash done frames keep their exact shape.
 	Metadata *metadataSummaryMsg `json:"metadata,omitempty"`
+	// Benchmark is present only in responses to benchmark. Legacy done frames
+	// keep their exact shape.
+	Benchmark *benchmark.Result `json:"benchmark,omitempty"`
 }
 
 // updateReceiptMsg is the typed success receipt of updateToStage. It names the

@@ -16,6 +16,8 @@ import (
 	"fmt"
 	"strings"
 	"unsafe"
+
+	"mygozip/internal/benchmark"
 )
 
 // cgoBackend is the macOS engine backend: the real NanaZip.Core module and
@@ -413,4 +415,38 @@ func resultFromC(res C.NZResult) Result {
 		FolderCount:  uint64(res.folderCount),
 		FailureCount: uint64(res.failureCount),
 	}
+}
+
+// goNzBenchProgress and goNzBenchCancelled are the C callback shims of the
+// benchmark bridge. benchmark_darwin.go fills NZBenchCallbacks with wrappers
+// that call them on the worker request goroutine. Without an active bridge
+// they fail closed: progress cancels and cancellation reports cancel.
+//
+//export goNzBenchProgress
+func goNzBenchProgress(context unsafe.Pointer, phase C.uint32_t, sample C.uint32_t,
+	done C.uint64_t, total C.uint64_t) C.int {
+	b := loadBenchmarkBridge()
+	if b == nil {
+		return 0
+	}
+	p, ok := benchmark.PhaseFromNative(uint32(phase))
+	if !ok {
+		return 0
+	}
+	if b.Progress(p, uint32(sample), uint64(done), uint64(total)) {
+		return 1
+	}
+	return 0
+}
+
+//export goNzBenchCancelled
+func goNzBenchCancelled(context unsafe.Pointer) C.int {
+	b := loadBenchmarkBridge()
+	if b == nil {
+		return 1
+	}
+	if b.Cancelled() {
+		return 1
+	}
+	return 0
 }

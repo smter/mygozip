@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+
+	"mygozip/internal/benchmark"
 )
 
 // Frames are a 4-byte big-endian length followed by one UTF-8 JSON object.
@@ -92,6 +94,7 @@ const (
 	frameItemFailure
 	frameInspectPage
 	frameItemMetadataPage
+	frameBenchmarkProgress
 )
 
 type inboundFrame struct {
@@ -104,6 +107,7 @@ type inboundFrame struct {
 	failure   *itemFailureWire
 	page      *inspectPageWire
 	metaPage  *itemMetadataPageWire
+	benchProg *benchmarkProgressWire
 }
 
 type limitsWire struct {
@@ -134,6 +138,7 @@ type doneWire struct {
 	UpdateReceipt  *updateReceiptWire   `json:"updateReceipt"`
 	RebuildReceipt *rebuildReceiptWire  `json:"rebuildReceipt"`
 	Metadata       *metadataSummaryWire `json:"metadata"`
+	Benchmark      *benchmark.Result    `json:"benchmark"`
 }
 
 type errorWire struct {
@@ -164,6 +169,17 @@ type itemFailureWire struct {
 	ID      *uint64 `json:"id"`
 	Path    string  `json:"path"`
 	Message string  `json:"message"`
+}
+
+// benchmarkProgressWire is the additive benchmark progress frame. It is a
+// separate frame type so the legacy progress frame keeps its exact shape.
+type benchmarkProgressWire struct {
+	Type      string  `json:"type"`
+	ID        *uint64 `json:"id"`
+	Phase     *string `json:"phase"`
+	Sample    *uint32 `json:"sample"`
+	Completed *uint64 `json:"completed"`
+	Total     *uint64 `json:"total"`
 }
 
 type archiveWire struct {
@@ -204,14 +220,15 @@ func validRawStatus(s RawStatus) bool {
 }
 
 var frameFields = map[string]map[string]bool{
-	"helloAck":         {"type": true, "protocol": true, "abiVersion": true, "manifest": true, "capabilities": true, "limits": true},
-	"done":             {"type": true, "id": true, "status": true, "message": true, "fileCount": true, "folderCount": true, "failureCount": true, "archive": true, "capabilities": true, "hashes": true, "hashFailures": true, "updateReceipt": true, "rebuildReceipt": true, "metadata": true},
-	"error":            {"type": true, "id": true, "code": true, "message": true},
-	"prompt":           {"type": true, "id": true, "promptId": true, "kind": true, "message": true},
-	"progress":         {"type": true, "id": true, "completed": true, "total": true, "path": true},
-	"itemFailure":      {"type": true, "id": true, "path": true, "message": true},
-	"inspectPage":      {"type": true, "id": true, "seq": true, "count": true, "terminal": true, "items": true},
-	"itemMetadataPage": {"type": true, "id": true, "seq": true, "count": true, "total": true, "terminal": true, "items": true},
+	"helloAck":          {"type": true, "protocol": true, "abiVersion": true, "manifest": true, "capabilities": true, "limits": true},
+	"done":              {"type": true, "id": true, "status": true, "message": true, "fileCount": true, "folderCount": true, "failureCount": true, "archive": true, "capabilities": true, "hashes": true, "hashFailures": true, "updateReceipt": true, "rebuildReceipt": true, "metadata": true, "benchmark": true},
+	"error":             {"type": true, "id": true, "code": true, "message": true},
+	"prompt":            {"type": true, "id": true, "promptId": true, "kind": true, "message": true},
+	"progress":          {"type": true, "id": true, "completed": true, "total": true, "path": true},
+	"itemFailure":       {"type": true, "id": true, "path": true, "message": true},
+	"inspectPage":       {"type": true, "id": true, "seq": true, "count": true, "terminal": true, "items": true},
+	"itemMetadataPage":  {"type": true, "id": true, "seq": true, "count": true, "total": true, "terminal": true, "items": true},
+	"benchmarkProgress": {"type": true, "id": true, "phase": true, "sample": true, "completed": true, "total": true},
 }
 
 // decodeFrame validates one worker frame without echoing rejected types,
@@ -338,6 +355,18 @@ func decodeFrame(payload []byte) (*inboundFrame, *Error) {
 			return bad("itemMetadataPage frame is missing its items array")
 		}
 		return &inboundFrame{kind: frameItemMetadataPage, metaPage: w}, nil
+	case "benchmarkProgress":
+		w := &benchmarkProgressWire{}
+		if e := strict(w); e != nil {
+			return nil, e
+		}
+		if w.ID == nil || *w.ID == 0 || w.Phase == nil || w.Sample == nil || w.Completed == nil || w.Total == nil {
+			return bad("benchmarkProgress frame is missing a required field")
+		}
+		if !benchmark.Phase(*w.Phase).Valid() {
+			return bad("benchmarkProgress frame has an invalid phase")
+		}
+		return &inboundFrame{kind: frameBenchmarkProgress, benchProg: w}, nil
 	}
 	return bad("frame type is not supported by protocol 1")
 }

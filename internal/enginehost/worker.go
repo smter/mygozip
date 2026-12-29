@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"mygozip/internal/archive"
+	"mygozip/internal/benchmark"
 	"mygozip/internal/resourcebudget"
 	"mygozip/internal/safefs"
 )
@@ -327,7 +328,10 @@ type Client struct {
 	// itemAttrib comes from the verified protocolFeatures and gates the
 	// includeAttrib itemMetadata request and the raw kpidAttrib reply fields.
 	itemAttrib bool
-	nextSeq    uint64
+	// benchmark comes from the verified protocolFeatures and gates the
+	// additive benchmark request. A worker without it is never sent one.
+	benchmark bool
+	nextSeq   uint64
 
 	closeOnce   sync.Once
 	closed      atomic.Bool
@@ -823,6 +827,24 @@ func (c *Client) route(fr *inboundFrame) {
 			c.protocolFailure(ex.kind, ex.path, "worker rebuild receipt is inconsistent with the done status")
 			return
 		}
+		if fr.done.Benchmark != nil && ex.kind != "benchmark" {
+			c.protocolFailure(ex.kind, ex.path, "worker sent a benchmark result on a non-benchmark request")
+			return
+		}
+		if ex.kind == "benchmark" {
+			if fr.done.Benchmark == nil {
+				c.protocolFailure(ex.kind, ex.path, "worker benchmark response is missing the result")
+				return
+			}
+			if err := fr.done.Benchmark.Validate(); err != nil {
+				c.protocolFailure(ex.kind, ex.path, "worker benchmark result is invalid")
+				return
+			}
+			if status != benchmarkDoneStatus(fr.done.Benchmark.Status) {
+				c.protocolFailure(ex.kind, ex.path, "worker benchmark result status is inconsistent with the done status")
+				return
+			}
+		}
 		ex.finish(&terminal{kind: termDone, done: fr.done})
 	case frameWorkerError:
 		if fr.workerErr.ID != nil && *fr.workerErr.ID != 0 && *fr.workerErr.ID != ex.id {
@@ -857,6 +879,21 @@ func (c *Client) route(fr *inboundFrame) {
 			return
 		}
 		ex.setProgress(Progress{Completed: *fr.progress.Completed, Total: *fr.progress.Total, Path: fr.progress.Path})
+	case frameBenchmarkProgress:
+		if ex.kind != "benchmark" {
+			c.protocolFailure(ex.kind, ex.path, "worker sent benchmark progress outside a benchmark request")
+			return
+		}
+		if *fr.benchProg.ID != ex.id {
+			c.protocolFailure(ex.kind, ex.path, "worker benchmark progress does not match the active request")
+			return
+		}
+		ex.setProgress(Progress{
+			Completed: *fr.benchProg.Completed,
+			Total:     *fr.benchProg.Total,
+			Phase:     benchmark.Phase(*fr.benchProg.Phase),
+			Sample:    *fr.benchProg.Sample,
+		})
 	case frameItemFailure:
 		if *fr.failure.ID != ex.id {
 			c.protocolFailure(ex.kind, ex.path, "worker item failure does not match the active request")
@@ -1692,6 +1729,7 @@ func (c *Client) validateHandshake(ack *helloAckWire) (EngineManifest, *Error) {
 	c.rawEntryDecode = supportsProtocolFeature(m.ProtocolFeatures, rawEntryDecodeFeature)
 	c.rebuildToStage = supportsProtocolFeature(m.ProtocolFeatures, rebuildToStageFeature)
 	c.itemAttrib = supportsProtocolFeature(m.ProtocolFeatures, itemAttribFeature)
+	c.benchmark = supportsProtocolFeature(m.ProtocolFeatures, benchmarkFeature)
 	return EngineManifest{
 		Protocol:   *ack.Protocol,
 		ABIVersion: *ack.ABIVersion,

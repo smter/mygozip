@@ -198,6 +198,8 @@ func (s *server) handle(req request) {
 		s.handleInspectPaged(se, m)
 	case *itemMetadataMsg:
 		s.handleItemMetadata(se, m)
+	case *benchmarkMsg:
+		s.handleBenchmark(se, m)
 	case *testMsg:
 		s.handleTest(se, m)
 	case *extractMsg:

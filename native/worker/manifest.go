@@ -99,6 +99,7 @@ func loadManifest(moduleDir string) (json.RawMessage, error) {
 
 	features := advertisedProtocolFeatures()
 	features = append(features, rebuildProtocolFeatures()...)
+	features = append(features, benchmarkProtocolFeatures()...)
 	if len(features) > 0 {
 		raw, err := json.Marshal(features)
 		if err != nil {

@@ -185,7 +185,10 @@ func TestBenchmarkDialogSubmitCancelErrorAndClear(t *testing.T) {
 			default:
 			}
 			<-ctx.Done()
-			return benchmark.Result{Status: benchmark.StatusCancelled}, &enginehost.Error{Code: enginehost.CodeCancelled, Stage: "benchmark", Message: "cancelled by user", ExitCode: -1}
+			// The real enginehost returns a zero-value result together with
+			// CodeCancelled when the worker confirms a cancel; mirror that so
+			// the task-center cancellation text is covered for the real shape.
+			return benchmark.Result{}, &enginehost.Error{Code: enginehost.CodeCancelled, Stage: "benchmark", Message: "cancelled by user", ExitCode: -1}
 		},
 	}
 	h := newBenchmarkEngineHarness(t, engine, []string{dir}, benchmarkGates(), true)
@@ -223,7 +226,27 @@ func TestBenchmarkDialogSubmitCancelErrorAndClear(t *testing.T) {
 		}
 		return false
 	})
+	var cancelled app.TaskView
+	for _, v := range h.tasks() {
+		if v.CommandID == command.IDAppBenchmark && v.State == task.Cancelled {
+			cancelled = v
+		}
+	}
+	if cancelled.Benchmark == nil || cancelled.Benchmark.Error != nil {
+		t.Fatalf("cancelled benchmark result = %+v, want typed result without error", cancelled.Benchmark)
+	}
+	if cancelled.Benchmark.Result.Status != benchmark.StatusCancelled {
+		t.Fatalf("cancelled benchmark typed status = %q, want cancelled", cancelled.Benchmark.Result.Status)
+	}
+	if len(cancelled.Benchmark.Result.Samples) != 0 {
+		t.Fatalf("cancelled benchmark kept %d samples", len(cancelled.Benchmark.Result.Samples))
+	}
+	// The task center shows the typed cancelled text, not the empty-status
+	// "No valid samples" fallback (ticket 210 ISSUES-2).
 	h.waitText("Benchmark cancelled")
+	if h.tt.HasText("No valid samples") {
+		t.Fatalf("cancelled benchmark showed the no-samples fallback; texts=%q", h.tt.Texts())
+	}
 	h.click("Clear finished")
 	h.waitFor("finished benchmark cleared", func() bool { return len(h.tasks()) == 0 })
 

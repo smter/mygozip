@@ -301,14 +301,32 @@ func TestBenchmarkTaskFailureMapping(t *testing.T) {
 }
 
 func TestBenchmarkTaskCancelRunning(t *testing.T) {
-	for _, code := range []enginehost.ErrorCode{enginehost.CodeCancelled, enginehost.CodeTimeout} {
-		t.Run(string(code), func(t *testing.T) {
+	cases := []struct {
+		name   string
+		code   enginehost.ErrorCode
+		result benchmark.Result
+	}{
+		// The real enginehost.Client returns a zero-value result together with
+		// CodeCancelled when the worker confirms a cancel; the task result must
+		// still carry the typed cancelled status (ticket 210 ISSUES-2).
+		{"cancelled with zero-value result", enginehost.CodeCancelled, benchmark.Result{}},
+		{"timeout with zero-value result", enginehost.CodeTimeout, benchmark.Result{}},
+		// A typed cancelled result carrying partial samples is normalized to
+		// cancelled with no samples.
+		{"cancelled with partial samples", enginehost.CodeCancelled, benchmark.Result{
+			Status:  benchmark.StatusCancelled,
+			Info:    benchmark.Info{Samples: 1},
+			Samples: []benchmark.Sample{{Phase: benchmark.PhaseEncode, Sample: 0, Valid: false}},
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			started := make(chan struct{})
 			runner := &fakeBenchmarkRunner{supports: true, run: func(ctx context.Context, plan enginehost.BenchmarkPlan, onProgress func(enginehost.Progress)) (benchmark.Result, error) {
 				onProgress(enginehost.Progress{Phase: benchmark.PhaseEncode, Sample: 0, Completed: 512, Total: 4096})
 				close(started)
 				<-ctx.Done()
-				return benchmark.Result{Status: benchmark.StatusCancelled}, &enginehost.Error{Code: code, Stage: "benchmark", Message: "cancelled by user", ExitCode: -1}
+				return tc.result, &enginehost.Error{Code: tc.code, Stage: "benchmark", Message: "cancelled by user", ExitCode: -1}
 			}}
 			svc := newBenchmarkTestService(t, runner)
 			view := submitBenchmark(t, svc, "bench-cancel", benchmarkTestPlan(t))
@@ -330,8 +348,11 @@ func TestBenchmarkTaskCancelRunning(t *testing.T) {
 			if terminal.Benchmark.Error != nil {
 				t.Fatalf("confirmed cancel carries error: %+v", terminal.Benchmark.Error)
 			}
+			if terminal.Benchmark.Method != "LZMA2" {
+				t.Fatalf("method = %q, want LZMA2", terminal.Benchmark.Method)
+			}
 			if terminal.Benchmark.Result.Status != benchmark.StatusCancelled {
-				t.Fatalf("result status = %s, want cancelled", terminal.Benchmark.Result.Status)
+				t.Fatalf("result status = %q, want cancelled", terminal.Benchmark.Result.Status)
 			}
 			if len(terminal.Benchmark.Result.Samples) != 0 {
 				t.Fatalf("cancelled benchmark kept %d samples", len(terminal.Benchmark.Result.Samples))
@@ -370,17 +391,26 @@ func TestBenchmarkTaskCancelLateKeepsCompletedResult(t *testing.T) {
 }
 
 func TestBenchmarkBatchKindIsolation(t *testing.T) {
-	started := make(chan struct{})
+	// started is buffered for both benchmark runners, so a runner that starts
+	// before the test reads the barrier never drops its start signal (the
+	// ticket 210 ISSUES-1 -race flake). release is closed idempotently, and the
+	// cleanup registered after newBenchmarkTestService runs first (LIFO), so a
+	// failed assertion always releases the blocked runners before Service.Close.
+	started := make(chan struct{}, 2)
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
 	runner := &fakeBenchmarkRunner{supports: true, run: func(ctx context.Context, plan enginehost.BenchmarkPlan, onProgress func(enginehost.Progress)) (benchmark.Result, error) {
+		started <- struct{}{}
 		select {
-		case started <- struct{}{}:
-		default:
+		case <-release:
+			return benchmarkOKResult(), nil
+		case <-ctx.Done():
+			return benchmark.Result{}, &enginehost.Error{Code: enginehost.CodeCancelled, Stage: "benchmark", Message: "cancelled", ExitCode: -1}
 		}
-		<-release
-		return benchmarkOKResult(), nil
 	}}
 	svc := newBenchmarkTestService(t, runner)
+	t.Cleanup(releaseAll)
 	view := submitBenchmark(t, svc, "shared-batch", benchmarkTestPlan(t))
 	select {
 	case <-started:
@@ -409,7 +439,7 @@ func TestBenchmarkBatchKindIsolation(t *testing.T) {
 		t.Fatalf("tasks after rejected mixed submits = %d, want 1", n)
 	}
 	second := submitBenchmark(t, svc, "shared-batch", benchmarkTestPlan(t))
-	close(release)
+	releaseAll()
 	if terminal := awaitTerminal(t, svc, view.ID); terminal.State != task.Completed {
 		t.Fatalf("first benchmark state = %s, want completed", terminal.State)
 	}
@@ -421,10 +451,16 @@ func TestBenchmarkBatchKindIsolation(t *testing.T) {
 	// batch id.
 	archStarted := make(chan struct{})
 	archRelease := make(chan struct{})
+	var archReleaseOnce sync.Once
+	archReleaseAll := func() { archReleaseOnce.Do(func() { close(archRelease) }) }
 	engine := &fakeEngine{run: func(ctx context.Context, plan archive.OperationPlan, _ archive.RunOptions) (archive.RunResult, error) {
 		close(archStarted)
-		<-archRelease
-		return archive.RunResult{Status: archive.RunCompleted}, nil
+		select {
+		case <-archRelease:
+			return archive.RunResult{Status: archive.RunCompleted}, nil
+		case <-ctx.Done():
+			return archive.RunResult{Status: archive.RunCancelled}, nil
+		}
 	}}
 	svc2, err := New(Options{Engine: engine, Benchmark: &fakeBenchmarkRunner{supports: true, run: func(context.Context, enginehost.BenchmarkPlan, func(enginehost.Progress)) (benchmark.Result, error) {
 		return benchmarkOKResult(), nil
@@ -432,7 +468,8 @@ func TestBenchmarkBatchKindIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	defer func() { _ = svc2.Close() }()
+	t.Cleanup(func() { _ = svc2.Close() })
+	t.Cleanup(archReleaseAll)
 	archRoot := t.TempDir()
 	if _, err := svc2.Submit(testIntent(t, "a", "arch-batch", archRoot, "a.7z", command.IDArchiveCreate7z, nil), SubmitOptions{}); err != nil {
 		t.Fatalf("archive Submit: %v", err)
@@ -452,7 +489,7 @@ func TestBenchmarkBatchKindIsolation(t *testing.T) {
 	if len(views) != 1 {
 		t.Fatalf("archive tasks = %+v", views)
 	}
-	close(archRelease)
+	archReleaseAll()
 	if terminal := awaitTerminal(t, svc2, views[0].ID); terminal.State != task.Completed {
 		t.Fatalf("archive state = %s, want completed", terminal.State)
 	}

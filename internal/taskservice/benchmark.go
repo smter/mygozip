@@ -43,7 +43,8 @@ type BenchmarkProgress struct {
 // BenchmarkResult is the terminal outcome of one benchmark task. Result is the
 // typed benchmark result the worker produced (including a typed non-ok status);
 // Error is the stable host error for a failed run. A confirmed cancellation
-// carries the typed cancelled status and no partial samples.
+// always carries the typed cancelled status and no partial samples, even when
+// the engine returned a zero-value result with its cancellation error.
 type BenchmarkResult struct {
 	// Method is the effective benchmark method name the plan requested (for
 	// example LZMA2). It is recorded at finish because benchmark.Result itself
@@ -168,7 +169,17 @@ func (s *Service) finishBenchmark(taskID string, result benchmark.Result, runErr
 		}
 		copyOf := *ee
 		if rec.state == task.Cancelling && (copyOf.Code == enginehost.CodeCancelled || copyOf.Code == enginehost.CodeTimeout) {
-			rec.benchResult = &BenchmarkResult{Method: method, Result: cloneBenchmarkTypedResult(result)}
+			// A confirmed cancellation is always the typed cancelled status with
+			// no partial samples. The engine reports it as a zero-value result
+			// plus CodeCancelled/CodeTimeout (enginehost.Client.RunBenchmark), so
+			// normalize instead of storing an empty status.
+			cancelled := cloneBenchmarkTypedResult(result)
+			if cancelled.Status != benchmark.StatusCancelled {
+				cancelled = benchmark.Result{}
+			}
+			cancelled.Status = benchmark.StatusCancelled
+			cancelled.Samples = nil
+			rec.benchResult = &BenchmarkResult{Method: method, Result: cancelled}
 			if s.terminalLocked(rec, task.EventCancelConfirmed, nil, nil) {
 				job = s.finishTerminalLocked(rec)
 			}

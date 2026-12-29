@@ -34,8 +34,11 @@ replacement, and this release does not claim full format or feature parity.
   extraction are disabled. The available profile is inspect/test, hashing,
   file operations and the UI. This is **not** a full write-capable Windows
   build.
-- No real Windows host has been verified. The runtime evidence is Wine 11 x64
-  simulation; Windows ARM64 is compile-only and not executed.
+- CI builds the Windows x64 package on a real Windows x64 runner and starts
+  `engine-worker.exe` there to check its capabilities (63 formats / 26 codecs /
+  17 hashers). Archive operations and the GUI have not been run on a real
+  Windows host; their runtime evidence remains Wine 11 x64 simulation. Windows
+  ARM64 is compile-only and not executed.
 
 ## Common limits in this release
 
@@ -82,9 +85,11 @@ review of LGPL, unRAR and notice obligations remains a release gate.
 
 ## Verification limits
 
-Verified: macOS arm64 runtime; Windows x64 build and Wine 11 x64 simulation
-for the read/host paths; Go-layer tests and vet. Not verified: real Windows
-x64/ARM64 execution, macOS Intel execution, formal signing/notarization,
-installers, real system share/Trash/integration registration, and full GUI
-parity. This release is an early public checkpoint, not a claim of complete
-product or legal compliance.
+Verified: macOS arm64 runtime; Windows x64 build on a real Windows x64 CI
+runner plus worker startup and capability check (63 formats / 26 codecs / 17
+hashers); Wine 11 x64 simulation for the Windows archive/host paths; Go-layer
+tests and vet. Not verified: archive operations or GUI on a real Windows host,
+real Windows ARM64 execution, macOS Intel execution, formal
+signing/notarization, installers, real system share/Trash/integration
+registration, and full GUI parity. This release is an early public checkpoint,
+not a claim of complete product or legal compliance.

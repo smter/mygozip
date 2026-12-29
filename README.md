@@ -15,7 +15,7 @@ complete NanaZip or 7-Zip replacement.
 | Platform | Build | Runtime status |
 | --- | --- | --- |
 | macOS arm64 | Ad-hoc signed, **not notarized** | Runtime-verified on macOS arm64. Gatekeeper will block the ad-hoc build on other Macs; the user has to decide how to handle that. No Developer ID signature or notarization ticket is provided. |
-| Windows x64 | Unsigned | Built from the pinned official NanaZip Core. Inspect/test, hashing, file operations and the UI are available; archive creation and safe extraction are **disabled** on Windows because the host write gate is closed. Runtime evidence is Wine 11 x64 simulation; no real Windows host has been verified. |
+| Windows x64 | Unsigned | Built from the pinned official NanaZip Core. Inspect/test, hashing, file operations and the UI are available; archive creation and safe extraction are **disabled** on Windows because the host write gate is closed. CI builds the package and starts `engine-worker.exe` on a real Windows x64 runner (capability check: 63 formats / 26 codecs / 17 hashers); archive operations and the GUI are not run on a real Windows host and remain verified only under Wine 11 x64 simulation. |
 
 macOS Intel and Windows ARM64 are not runtime-verified; Windows ARM64 is
 compile-only. See [RELEASE_NOTES.md](RELEASE_NOTES.md) for the v0.1.0 scope and
@@ -159,10 +159,14 @@ review of LGPL, unRAR and notice obligations remains a release gate.
 
 ## Verification limits
 
-Runtime verification is macOS arm64 plus Wine 11 x64 simulation for Windows.
-Real Windows x64/ARM64 execution, macOS Intel execution, formal signing,
-notarization, installers, real system share/Trash/integration registration and
-full GUI parity are not verified. CI verifies the Go layer only; on Windows it
-runs build, vet and the targeted worker-location tests, not the full
-POSIX-assumption test suite. Native engine and release builds have their own
-scripts and evidence.
+Runtime verification of archive operations and the GUI is macOS arm64 plus Wine
+11 x64 simulation for Windows. On a real Windows x64 CI runner, the release
+workflow builds `MyGoZip.exe` and `engine-worker.exe` and starts the worker to
+check its capabilities (63 formats / 26 codecs / 17 hashers); archive operations
+and the GUI have not been run on a real Windows host. Real Windows ARM64
+execution, macOS Intel execution, formal signing, notarization, installers, real
+system share/Trash/integration registration and full GUI parity are not
+verified. The `verify` workflow checks the Go layer only; on Windows it runs
+build, vet and the targeted worker-location tests, not the full POSIX-assumption
+test suite. Native engine builds and release packaging have their own scripts
+and evidence.

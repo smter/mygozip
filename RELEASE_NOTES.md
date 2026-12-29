@@ -52,10 +52,14 @@ replacement, and this release does not claim full format or feature parity.
 - No formal performance report, installer, auto-update, Store distribution,
   formal code signing or notarization.
 - The release workflow builds from a clean checkout of the release commit.
-  Go-layer tests/vet run in `.github/workflows/verify.yml` on macOS and
-  Windows; native engine/worker builds are not wired into that workflow. The
-  env-gated host codecs test skips explicitly when its worker/fixtures inputs
-  are absent.
+  `.github/workflows/verify.yml` runs the full Go-layer tests/vet on macOS; on
+  Windows it runs `go build ./...`, `go vet ./...` and the targeted
+  `TestWorkerExecutable|TestLocateWorker` root-package tests. The full Go test
+  suite is not run on Windows because several test packages assume POSIX
+  paths, `#!/bin/sh` fake workers and LF snapshot hashes; this is a test-harness
+  limitation, not a claim of full Windows test coverage. Native engine/worker
+  builds are not wired into that workflow. The env-gated host codecs test skips
+  explicitly when its worker/fixtures inputs are absent.
 
 ## Third-party licenses and source
 

@@ -103,12 +103,19 @@ and signing order.
 
 ## CI
 
-- [`.github/workflows/verify.yml`](.github/workflows/verify.yml) runs the
-  Go-layer `test` and `vet` commands on macOS and Windows for pushes and pull
-  requests. Native engine/worker builds are not wired into this workflow.
-  The env-gated host codecs test in `native/codecs-port/tests/hostcodes` skips
-  explicitly when `MYGOZIP_WORKER_BIN` / `MYGOZIP_CODECS_FIXTURES` are not set;
-  it is not silently treated as a pass.
+- [`.github/workflows/verify.yml`](.github/workflows/verify.yml) runs for
+  pushes and pull requests. On macOS it runs the full Go-layer `test` and
+  `vet` commands (`scripts/verify.sh`). On Windows it runs `go build ./...`,
+  `go vet ./...` and the targeted root-package tests
+  `go test -count=1 -run 'TestWorkerExecutable|TestLocateWorker' .` (covering
+  `main_windows_test.go`). The full Go test suite is **not** run on Windows:
+  several test packages assume POSIX paths, `#!/bin/sh` fake workers and LF
+  snapshot hashes. That is a known test-harness limitation, not a claim that
+  Windows passes the full suite. Native engine/worker builds are not wired into
+  this workflow. The env-gated host codecs test in
+  `native/codecs-port/tests/hostcodes` skips explicitly when
+  `MYGOZIP_WORKER_BIN` / `MYGOZIP_CODECS_FIXTURES` are not set; it is not
+  silently treated as a pass.
 - [`.github/workflows/release.yml`](.github/workflows/release.yml) builds the
   macOS arm64 and Windows x64 release assets from the release commit. The
   macOS step uses `native/scripts/ci-package-macos.sh`.
@@ -155,5 +162,7 @@ review of LGPL, unRAR and notice obligations remains a release gate.
 Runtime verification is macOS arm64 plus Wine 11 x64 simulation for Windows.
 Real Windows x64/ARM64 execution, macOS Intel execution, formal signing,
 notarization, installers, real system share/Trash/integration registration and
-full GUI parity are not verified. CI verifies the Go layer only; native engine
-and release builds have their own scripts and evidence.
+full GUI parity are not verified. CI verifies the Go layer only; on Windows it
+runs build, vet and the targeted worker-location tests, not the full
+POSIX-assumption test suite. Native engine and release builds have their own
+scripts and evidence.

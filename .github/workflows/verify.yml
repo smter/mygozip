@@ -8,15 +8,11 @@ permissions:
   contents: read
 
 jobs:
-  go-verify:
-    # Go-layer checks only; native engine/worker builds are not wired into CI yet.
-    # The host codecs test skips explicitly when MYGOZIP_WORKER_BIN and
-    # MYGOZIP_CODECS_FIXTURES are not set (see native/codecs-port/README.md).
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  go-verify-macos:
+    # Full Go-layer checks on macOS. Native engine/worker builds are not wired
+    # into CI yet. The env-gated host codecs test skips explicitly when
+    # MYGOZIP_WORKER_BIN / MYGOZIP_CODECS_FIXTURES are not set.
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -29,3 +25,26 @@ jobs:
       - name: Go vet
         shell: bash
         run: bash scripts/verify.sh vet
+
+  go-verify-windows:
+    # Windows build + vet + targeted Windows worker-location tests. The full Go
+    # test suite is not run on Windows: several test packages assume POSIX
+    # paths, #!/bin/sh fake workers and LF snapshot hashes. See README.md (CI).
+    runs-on: windows-latest
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Go build
+        shell: bash
+        run: go build ./...
+      - name: Go vet
+        shell: bash
+        run: go vet ./...
+      - name: Windows worker location tests
+        shell: bash
+        run: go test -count=1 -run 'TestWorkerExecutable|TestLocateWorker' .

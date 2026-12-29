@@ -614,37 +614,54 @@ func validateUpdateInputBinding(b *UpdateInputBinding, inputs []UpdateInput) err
 		byPath[e.Path] = e
 	}
 	top := make(map[string]UpdateInputBindingEntry, len(inputs))
+	topDirs := make(map[string]UpdateInputBindingEntry, len(inputs))
 	for _, in := range inputs {
 		e, ok := byPath[in.Path]
 		if !ok || e.Source != in.Source {
 			return fmt.Errorf("%w: the input binding does not pin the top-level input %q", ErrInvalid, in.Path)
 		}
 		top[in.Path] = e
+		if e.Directory {
+			topDirs[in.Path] = e
+		}
 	}
+	// Match each non-top member against the top-level directory inputs that
+	// are its ancestors. Walking the path's ancestors (at most its depth) and
+	// looking them up in topDirs is O(entries * depth) instead of scanning
+	// every top-level input for every member. A member is accepted when any
+	// top-level directory ancestor has a matching source prefix and relative
+	// suffix; nested/overlapping top inputs are therefore not decided by the
+	// first or longest ancestor alone.
 	for _, e := range b.Entries {
 		if _, isTop := top[e.Path]; isTop {
 			continue
 		}
 		matched := false
-		for _, in := range inputs {
-			t := top[in.Path]
-			if !t.Directory {
+		related := false
+		for ancestor := updateParentPath(e.Path); ancestor != ""; ancestor = updateParentPath(ancestor) {
+			t, ok := topDirs[ancestor]
+			if !ok {
 				continue
 			}
-			pathPrefix := in.Path + "/"
-			srcPrefix := in.Source + string(filepath.Separator)
-			if !strings.HasPrefix(e.Path, pathPrefix) || !strings.HasPrefix(e.Source, srcPrefix) {
+			related = true
+			pathPrefix := ancestor + "/"
+			srcPrefix := t.Source + string(filepath.Separator)
+			if !strings.HasPrefix(e.Source, srcPrefix) {
 				continue
 			}
 			if strings.TrimPrefix(e.Path, pathPrefix) != filepath.ToSlash(strings.TrimPrefix(e.Source, srcPrefix)) {
-				return fmt.Errorf("%w: the input binding maps %q to a different archive member", ErrInvalid, e.Source)
+				continue
 			}
 			matched = true
 			break
 		}
-		if !matched {
-			return fmt.Errorf("%w: the input binding contains a member %q outside the top-level inputs", ErrInvalid, e.Path)
+		if matched {
+			continue
 		}
+		if related {
+			return fmt.Errorf("%w: the input binding maps %q to a different archive member", ErrInvalid, e.Source)
+		}
+		return fmt.Errorf("%w: the input binding contains a member %q outside the top-level inputs", ErrInvalid, e.Path)
 	}
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 
 	"mygozip/internal/archive"
 	"mygozip/internal/resourcebudget"
+	"mygozip/internal/safefs"
 )
 
 func testUpdateGates() archive.StageGates {
@@ -2276,4 +2278,297 @@ func TestUpdateInputBindingScanErrorsAndCancel(t *testing.T) {
 			t.Fatal("concurrent change plan changed the archive")
 		}
 	})
+}
+
+func TestUpdateInputBoundedDirectoryBatch(t *testing.T) {
+	oracle7zz(t)
+	t.Run("plan quota rejects a huge directory", func(t *testing.T) {
+		policy := resourcebudget.Policy{MaxRunBytes: 1 << 20, SharedBytes: 1 << 20, MaxConcurrentRuns: 1, MaxEntries: 50, MaxListingBytes: 1 << 20}
+		e := openUpdateEngine(t, &policy)
+		root, _, target, arc := updateFixtureWithSources(t, archive.FormatZip, "a.txt")
+		dir := filepath.Join(root, "inputs", "many")
+		const n = 5000
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < n; i++ {
+			p := filepath.Join(dir, fmt.Sprintf("f%05d", i))
+			if err := os.WriteFile(p, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		before := updateFileSHA256(t, arc)
+		ref := publishRef(t, arc)
+		_, perr := e.Plan(shortCtx(t), archive.Request{Operation: archive.OperationModify, Archive: &ref, TargetDir: target,
+			Overwrite: archive.OverwriteReplace, Update: &archive.UpdateRequest{Mode: archive.UpdateSynchronize,
+				Inputs: []archive.UpdateInput{{Source: dir, Path: "many"}}}})
+		if code, _ := ErrorCodeOf(perr); code != CodeQuotaExceeded {
+			t.Fatalf("quota plan = %v (code %s), want QuotaExceeded", perr, code)
+		}
+		if updateFileSHA256(t, arc) != before {
+			t.Fatal("quota plan changed the archive")
+		}
+		updateAssertOnlyArchive(t, target, filepath.Base(arc))
+	})
+	t.Run("direct scan counts bounded batches on quota", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, "dir")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		const n = 5000
+		for i := 0; i < n; i++ {
+			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%05d", i)), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		calls, names := 0, 0
+		readDir := func(f *os.File, batch int) ([]os.DirEntry, error) {
+			entries, err := f.ReadDir(batch)
+			calls++
+			names += len(entries)
+			return entries, err
+		}
+		limits := &resourcebudget.ListingLimits{MaxEntries: 50, MaxBytes: 1 << 20}
+		entries, serr := scanUpdateInputsWith(shortCtx(t), []archive.UpdateInput{{Source: dir, Path: "dir"}}, limits, nil, "plan", readDir)
+		if code, _ := ErrorCodeOf(serr); code != CodeQuotaExceeded {
+			t.Fatalf("direct scan = %v (code %s), want QuotaExceeded", serr, code)
+		}
+		if entries != nil {
+			t.Fatalf("quota scan returned %d partial entries", len(entries))
+		}
+		if names <= 0 || names > updateInputReadDirBatchSize {
+			t.Fatalf("ReadDir materialized %d names, want 1..%d (not the whole %d-entry directory)", names, updateInputReadDirBatchSize, n)
+		}
+		if calls > 2 {
+			t.Fatalf("ReadDir called %d times, want a bounded small number", calls)
+		}
+	})
+	t.Run("context cancel inside batch returns zero partial entries", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, "dir")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		const n = 5000
+		for i := 0; i < n; i++ {
+			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%05d", i)), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		calls, names := 0, 0
+		readDir := func(f *os.File, batch int) ([]os.DirEntry, error) {
+			entries, err := f.ReadDir(batch)
+			calls++
+			names += len(entries)
+			cancel()
+			return entries, err
+		}
+		limits := &resourcebudget.ListingLimits{MaxEntries: 100000, MaxBytes: 1 << 20}
+		entries, serr := scanUpdateInputsWith(ctx, []archive.UpdateInput{{Source: dir, Path: "dir"}}, limits, nil, "plan", readDir)
+		if code, _ := ErrorCodeOf(serr); code != CodeCancelled {
+			t.Fatalf("canceled batch scan = %v (code %s), want Cancelled", serr, code)
+		}
+		if entries != nil {
+			t.Fatalf("canceled scan returned %d partial entries", len(entries))
+		}
+		if names <= 0 || names > updateInputReadDirBatchSize {
+			t.Fatalf("canceled scan ReadDir materialized %d names, want <= %d", names, updateInputReadDirBatchSize)
+		}
+		if calls != 1 {
+			t.Fatalf("canceled scan ReadDir calls = %d, want 1", calls)
+		}
+	})
+	t.Run("direct scan reads every batch and canonical binding is sorted", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, "dir")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		const n = 300
+		for i := 0; i < n; i++ {
+			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%05d", i)), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		calls, names := 0, 0
+		readDir := func(f *os.File, batch int) ([]os.DirEntry, error) {
+			entries, err := f.ReadDir(batch)
+			calls++
+			names += len(entries)
+			return entries, err
+		}
+		limits := &resourcebudget.ListingLimits{MaxEntries: 10000, MaxBytes: 1 << 20}
+		entries, serr := scanUpdateInputsWith(shortCtx(t), []archive.UpdateInput{{Source: dir, Path: "dir"}}, limits, nil, "plan", readDir)
+		if serr != nil {
+			t.Fatalf("direct scan: %v", serr)
+		}
+		if names != n {
+			t.Fatalf("read %d names, want all %d", names, n)
+		}
+		wantCalls := (n + updateInputReadDirBatchSize - 1) / updateInputReadDirBatchSize
+		if calls < wantCalls || calls > wantCalls+1 {
+			t.Fatalf("ReadDir calls = %d, want %d bounded batches plus at most one EOF read", calls, wantCalls)
+		}
+		if len(entries) != n+1 {
+			t.Fatalf("scan entries = %d, want %d", len(entries), n+1)
+		}
+		binding, berr := archive.UpdateInputBindingFromEntries(entries)
+		if berr != nil {
+			t.Fatalf("binding: %v", berr)
+		}
+		for i := 1; i < len(binding.Entries); i++ {
+			if binding.Entries[i-1].Path >= binding.Entries[i].Path {
+				t.Fatalf("binding entries are not canonically sorted: %q then %q", binding.Entries[i-1].Path, binding.Entries[i].Path)
+			}
+		}
+	})
+}
+
+func TestUpdateInputListingEstimateCountsSourceAndIdentity(t *testing.T) {
+	id, err := safefs.ParseFileIdentity("v1:0000000000000001:00000000000000000000000000000004")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := safefs.ParseFileIdentity("v1:0000000000000001:00000000000000000000000000000001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := safefs.StageEntry{Identity: id}
+	const source = "/abs/source/x"
+	// safefs.FileIdentity.String() is "v1:" + 16 hex + ":" + 32 hex = 52 bytes.
+	identityLen, parentLen := len(entry.Identity.String()), len(parent.String())
+	if identityLen != 52 || parentLen != 52 {
+		t.Fatalf("identity strings are not 52 bytes: %d/%d", identityLen, parentLen)
+	}
+	exact := int64(640 + len("p") + len(source) + identityLen + parentLen)
+	meter, merr := newListingMeter(&resourcebudget.ListingLimits{MaxEntries: 10, MaxBytes: exact})
+	if merr != nil {
+		t.Fatal(merr)
+	}
+	scan := &updateInputScan{ctx: context.Background(), stage: "plan", meter: meter}
+	if err := scan.chargeEntry("p", source, entry, parent.String()); err != nil {
+		t.Fatalf("charge at exact estimate failed: %v", err)
+	}
+	if meter.Entries() != 1 || meter.Bytes() != exact {
+		t.Fatalf("meter entries/bytes = %d/%d, want 1/%d (the shared 640-byte overhead is counted once)", meter.Entries(), meter.Bytes(), exact)
+	}
+	// One byte less than the estimate (which includes 104 identity bytes) fails.
+	meterSmall, merr := newListingMeter(&resourcebudget.ListingLimits{MaxEntries: 10, MaxBytes: exact - 1})
+	if merr != nil {
+		t.Fatal(merr)
+	}
+	scanSmall := &updateInputScan{ctx: context.Background(), stage: "plan", meter: meterSmall}
+	if code, _ := ErrorCodeOf(scanSmall.chargeEntry("p", source, entry, parent.String())); code != CodeQuotaExceeded {
+		t.Fatalf("estimate-1 charge code = %s, want QuotaExceeded (identity bytes must count)", code)
+	}
+	// The same path and identities with a longer Source exceeds the same limit.
+	meterLong, merr := newListingMeter(&resourcebudget.ListingLimits{MaxEntries: 10, MaxBytes: exact})
+	if merr != nil {
+		t.Fatal(merr)
+	}
+	scanLong := &updateInputScan{ctx: context.Background(), stage: "plan", meter: meterLong}
+	if code, _ := ErrorCodeOf(scanLong.chargeEntry("p", "/abs/source/xxxxxxxx", entry, parent.String())); code != CodeQuotaExceeded {
+		t.Fatalf("longer source charge code = %s, want QuotaExceeded (source bytes must count)", code)
+	}
+}
+
+func boundedTreeSnapshot(t *testing.T, root string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, rerr := filepath.Rel(root, p)
+		if rerr != nil {
+			return rerr
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return ierr
+		}
+		if d.IsDir() {
+			out[rel] = "dir:" + info.Mode().String()
+			return nil
+		}
+		data, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return rerr
+		}
+		sum := sha256.Sum256(data)
+		out[rel] = hex.EncodeToString(sum[:]) + ":" + info.Mode().String() + ":" + info.ModTime().String()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestUpdateInputBindingReadOnlySource(t *testing.T) {
+	oracle7zz(t)
+	e := openUpdateEngine(t, nil)
+	future := time.Now().Add(10 * time.Second)
+	root, _, target, arc := updateFixture(t, archive.FormatZip)
+	dir := filepath.Join(root, "inputs", "dir")
+	updateWriteFile(t, filepath.Join(dir, "sub", "nested.txt"), []byte("nested v1"))
+	updateWriteFile(t, filepath.Join(dir, "empty.txt"), nil)
+	if err := os.MkdirAll(filepath.Join(dir, "emptyDir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filepath.Join(dir, "sub", "nested.txt"), future, future); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(dir, "sub", "nested.txt"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(dir, "empty.txt"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(dir, "sub"), 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(dir, "emptyDir"), 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				return os.Chmod(p, 0o755)
+			}
+			return os.Chmod(p, 0o644)
+		})
+	}()
+	before := boundedTreeSnapshot(t, dir)
+	plan := updatePlanRequest(t, e, arc, target, &archive.UpdateRequest{Mode: archive.UpdateSynchronize,
+		Inputs: []archive.UpdateInput{{Source: dir, Path: "dir"}}})
+	if got := boundedTreeSnapshot(t, dir); !reflect.DeepEqual(before, got) {
+		t.Fatalf("Plan changed the read-only source tree")
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("Plan removed the source dir: %v", err)
+	}
+	res, err := e.Run(shortCtx(t), plan, archive.RunOptions{})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Status != archive.RunCompleted {
+		t.Fatalf("Run status = %s, want completed", res.Status)
+	}
+	if got := boundedTreeSnapshot(t, dir); !reflect.DeepEqual(before, got) {
+		t.Fatalf("Run changed the read-only source tree")
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("Run removed the source dir: %v", err)
+	}
+	updateAssertOnlyArchive(t, target, filepath.Base(arc))
 }

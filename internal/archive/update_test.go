@@ -930,3 +930,130 @@ func TestUpdateInputBindingMappingValidation(t *testing.T) {
 		t.Fatal("missing top-level binding accepted")
 	}
 }
+
+func TestUpdateInputBindingNestedTopAncestors(t *testing.T) {
+	file := func(path, source string, id, parent int) UpdateInputEntry {
+		return UpdateInputEntry{Path: path, Source: source, Size: 0,
+			SHA256:   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+			Identity: testUpdateIdentity(id), ParentIdentity: testUpdateIdentity(parent)}
+	}
+	dir := func(path, source string, id, parent int) UpdateInputEntry {
+		return UpdateInputEntry{Path: path, Source: source, Directory: true,
+			Identity: testUpdateIdentity(id), ParentIdentity: testUpdateIdentity(parent)}
+	}
+	specFor := func(inputs ...UpdateInput) UpdateSpec {
+		return UpdateSpec{
+			Mode: UpdateAddAndReplace, Inputs: inputs,
+			SourceSHA256: strings.Repeat("a", 64), SourceSize: 10,
+			TargetIdentity: testUpdateIdentity(100), TargetRootIdentity: testUpdateIdentity(101),
+		}
+	}
+	build := func(entries ...UpdateInputEntry) *UpdateInputBinding {
+		b, err := UpdateInputBindingFromEntries(entries)
+		if err != nil {
+			t.Fatalf("build binding: %v", err)
+		}
+		return &b
+	}
+	outer := UpdateInput{Source: "/a/dir", Path: "dir"}
+	nested := UpdateInput{Source: "/b/sub", Path: "dir/sub"}
+	// Nested top-level directory input: the member matches the inner ancestor.
+	nestedTop := specFor(outer, nested)
+	nestedTop.InputBinding = build(
+		dir("dir", "/a/dir", 3, 1),
+		dir("dir/sub", "/b/sub", 5, 3),
+		file("dir/sub/x", "/b/sub/x", 6, 5),
+	)
+	if err := nestedTop.Validate(); err != nil {
+		t.Fatalf("nested top-level ancestor rejected: %v", err)
+	}
+	// The outer mapping differs, but the inner top-level mapping matches; the
+	// member must be accepted by any matching ancestor, not the first one.
+	mismatchedOuter := UpdateInput{Source: "/a/dir", Path: "dir"}
+	mappedInner := UpdateInput{Source: "/a/dir/other/sub", Path: "dir/sub"}
+	anyAncestor := specFor(mismatchedOuter, mappedInner)
+	anyAncestor.InputBinding = build(
+		dir("dir", "/a/dir", 3, 1),
+		dir("dir/sub", "/a/dir/other/sub", 5, 3),
+		file("dir/sub/x", "/a/dir/other/sub/x", 6, 5),
+	)
+	if err := anyAncestor.Validate(); err != nil {
+		t.Fatalf("member matching the inner top-level ancestor rejected: %v", err)
+	}
+	// A member under only the outer top-level directory input matches it.
+	outerOnly := specFor(outer, nested)
+	outerOnly.InputBinding = build(
+		dir("dir", "/a/dir", 3, 1),
+		dir("dir/sub", "/b/sub", 5, 3),
+		file("dir/y", "/a/dir/y", 7, 3),
+	)
+	if err := outerOnly.Validate(); err != nil {
+		t.Fatalf("member under the outer top-level directory rejected: %v", err)
+	}
+	// No ancestor matches the source prefix/suffix.
+	badSource := specFor(outer, nested)
+	badSource.InputBinding = build(
+		dir("dir", "/a/dir", 3, 1),
+		dir("dir/sub", "/b/sub", 5, 3),
+		file("dir/sub/x", "/b/other/x", 6, 5),
+	)
+	if err := badSource.Validate(); err == nil {
+		t.Fatal("member with no matching source ancestor accepted")
+	}
+	// A top-level file input has no descendants.
+	topFile := UpdateInput{Source: "/a/a.txt", Path: "dir/a.txt"}
+	underFile := specFor(topFile)
+	underFile.InputBinding = build(
+		file("dir/a.txt", "/a/a.txt", 3, 1),
+		file("dir/a.txt/x", "/a/a.txt/x", 4, 3),
+	)
+	if err := underFile.Validate(); err == nil {
+		t.Fatal("member under a top-level file input accepted")
+	}
+}
+
+func denseTopBinding(t testing.TB, n int) UpdateSpec {
+	t.Helper()
+	inputs := make([]UpdateInput, 0, n)
+	entries := make([]UpdateInputEntry, 0, 2*n)
+	sha := strings.Repeat("b", 64)
+	for i := 0; i < n; i++ {
+		path := fmt.Sprintf("d%05d", i)
+		src := fmt.Sprintf("/abs/%s", path)
+		inputs = append(inputs, UpdateInput{Source: src, Path: path})
+		entries = append(entries, UpdateInputEntry{Path: path, Source: src, Directory: true,
+			Identity: testUpdateIdentity(3), ParentIdentity: testUpdateIdentity(1)})
+		entries = append(entries, UpdateInputEntry{Path: path + "/x", Source: src + "/x", Size: 1, SHA256: sha,
+			Identity: testUpdateIdentity(4), ParentIdentity: testUpdateIdentity(3)})
+	}
+	b, err := UpdateInputBindingFromEntries(entries)
+	if err != nil {
+		t.Fatalf("dense binding: %v", err)
+	}
+	return UpdateSpec{
+		Mode: UpdateAddAndReplace, Inputs: inputs, InputBinding: &b,
+		SourceSHA256: strings.Repeat("a", 64), SourceSize: 10,
+		TargetIdentity: testUpdateIdentity(100), TargetRootIdentity: testUpdateIdentity(101),
+	}
+}
+
+func TestUpdateInputBindingDenseTopInputs(t *testing.T) {
+	spec := denseTopBinding(t, 20000)
+	if err := spec.Validate(); err != nil {
+		t.Fatalf("dense top-level binding rejected: %v", err)
+	}
+}
+
+func BenchmarkValidateUpdateInputBindingDenseTopInputs(b *testing.B) {
+	for _, n := range []int{500, 1000, 2000, 4000, 20000} {
+		b.Run(fmt.Sprintf("top%d", n), func(b *testing.B) {
+			spec := denseTopBinding(b, n)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := spec.Validate(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

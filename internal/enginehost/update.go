@@ -1403,6 +1403,11 @@ type updateInputScan struct {
 	meter    *resourcebudget.ListingMeter
 	expected map[string]archive.UpdateInputBindingEntry
 	out      []archive.UpdateInputEntry
+	// readDir optionally injects the batch reader for this scan instance only.
+	// Production scans leave it nil and read through the borrowed directory
+	// handle; tests use a private counting reader without any shared global
+	// state, so concurrent engines never share or corrupt a test seam.
+	readDir func(f *os.File, n int) ([]os.DirEntry, error)
 }
 
 func (s *updateInputScan) changed(path, why string) *Error {
@@ -1436,17 +1441,47 @@ func (s *updateInputScan) kindError(path string, kind safefs.OutputKind) *Error 
 	return &Error{Code: CodeUnsupported, Stage: "source", Path: path, Message: message, ExitCode: -1}
 }
 
-func (s *updateInputScan) addPath(arcPath, source string) *Error {
+// updateInputReadDirBatchSize bounds how many directory entries one ReadDir
+// batch may materialize before ctx and the listing meter are checked. A small
+// configured limit therefore rejects a huge directory without reading its
+// whole metadata first.
+const updateInputReadDirBatchSize = 128
+
+// readDirBatch reads up to n names from the borrowed directory handle. The
+// optional per-scan injection exists only for private tests; production always
+// uses the handle-relative os.File.ReadDir.
+func (s *updateInputScan) readDirBatch(f *os.File, n int) ([]os.DirEntry, error) {
+	if s.readDir != nil {
+		return s.readDir(f, n)
+	}
+	return f.ReadDir(n)
+}
+
+func (s *updateInputScan) checkPath(arcPath, source string) *Error {
 	if err := archive.ValidateUpdatePath(arcPath); err != nil {
 		if s.stage == "run" {
 			return s.changed(source, "an input name is not a safe archive path")
 		}
 		return &Error{Code: CodeUnsupported, Stage: "source", Path: source, Message: err.Error(), ExitCode: -1}
 	}
-	if s.meter != nil {
-		if err := s.meter.Add(arcPath, "", ""); err != nil {
-			return quotaErrorFromBudget(s.stage, source, err)
-		}
+	return nil
+}
+
+// chargeEntry accounts one inspected entry against the shared listing meter
+// before any content bytes are read or a directory is descended. The shared
+// meter already charges its 640-byte per-entry overhead (which covers the
+// fixed numeric and digest fields); this adds the archive path, the canonical
+// source path and the two identity strings. safefs.FileIdentity.String() is
+// "v1:" + 16 hex volume + ":" + 32 hex id = 52 bytes, and the archive model
+// enforces that exact shape, so the identity contribution is 104 bytes per
+// entry. It is a logical listing estimate, not an OS RSS measurement or a hard
+// quota, and source content bytes are never charged as staging usage.
+func (s *updateInputScan) chargeEntry(arcPath, source string, entry safefs.StageEntry, parentID string) *Error {
+	if s.meter == nil {
+		return nil
+	}
+	if err := s.meter.Add(arcPath, source, entry.Identity.String()+parentID); err != nil {
+		return quotaErrorFromBudget(s.stage, source, err)
 	}
 	return nil
 }
@@ -1510,6 +1545,9 @@ func (s *updateInputScan) scanTop(in archive.UpdateInput) *Error {
 		}
 		return &Error{Code: CodeUnsupported, Stage: "source", Path: in.Source, Message: "an update input name is not a safe path segment", ExitCode: -1}
 	}
+	if err := s.checkPath(in.Path, in.Source); err != nil {
+		return err
+	}
 	parentStage, parentID, perr := pinUpdateInputDir(parent)
 	if perr != nil {
 		return s.unavailable(in.Source, perr)
@@ -1526,6 +1564,9 @@ func (s *updateInputScan) scanTop(in archive.UpdateInput) *Error {
 		return &Error{Code: CodeSourceChanged, Stage: "plan", Path: in.Source, Message: "an update input changed while the plan was computed; re-plan", ExitCode: -1}
 	}
 	if err := s.checkExpected(in.Path, in.Source, entry, parentID); err != nil {
+		return err
+	}
+	if err := s.chargeEntry(in.Path, in.Source, entry, parentID); err != nil {
 		return err
 	}
 	switch entry.Kind {
@@ -1607,50 +1648,66 @@ func (s *updateInputScan) scanDir(rel safefs.RelativePath, arcPath, source strin
 	if herr != nil {
 		return s.changed(source, "the input directory handle is unavailable")
 	}
-	children, rerr := handle.ReadDir(-1)
-	_ = handle.Close()
-	if rerr != nil {
-		if s.stage == "run" {
-			return s.changed(source, "the input directory is unreadable")
-		}
-		return &Error{Code: CodeIO, Stage: "source", Path: source, Message: "can't read an update input directory", ExitCode: -1}
-	}
-	sort.Slice(children, func(i, j int) bool { return children[i].Name() < children[j].Name() })
-	for _, child := range children {
+	defer handle.Close()
+	// Read the directory in bounded batches. The binding is canonicalized and
+	// sorted once at the end (UpdateInputBindingFromEntries), so filesystem
+	// read order does not affect the binding SHA or the PlanID.
+	for {
 		if err := s.ctx.Err(); err != nil {
 			return contextError(s.stage, source, err)
 		}
-		name := child.Name()
-		childArc := arcPath + "/" + name
-		childPath := filepath.Join(source, name)
-		if aerr := s.addPath(childArc, childPath); aerr != nil {
-			return aerr
+		children, rerr := s.readDirBatch(handle, updateInputReadDirBatchSize)
+		for _, child := range children {
+			if err := s.ctx.Err(); err != nil {
+				return contextError(s.stage, source, err)
+			}
+			name := child.Name()
+			childArc := arcPath + "/" + name
+			childPath := filepath.Join(source, name)
+			if aerr := s.checkPath(childArc, childPath); aerr != nil {
+				return aerr
+			}
+			childRel, perr := safefs.ParseRelativePath(name)
+			if perr != nil {
+				return s.kindError(childPath, safefs.OutputOther)
+			}
+			childEntry, ierr := dirStage.Inspect(childRel)
+			if ierr != nil {
+				if s.stage == "run" {
+					return s.changed(childPath, "the input member is unavailable")
+				}
+				return &Error{Code: CodeSourceChanged, Stage: "plan", Path: childPath, Message: "an update input changed while the plan was computed; re-plan", ExitCode: -1}
+			}
+			if err := s.checkExpected(childArc, childPath, childEntry, dirID); err != nil {
+				return err
+			}
+			if err := s.chargeEntry(childArc, childPath, childEntry, dirID); err != nil {
+				return err
+			}
+			switch childEntry.Kind {
+			case safefs.OutputFile:
+				if err := s.scanFile(dirStage, childRel, childArc, childPath, childEntry, dirID); err != nil {
+					return err
+				}
+			case safefs.OutputDir:
+				if err := s.scanDir(childRel, childArc, childPath, childEntry, dirID); err != nil {
+					return err
+				}
+			default:
+				return s.kindError(childPath, childEntry.Kind)
+			}
 		}
-		childRel, perr := safefs.ParseRelativePath(name)
-		if perr != nil {
-			return s.kindError(childPath, safefs.OutputOther)
+		if rerr == io.EOF {
+			break
 		}
-		childEntry, ierr := dirStage.Inspect(childRel)
-		if ierr != nil {
+		if rerr != nil {
 			if s.stage == "run" {
-				return s.changed(childPath, "the input member is unavailable")
+				return s.changed(source, "the input directory is unreadable")
 			}
-			return &Error{Code: CodeSourceChanged, Stage: "plan", Path: childPath, Message: "an update input changed while the plan was computed; re-plan", ExitCode: -1}
+			return &Error{Code: CodeIO, Stage: "source", Path: source, Message: "can't read an update input directory", ExitCode: -1}
 		}
-		if err := s.checkExpected(childArc, childPath, childEntry, dirID); err != nil {
-			return err
-		}
-		switch childEntry.Kind {
-		case safefs.OutputFile:
-			if err := s.scanFile(dirStage, childRel, childArc, childPath, childEntry, dirID); err != nil {
-				return err
-			}
-		case safefs.OutputDir:
-			if err := s.scanDir(childRel, childArc, childPath, childEntry, dirID); err != nil {
-				return err
-			}
-		default:
-			return s.kindError(childPath, childEntry.Kind)
+		if len(children) == 0 {
+			break
 		}
 	}
 	infoAfter, aerr := os.Lstat(source)
@@ -1694,11 +1751,17 @@ func digestUpdateInputReader(ctx context.Context, r io.Reader, path, stage strin
 // (SourceChanged) or Run (PlanStale) change errors; ctx and quota errors keep
 // their own codes.
 func scanUpdateInputs(ctx context.Context, inputs []archive.UpdateInput, limits *resourcebudget.ListingLimits, expected *archive.UpdateInputBinding, stage string) ([]archive.UpdateInputEntry, *Error) {
+	return scanUpdateInputsWith(ctx, inputs, limits, expected, stage, nil)
+}
+
+// scanUpdateInputsWith is scanUpdateInputs with an optional per-instance batch
+// reader for private tests. A nil reader uses the borrowed handle's ReadDir.
+func scanUpdateInputsWith(ctx context.Context, inputs []archive.UpdateInput, limits *resourcebudget.ListingLimits, expected *archive.UpdateInputBinding, stage string, readDir func(f *os.File, n int) ([]os.DirEntry, error)) ([]archive.UpdateInputEntry, *Error) {
 	meter, merr := newListingMeter(limits)
 	if merr != nil {
 		return nil, quotaErrorFromBudget(stage, "", merr)
 	}
-	scan := &updateInputScan{ctx: ctx, stage: stage, meter: meter, out: make([]archive.UpdateInputEntry, 0, len(inputs)*2)}
+	scan := &updateInputScan{ctx: ctx, stage: stage, meter: meter, out: make([]archive.UpdateInputEntry, 0, len(inputs)*2), readDir: readDir}
 	if expected != nil {
 		scan.expected = make(map[string]archive.UpdateInputBindingEntry, len(expected.Entries))
 		for _, e := range expected.Entries {
@@ -1708,9 +1771,6 @@ func scanUpdateInputs(ctx context.Context, inputs []archive.UpdateInput, limits 
 	for _, in := range inputs {
 		if err := ctx.Err(); err != nil {
 			return nil, contextError(stage, in.Source, err)
-		}
-		if err := scan.addPath(in.Path, in.Source); err != nil {
-			return nil, err
 		}
 		if err := scan.scanTop(in); err != nil {
 			return nil, err

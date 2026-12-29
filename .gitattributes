@@ -1,0 +1,8 @@
+# Check every file out byte-for-byte as stored in Git. Release inputs are
+# verified by exact size and SHA-256 (the NanaZip license/readme pins in
+# native/windows/licenses, source hashes and PE binaries); a Windows checkout
+# with core.autocrlf=true would otherwise rewrite LF text files to CRLF and
+# fail those checks. `-text` disables end-of-line conversion and normalization
+# for every path, so files with CRLF in the index keep CRLF and LF files stay
+# LF on all platforms.
+* -text

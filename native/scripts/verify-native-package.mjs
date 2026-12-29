@@ -378,8 +378,19 @@ try {
     if (rel.endsWith('native/scripts/collect-license-bundle.mjs')) skip.push('var-folders');
     if (rel.endsWith('verify-native-package.mjs')) skip.push('private-tmp', 'build-workspace', 'var-folders');
     if (rel.endsWith('package-native.sh')) skip.push('private-tmp');
+    // Test fixtures use placeholder users (alice, x) and native/README.md links
+    // to a .scratch issue directory; neutralize only those literals before the
+    // generic scan so any other local path in these files is still reported.
+    const bs2 = String.fromCharCode(92, 92);
+    const winAlice = 'C:' + bs2 + 'Users' + bs2 + 'alice';
+    const winX = 'C:' + bs2 + 'Users' + bs2 + 'x';
+    let scanBody = buf.toString('utf8');
+    if (rel.endsWith('internal/integration/behavior_test.go')) scanBody = scanBody.split(winAlice).join('FIXTURE_WIN_USER');
+    if (rel.endsWith('internal/shellbridge/shellbridge_test.go')) scanBody = scanBody.split(winAlice).join('FIXTURE_WIN_USER').split('/' + 'Users' + '/alice/').join('FIXTURE_HOME/').split('/' + 'Users' + '/a/').join('FIXTURE_HOME/');
+    if (rel.endsWith('native/shell/windows/tests/test_main.cpp')) scanBody = scanBody.split(winX).join('FIXTURE_WIN_USER');
+    if (rel.endsWith('native/README.md')) scanBody = scanBody.split('native-artifact-packaging').join('task-dir');
     const found = [];
-    scanText(rel, buf.toString('utf8'), found, { skip });
+    scanText(rel, scanBody, found, { skip });
     for (const f of found) badPaths.push(f.file + ' [' + f.pattern + ']');
   }
   check('source.no-vcs-or-cache-dirs', badNames.length === 0, badNames.slice(0, 5).join(', '));

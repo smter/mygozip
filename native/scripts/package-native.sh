@@ -446,6 +446,20 @@ log "zipping release app"
 
 
 SOURCE_MODE=${MYGOZIP_SOURCE_MODE:-clean-release-commit}
+if [ "$VERIFY" = 1 ]; then
+  VERIFY_README_LINES='- Clean-source engine build from the release commit produced 82 formats / 36 codecs / 47 hashers; NanaZip.Codecs production registration is 15 of the 18 read-only target formats plus 30 hashers; WOF, Storage Spaces and SxS are absent from production capabilities.
+- Clean-source Codecs verification: hasher oracle 30 hashers / 630 oracle checks / 67 known-vector checks / 0 errors; formats 17 fixture entries / 15 handler families / 35 malformed cases / 4 traversal cases / 0 errors; experimental gate 84 formats / 36 codecs / 47 hashers with only WOF and Storage Spaces added; manifest verifier errors 0; host open/canonical metadata/Plan(Test)/Run(Test) for the 15 names passed.'
+else
+  VERIFY_README_LINES='- Clean-source engine build from the release commit produced 82 formats / 36 codecs / 47 hashers; NanaZip.Codecs production registration is 15 of the 18 read-only target formats plus 30 hashers; WOF, Storage Spaces and SxS are absent from production capabilities.
+- Codec/format/hasher fixture-oracle verification, manifest verifier and host tests were skipped in this build (--no-verify); build-receipt.json records codecMatrix.hasherReport and formatReport as null and hostTests as null.'
+fi
+if [ "$INSPECTOR" = 1 ]; then
+  INSPECTOR_README_LINES='- The release app omits the automation inspector (tagged mygo_noinspector). Runtime UI flows (Table display, Test archive, Create and Extract for 7z, ZIP and TAR, checked against an independent 7zz) were exercised on a same-source verification app built with MYGO_INSPECTOR=1 and packaged by the same steps. The release app was checked by clean-source build stamps (vcs.revision equals the release commit, vcs.modified=false, trimpath=true), signature, manifest, license and source verification, and a launch smoke run. The two binaries differ in SHA-256 and are recorded separately in build-receipt.json.'
+  INSPECTOR_SOURCE_LINE=' verificationApp and release app share the same source; the verification app is not part of this release package.'
+else
+  INSPECTOR_README_LINES='- No same-source MYGO_INSPECTOR=1 verification app was built for this package (--no-inspector); release app launch smoke and runtime UI automation were not run for this build. The release app was checked by clean-source build stamps (vcs.revision equals the release commit, vcs.modified=false, trimpath=true), signature, manifest, license and source verification.'
+  INSPECTOR_SOURCE_LINE=''
+fi
 cat > "$RELEASE/README.md" <<README_EOF
 # MyGoZip developer package (macOS arm64)
 
@@ -475,10 +489,9 @@ Contents/Resources carries LICENSE (MyGoZip original code only), THIRD_PARTY_NOT
 
 ## Verification performed for this packaging
 
-- Clean-source engine build from the release commit produced 82 formats / 36 codecs / 47 hashers; NanaZip.Codecs production registration is 15 of the 18 read-only target formats plus 30 hashers; WOF, Storage Spaces and SxS are absent from production capabilities.
-- Clean-source Codecs verification: hasher oracle 30 hashers / 630 oracle checks / 67 known-vector checks / 0 errors; formats 17 fixture entries / 15 handler families / 35 malformed cases / 4 traversal cases / 0 errors; experimental gate 84 formats / 36 codecs / 47 hashers with only WOF and Storage Spaces added; manifest verifier errors 0; host open/canonical metadata/Plan(Test)/Run(Test) for the 15 names passed.
-- The release app omits the automation inspector (tagged mygo_noinspector). Runtime UI flows (Table display, Test archive, Create and Extract for 7z, ZIP and TAR, checked against an independent 7zz) were exercised on a same-source verification app built with MYGO_INSPECTOR=1 and packaged by the same steps. The release app was checked by clean-source build stamps (vcs.revision equals the release commit, vcs.modified=false, trimpath=true), signature, manifest, license and source verification, and a launch smoke run. The two binaries differ in SHA-256 and are recorded separately in build-receipt.json.
-- Corresponding-source archive checked by extracting it, verifying SHA256SUMS, component tree hashes, prepared source markers, patches and rebuild docs, and running the license bundle verifier against the app from the extracted source. verificationApp and release app share the same source; the verification app is not part of this release package.
+$VERIFY_README_LINES
+$INSPECTOR_README_LINES
+- Corresponding-source archive checked by extracting it, verifying SHA256SUMS, component tree hashes, prepared source markers, patches and rebuild docs, and running the license bundle verifier against the app from the extracted source.$INSPECTOR_SOURCE_LINE
 - Runtime evidence from the packaging task may be summarised in runtime-verification.json in this directory when present; the detailed run logs live outside the release package in the repository tmp evidence area.
 
 ## Verify this package
@@ -620,10 +633,10 @@ const artifacts = Object.keys(manifest.artifacts).sort().map((rel) => {
   return { path: rel, role: r.role, signed: r.signed, sha256: sha256File(full), bytes: fs.statSync(full).size };
 });
 const caps = manifest.capabilities;
-const hasher = readJson(path.join(OUT, 'verify/hasher-report.json'));
-const format = readJson(path.join(OUT, 'verify/format-report.json'));
-const expCaps = fs.existsSync(path.join(OUT, 'verify/caps-experimental.json')) ? readJson(path.join(OUT, 'verify/caps-experimental.json')) : null;
-const manifestReport = readJson(path.join(OUT, 'manifest-report-release.json'));
+const hasher = VERIFY === '1' ? readJson(path.join(OUT, 'verify/hasher-report.json')) : null;
+const format = VERIFY === '1' ? readJson(path.join(OUT, 'verify/format-report.json')) : null;
+const expCaps = VERIFY === '1' && fs.existsSync(path.join(OUT, 'verify/caps-experimental.json')) ? readJson(path.join(OUT, 'verify/caps-experimental.json')) : null;
+const manifestReport = VERIFY === '1' ? readJson(path.join(OUT, 'manifest-report-release.json')) : null;
 const reg = manifest.modules.codecs.registration;
 
 const sourcePackages = fs.readdirSync(OUT).filter((n) => n === 'excluded-files.json');
@@ -679,12 +692,12 @@ const verification = {
     production: { formats: caps.formats.length, codecs: caps.codecs.length, hashers: caps.hashers.length },
     experimental: expCaps ? { formats: expCaps.formats.length, codecs: expCaps.codecs.length, hashers: expCaps.hashers.length } : null,
     registration: { formatsFinalTarget: reg.formatsFinalTarget, formatsEnabled: reg.formatsEnabled, formatsNotYet: reg.formatsNotYet.map((x) => ({ name: x.name, reason: x.reason })), hashersEnabled: reg.hashersEnabled, hashersFinalTarget: reg.hashersFinalTarget },
-    hasherReport: { hashers: hasher.hashers, oracleChecks: hasher.oracle_checks, knownVectorChecks: hasher.known_vector_checks, errors: Array.isArray(hasher.errors) ? hasher.errors.length : hasher.errors, sha256: sha256File(path.join(OUT, 'verify/hasher-report.json')) },
-    formatReport: { summary: format.summary, sha256: sha256File(path.join(OUT, 'verify/format-report.json')) },
-    hostTests: 'go test ./native/codecs-port/tests/hostcodes passed for the 15 enabled names (see clean-source build log)'
+    hasherReport: hasher ? { hashers: hasher.hashers, oracleChecks: hasher.oracle_checks, knownVectorChecks: hasher.known_vector_checks, errors: Array.isArray(hasher.errors) ? hasher.errors.length : hasher.errors, sha256: sha256File(path.join(OUT, 'verify/hasher-report.json')) } : null,
+    formatReport: format ? { summary: format.summary, sha256: sha256File(path.join(OUT, 'verify/format-report.json')) } : null,
+    hostTests: VERIFY === '1' ? 'go test ./native/codecs-port/tests/hostcodes passed for the 15 enabled names (see clean-source build log)' : null
   },
-  manifestVerifier: { exit: 0, errors: manifestReport.errors, reportSha256: sha256File(path.join(OUT, 'manifest-report-release.json')), log: logInfo(LOG_NAMES.manifestVerify) },
-  workerCapsVerify: { exit: 0, log: logInfo(LOG_NAMES.capsVerify) },
+  manifestVerifier: VERIFY === '1' ? { exit: 0, errors: manifestReport.errors, reportSha256: sha256File(path.join(OUT, 'manifest-report-release.json')), log: logInfo(LOG_NAMES.manifestVerify) } : null,
+  workerCapsVerify: VERIFY === '1' ? { exit: 0, log: logInfo(LOG_NAMES.capsVerify) } : null,
   licenseCollector: { check: logInfo(LOG_NAMES.licenseCheck), selftest: logInfo(LOG_NAMES.licenseSelftest), bundle: logInfo(LOG_NAMES.licenseBundle), verifyBundle: logInfo(LOG_NAMES.licenseVerify) }
 };
 
@@ -770,20 +783,22 @@ const receipt = {
   verification: verification,
   scope: {
     tested: [
-      'clean-source engine build and codec/format/hasher/manifest/host verification from the release commit',
+      VERIFY === '1' ? 'clean-source engine build and codec/format/hasher/manifest/host verification from the release commit' : 'clean-source engine build from the release commit (native/scripts/build-macos.sh); fixture/oracle codec, format and hasher verification, manifest verifier and host tests were skipped (--no-verify)',
       'nested ad-hoc signing, manifest regeneration from signed bytes, final app signing and codesign --verify --deep --strict',
       'license collector check/selftest/bundle/verify and app license bundle verification against the source archive',
       'corresponding source archive extraction, SHA256SUMS, tree hashes, prepared markers, patches and rebuild docs',
       'app zip and outer developer-package extraction, same app tree, signature and receipt hashes',
       'release app build stamps: vcs.revision equals release commit, vcs.modified=false, trimpath=true',
-      'release app launch smoke with private MYGOZIP_USER_DATA_DIR; runtime UI automation (Table/Test/CreateExtract for 7z, ZIP, TAR with independent 7zz) on the same-source MYGO_INSPECTOR=1 verification app driven only through the app-directed automation socket'
+      ...(INSPECTOR_BUILT === '1' ? ['release app launch smoke with private MYGOZIP_USER_DATA_DIR; runtime UI automation (Table/Test/CreateExtract for 7z, ZIP, TAR with independent 7zz) on the same-source MYGO_INSPECTOR=1 verification app driven only through the app-directed automation socket'] : [])
     ],
     notDone: [
       'Formal Developer ID signing, notarization and stapling (operator gate; no certificate purchased, nothing uploaded to Apple)',
-      'Release app cannot be driven by automation because the inspector is stripped; UI flows used the same-source inspector verification app, not the release binary',
+      INSPECTOR_BUILT === '1' ? 'Release app cannot be driven by automation because the inspector is stripped; UI flows used the same-source inspector verification app, not the release binary' : 'Release app cannot be driven by automation because the inspector is stripped; no same-source inspector verification app was built for this package (--no-inspector), so release app launch smoke and runtime UI automation were not run for this build',
       'Intel x86_64 runtime and Windows runtime/installer (no real Windows VM); source and recipes retained',
       'OS-level input, native open/save pickers and system share sheet interactions while the desktop was locked; only app-directed automation was used',
-      'Legal compliance determination, LGPL 2.1 section 6 analysis, unRAR scope and notice sufficiency; no three-year written offer; no remote URL relied on'
+      'Legal compliance determination, LGPL 2.1 section 6 analysis, unRAR scope and notice sufficiency; no three-year written offer; no remote URL relied on',
+      ...(VERIFY === '1' ? [] : ['Codec/format/hasher fixture-oracle verification, manifest verifier and host tests (skipped with --no-verify)']),
+      ...(INSPECTOR_BUILT === '1' ? [] : ['Same-source MYGO_INSPECTOR=1 verification app, release app launch smoke and runtime UI automation (skipped with --no-inspector)'])
     ]
   }
 };

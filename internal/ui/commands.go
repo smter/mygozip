@@ -304,6 +304,8 @@ func (c *Controller) execute(p *Pane, inv command.Invocation) {
 		c.clearFinishedTasks()
 	case command.IDSharePresent:
 		c.shareActiveTask()
+	case command.IDAppBenchmark:
+		c.openBenchmarkDialog()
 	default:
 		c.showAlert("reason.unavailable", c.trPeek("ui.notImplemented", string(inv.ID)))
 	}

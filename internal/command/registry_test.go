@@ -677,8 +677,9 @@ func TestAppTaskBookmarkEditViewGo(t *testing.T) {
 	noBenchmark := cmdGates()
 	delete(noBenchmark, archive.GateBenchmark)
 	cmdWantUnavailable(t, cmdResolve(t, command.IDAppBenchmark, command.Context{Platform: archive.PlatformMacOS, Gates: noBenchmark, Capabilities: caps}), command.ReasonBenchmarkUnavailable, archive.StageP3)
-	benchmarkCtx := command.Context{Platform: archive.PlatformMacOS, Gates: allGates, Capabilities: caps}
+	benchmarkCtx := command.Context{Platform: archive.PlatformMacOS, Gates: allGates, Capabilities: caps, Options: command.Options{BenchmarkSupported: true}}
 	cmdWantAvailable(t, cmdResolve(t, command.IDAppBenchmark, benchmarkCtx))
+	cmdWantUnavailable(t, cmdResolve(t, command.IDAppBenchmark, command.Context{Platform: archive.PlatformMacOS, Gates: allGates, Capabilities: caps}), command.ReasonEngineUnavailable, archive.StageP3)
 	cmdWantUnavailable(t, cmdResolve(t, command.IDAppBenchmark, command.Context{Platform: archive.PlatformMacOS, Gates: allGates}), command.ReasonEngineUnavailable, archive.StageP3)
 
 	// Updates are hidden unless enabled and supported; then they need the platform gate.

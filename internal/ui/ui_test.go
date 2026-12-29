@@ -134,7 +134,9 @@ func newHarness(t *testing.T, initial []string, gates archive.StageGates, withVi
 		t.Fatalf("OpenEngine(%s): %v", worker, err)
 	}
 	plat := &fakePlatform{}
-	svc, err := app.New(ctx, app.Options{Engine: eng, Platform: plat, Gates: gates, PlatformName: archive.PlatformMacOS})
+	// The harness supplies a fixed physical RAM for benchmark planning; the
+	// production GateBenchmark stays closed unless a test explicitly opens it.
+	svc, err := app.New(ctx, app.Options{Engine: eng, Platform: plat, Gates: gates, PlatformName: archive.PlatformMacOS, BenchmarkRAMBytes: 16 << 30})
 	if err != nil {
 		_ = eng.Close()
 		t.Fatalf("app.New: %v", err)

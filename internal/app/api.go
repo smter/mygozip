@@ -14,7 +14,9 @@ import (
 	"github.com/egoist/mygo"
 
 	"mygozip/internal/archive"
+	"mygozip/internal/benchmark"
 	"mygozip/internal/command"
+	"mygozip/internal/enginehost"
 	"mygozip/internal/fileops"
 	"mygozip/internal/platform"
 	"mygozip/internal/resourcebudget"
@@ -71,6 +73,16 @@ type (
 	UpdateComment      = archive.UpdateComment
 	UpdateMode         = archive.UpdateMode
 	UpdatePasswordMode = archive.UpdatePasswordMode
+
+	// Benchmark types, aliased so the UI imports only app for the typed
+	// benchmark surface. A BenchmarkPlan is the host-validated typed plan from
+	// PlanBenchmark; SubmitBenchmark queues it without re-planning.
+	BenchmarkRequest  = benchmark.Request
+	BenchmarkProperty = benchmark.Property
+	BenchmarkPlan     = enginehost.BenchmarkPlan
+	BenchmarkIntent   = taskservice.BenchmarkIntent
+	BenchmarkResult   = taskservice.BenchmarkResult
+	BenchmarkProgress = taskservice.BenchmarkProgress
 )
 
 // File operation and conflict policy constants, aliased so a UI can build
@@ -240,6 +252,12 @@ type Options struct {
 	// PlatformName is the host platform for command availability. Empty derives
 	// it from the build target (darwin => macOS, windows => Windows).
 	PlatformName archive.Platform
+	// BenchmarkRAMBytes is the caller-supplied physical RAM in bytes used for
+	// the benchmark Auto memory cap and the separate 15/16 GUI reference. Zero
+	// means unknown: an Auto (MemoryCapBytes zero) plan is refused instead of
+	// guessing system memory; an explicit memory cap still works. The service
+	// never reads system memory itself.
+	BenchmarkRAMBytes uint64
 }
 
 // ResourceStatus is a read-only snapshot distinguishing the persisted

@@ -355,6 +355,9 @@ func cloneProgress(p Progress) Progress {
 		f := *p.File
 		out.File = &f
 	}
+	if p.Benchmark != nil {
+		out.Benchmark = cloneBenchmarkProgress(p.Benchmark)
+	}
 	return out
 }
 

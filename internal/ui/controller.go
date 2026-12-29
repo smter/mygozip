@@ -123,7 +123,11 @@ type Controller struct {
 	// hashUI is this window's private hash/checksum dialog state. It is
 	// created and used on the UI thread and dropped by Close, so no closed
 	// window leaves dialog forms or signals reachable.
-	hashUI       *hashState
+	hashUI *hashState
+	// benchmarkUI is this window's private benchmark dialog state. It is
+	// created and used on the UI thread and dropped by Close, so no closed
+	// window leaves benchmark forms or signals reachable.
+	benchmarkUI  *benchmarkState
 	passwordOpen *ui.Signal[bool]
 	password     *passwordForm
 	quitOpen     *ui.Signal[bool]
@@ -562,6 +566,7 @@ func (c *Controller) Close() {
 	c.clearBatchPasswords()
 	c.clearDialogPasswords()
 	c.closeHashState()
+	c.closeBenchmarkState()
 	if c.settings != nil {
 		c.closeIntegrationSettings(c.settings.Integration)
 	}

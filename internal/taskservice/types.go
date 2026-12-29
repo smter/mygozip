@@ -104,6 +104,10 @@ type Progress struct {
 	// starts). File's phase, byte and entry counters are advisory and never
 	// promise completion.
 	File *fileops.Progress
+	// Benchmark is the latest benchmark callback observation while a benchmark
+	// task runs; nil for other task kinds. Done/Total above stay unknown for
+	// benchmark tasks so a phase change never fakes a combined percentage.
+	Benchmark *BenchmarkProgress
 }
 
 // Prompt is a pending password request for one task. ID identifies it for
@@ -210,6 +214,9 @@ type TaskView struct {
 	Error      *enginehost.Error
 	FollowUp   *FollowUpOutcome
 	FileResult *FileResult
+	// Benchmark is the terminal outcome of a benchmark task; nil for other
+	// task kinds.
+	Benchmark *BenchmarkResult
 }
 
 // TaskEvent is one observable change of one task. Seq is strictly increasing
@@ -230,6 +237,7 @@ type TaskEvent struct {
 	Error      *enginehost.Error
 	FollowUp   *FollowUpOutcome
 	FileResult *FileResult
+	Benchmark  *BenchmarkResult
 	Cleared    bool
 }
 

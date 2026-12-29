@@ -254,10 +254,16 @@ func (c *Controller) taskRow(v app.TaskView) {
 							if extra := c.fileOpProgressText(p); extra != "" {
 								text += " · " + extra
 							}
+							if extra := c.benchmarkProgressText(p); extra != "" {
+								text += " · " + extra
+							}
 							return text
 						}
 						text := c.tr("tasks.progressUnknown")
 						if extra := c.fileOpProgressText(p); extra != "" {
+							text += " · " + extra
+						}
+						if extra := c.benchmarkProgressText(p); extra != "" {
 							text += " · " + extra
 						}
 						return text
@@ -267,6 +273,9 @@ func (c *Controller) taskRow(v app.TaskView) {
 					ui.Text(func() string {
 						text := c.tr("tasks.progressUnknown")
 						if extra := c.fileOpProgressText(c.progressFor(v.ID)); extra != "" {
+							text += " · " + extra
+						}
+						if extra := c.benchmarkProgressText(c.progressFor(v.ID)); extra != "" {
 							text += " · " + extra
 						}
 						return text
@@ -313,6 +322,18 @@ func (c *Controller) taskRow(v app.TaskView) {
 		}
 		if v.FileResult != nil {
 			ui.Text(func() string { return c.fileOpResultText(v.FileResult) }).Style(taskMutedStyle)
+		}
+		// Benchmark tasks show their typed terminal result, verified state and
+		// stable host error in the row; cancellation and ClearFinished follow
+		// the shared task lifecycle above.
+		if v.Benchmark != nil {
+			ui.Text(func() string { return c.benchmarkResultText(v.Benchmark) }).Style(taskMutedStyle)
+			if v.Benchmark.Error != nil {
+				ui.Text(func() string { return c.tr(benchmarkErrorKey(v.Benchmark.Error.Code)) }).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+				if v.Benchmark.Error.Message != "" {
+					ui.Text(func() string { return c.tr("err.details", v.Benchmark.Error.Message) }).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+				}
+			}
 		}
 		if v.State == task.Cancelled {
 			ui.Text(c.tf("tasks.partialNote")).Style(taskMutedStyle)
@@ -402,6 +423,13 @@ func (c *Controller) copyTaskError(v app.TaskView) {
 		b.WriteString(string(v.FileResult.Error.Code))
 		if v.FileResult.Error.Message != "" {
 			b.WriteString(": " + v.FileResult.Error.Message)
+		}
+	}
+	if v.Benchmark != nil && v.Benchmark.Error != nil {
+		b.WriteString(" · ")
+		b.WriteString(string(v.Benchmark.Error.Code))
+		if v.Benchmark.Error.Message != "" {
+			b.WriteString(": " + v.Benchmark.Error.Message)
 		}
 	}
 	c.copyToClipboard(b.String())

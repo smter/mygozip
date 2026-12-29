@@ -217,6 +217,7 @@ type Options struct {
 	HasSFX                    bool // the create selection is intended to produce an SFX
 	HasActiveTask             bool
 	HasFinishedTask           bool
+	BenchmarkSupported        bool // live engine advertised the benchmark feature (gate is checked separately)
 	BookmarkSlotFilled        bool // for bookmark.open with a slot
 	AlternateStreamsSupported bool
 	WatchUnsupported          bool // platform cannot watch filesystem changes
@@ -1051,6 +1052,14 @@ func resolveAvailability(inv *Invocation, entry Entry, ctx Context) {
 		availableInv(inv, entry.Stage)
 	case entry.ID == IDAppBenchmark:
 		if !engineReady(inv, entry, ctx) || !gatesReady(inv, entry, ctx) {
+			return
+		}
+		// The gate alone does not make the command runnable: the live engine
+		// worker must also advertise the benchmark feature. A gate-closed
+		// build keeps the existing benchmarkUnavailable reason above; an open
+		// gate without a real benchmark backend reports engineUnavailable.
+		if !ctx.Options.BenchmarkSupported {
+			unavailableInv(inv, ReasonEngineUnavailable, entry.Stage)
 			return
 		}
 		availableInv(inv, entry.Stage)

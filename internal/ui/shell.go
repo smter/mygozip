@@ -27,6 +27,7 @@ func (c *Controller) mainView() {
 		c.mountDialogs()
 		c.mountFileOpsDialogs()
 		c.mountHashDialogs()
+		c.mountBenchmarkDialogs()
 	})
 }
 

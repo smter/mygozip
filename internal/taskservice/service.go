@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"mygozip/internal/archive"
+	"mygozip/internal/benchmark"
 	"mygozip/internal/command"
 	"mygozip/internal/enginehost"
 	"mygozip/internal/fileops"
@@ -43,6 +44,10 @@ type Options struct {
 	// for direct unit tests and embedded callers: no admission or reservation
 	// is performed, and no production fallback relies on it.
 	Budget *resourcebudget.Budget
+	// Benchmark executes confirmed benchmark plans on the engine worker. Nil
+	// means benchmark tasks are unavailable: SubmitBenchmark rejects instead of
+	// faking a result.
+	Benchmark BenchmarkRunner
 }
 
 // taskKind distinguishes the two confirmed plan kinds that share this queue.
@@ -53,6 +58,7 @@ type taskKind uint8
 const (
 	taskKindArchive taskKind = iota + 1
 	taskKindFile
+	taskKindBenchmark
 )
 
 func (k taskKind) String() string {
@@ -61,6 +67,8 @@ func (k taskKind) String() string {
 		return "archive"
 	case taskKindFile:
 		return "file"
+	case taskKindBenchmark:
+		return "benchmark"
 	default:
 		return "unknown"
 	}
@@ -89,6 +97,7 @@ type taskRecord struct {
 	followUps       []command.FollowUp
 	filePlan        *fileops.Plan
 	fileConfirm     fileops.Confirmation
+	benchPlan       enginehost.BenchmarkPlan
 	locks           []task.TargetKey
 	fileEntries     []int
 	fileDone        []int
@@ -99,6 +108,7 @@ type taskRecord struct {
 	pending         *pendingPrompt
 	result          *archive.RunResult
 	fileResult      *FileResult
+	benchResult     *BenchmarkResult
 	err             *enginehost.Error
 	followUp        *FollowUpOutcome
 	cancel          context.CancelFunc
@@ -121,6 +131,7 @@ type Service struct {
 	share      ShareFunc
 	files      *fileops.Service
 	budget     *resourcebudget.Budget
+	benchmark  BenchmarkRunner
 	snapshotID string
 	build      archive.BuildInfo
 	closed     bool
@@ -164,6 +175,7 @@ func New(opts Options) (*Service, error) {
 		share:      opts.Share,
 		files:      files,
 		budget:     opts.Budget,
+		benchmark:  opts.Benchmark,
 		snapshotID: caps.SnapshotID,
 		build:      caps.Build,
 		tasks:      make(map[string]*taskRecord),
@@ -361,6 +373,11 @@ func (s *Service) startReadyLocked() {
 			rec.progress.Done = 0
 			rec.progress.File = nil
 		}
+		if rec.kind == taskKindBenchmark {
+			rec.progress.Total = -1
+			rec.progress.Done = 0
+			rec.progress.Benchmark = nil
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		rec.cancel = cancel
 		if !s.transitionLocked(rec, task.EventStart) {
@@ -382,6 +399,10 @@ func (s *Service) execute(rec *taskRecord, ctx context.Context) {
 	defer s.wg.Done()
 	if rec.kind == taskKindFile {
 		s.executeFile(rec, ctx)
+		return
+	}
+	if rec.kind == taskKindBenchmark {
+		s.executeBenchmark(rec, ctx)
 		return
 	}
 	runCtx := enginehost.WithPrompter(ctx, &taskPrompter{service: s, taskID: rec.id})
@@ -619,6 +640,12 @@ func (s *Service) cancelLocked(rec *taskRecord) (*followUpJob, error) {
 			rec.fileResult = fr
 			rec.filePlan = nil
 			rec.fileConfirm = fileops.Confirmation{}
+		}
+		if rec.kind == taskKindBenchmark {
+			// A benchmark cancelled before it started never ran: the typed
+			// terminal result is cancelled with no samples and no error.
+			rec.benchResult = &BenchmarkResult{Method: rec.benchPlan.Request.EffectiveMethod(), Result: benchmark.Result{Status: benchmark.StatusCancelled}}
+			rec.benchPlan = enginehost.BenchmarkPlan{}
 		}
 		if !s.terminalLocked(rec, task.EventCancelRequested, nil, nil) {
 			return nil, fmt.Errorf("%w: task can't be cancelled", ErrInvalidIntent)
@@ -1089,6 +1116,7 @@ func (s *Service) snapshotLocked(rec *taskRecord) TaskView {
 		Error:      cloneEngineError(rec.err),
 		FollowUp:   cloneFollowUpOutcome(rec.followUp),
 		FileResult: cloneFileResult(rec.fileResult),
+		Benchmark:  cloneBenchmarkResult(rec.benchResult),
 	}
 }
 
@@ -1104,6 +1132,7 @@ func (s *Service) snapshotEventLocked(rec *taskRecord) TaskEvent {
 		Error:      view.Error,
 		FollowUp:   view.FollowUp,
 		FileResult: view.FileResult,
+		Benchmark:  view.Benchmark,
 	}
 }
 
@@ -1148,6 +1177,7 @@ func cloneTaskEvent(ev TaskEvent) TaskEvent {
 	out.Error = cloneEngineError(ev.Error)
 	out.FollowUp = cloneFollowUpOutcome(ev.FollowUp)
 	out.FileResult = cloneFileResult(ev.FileResult)
+	out.Benchmark = cloneBenchmarkResult(ev.Benchmark)
 	return out
 }
 

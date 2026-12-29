@@ -33,6 +33,9 @@ type Service struct {
 	files        *fileops.Service
 	budget       *resourcebudget.Budget
 	effective    resourcebudget.Policy
+	benchmark    taskservice.BenchmarkRunner
+	benchmarkRAM uint64
+	benchmarkSeq atomic.Uint64
 
 	memMu       sync.Mutex
 	memSettings settings.Settings
@@ -84,6 +87,9 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	if opts.Settings == nil {
 		svc.memSettings = settings.Default()
 	}
+	svc.benchmarkRAM = opts.BenchmarkRAMBytes
+	benchmarkRunner, _ := opts.Engine.(taskservice.BenchmarkRunner)
+	svc.benchmark = benchmarkRunner
 	svc.gates = effectiveGates(opts.Gates, caps)
 	// File management shares one fileops service between planning and task
 	// execution. Its only OS bridge is the injected platform Trash adapter:
@@ -91,11 +97,12 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 	// stays a fileops.ErrTrashFailed and never becomes a permanent delete.
 	svc.files = fileops.New(fileops.Config{Trash: fileops.TrashFunc(svc.trashForFileOps)})
 	tasks, terr := taskservice.New(taskservice.Options{
-		Engine:   opts.Engine,
-		Registry: opts.Registry,
-		Share:    svc.shareFollowUp,
-		FileOps:  svc.files,
-		Budget:   budget,
+		Engine:    opts.Engine,
+		Registry:  opts.Registry,
+		Share:     svc.shareFollowUp,
+		FileOps:   svc.files,
+		Budget:    budget,
+		Benchmark: benchmarkRunner,
 	})
 	if terr != nil {
 		return nil, fmt.Errorf("app: %w", terr)
@@ -226,6 +233,7 @@ func (s *Service) ResolveCommand(id command.ID, ctx command.Context) (command.In
 	}
 	ctx.Options.HasActiveTask = active > 0
 	ctx.Options.HasFinishedTask = finished > 0
+	ctx.Options.BenchmarkSupported = s.BenchmarkSupported()
 	return s.registry.Resolve(id, ctx)
 }
 

@@ -163,23 +163,41 @@ bool IsReservedProperty(const char *name)
     return false;
 }
 
-HRESULT EnsureExternalCodecsLoaded()
+HRESULT EnsureExternalCodecsLoaded(const CExternalCodecs **loadedOut)
 {
+    if (loadedOut)
+        *loadedOut = nullptr;
+    // Lock scope: every access to the mutable CExternalCodecs::Codecs/Hashers
+    // vectors and every Load() call happens under this mutex. There is no
+    // lock-free Size() fast path. nz_initialize (old API) must have completed
+    // before any benchmark call; this function does not change that contract.
+    // loadedExt records a successful load for the current external codec
+    // object. A failed or throwing Load leaves it unset, so the next call
+    // retries; CExternalCodecs::Load clears its vectors before repopulating.
+    static std::mutex loadMutex;
+    static const CExternalCodecs *loadedExt = nullptr;
+    std::lock_guard<std::mutex> lock(loadMutex);
     const CExternalCodecs *ext = g_ExternalCodecs_Ptr;
     if (!ext || !ext->IsSet())
         return E_FAIL;
-    if (ext->Codecs.Size() != 0)
+    if (loadedExt == ext) {
+        if (loadedOut)
+            *loadedOut = ext;
         return S_OK;
-    // Load once, idempotently and under a lock; nz_initialize keeps its
-    // existing behaviour and old archive operations are untouched.
-    static std::mutex loadMutex;
-    std::lock_guard<std::mutex> lock(loadMutex);
-    ext = g_ExternalCodecs_Ptr;
-    if (!ext || !ext->IsSet())
+    }
+    try {
+        const HRESULT hr = const_cast<CExternalCodecs *>(ext)->Load();
+        if (hr != S_OK)
+            return hr;
+        if (ext->Codecs.Size() == 0)
+            return E_FAIL;
+    } catch (...) {
         return E_FAIL;
-    if (ext->Codecs.Size() != 0)
-        return S_OK;
-    return const_cast<CExternalCodecs *>(ext)->Load();
+    }
+    loadedExt = ext;
+    if (loadedOut)
+        *loadedOut = ext;
+    return S_OK;
 }
 
 struct BenchRun {
@@ -518,7 +536,8 @@ NZBenchStatus nz_bench_run(const NZBenchRequest *request, const NZBenchCallbacks
         return NZBenchCancelled;
     }
 
-    HRESULT hr = EnsureExternalCodecsLoaded();
+    const CExternalCodecs *externalCodecs = nullptr;
+    HRESULT hr = EnsureExternalCodecsLoaded(&externalCodecs);
     if (hr != S_OK) {
         result->status = StatusFromHRESULT(hr);
         SetMessage(result, "engine codec list is not available; initialize the engine first");
@@ -608,7 +627,7 @@ NZBenchStatus nz_bench_run(const NZBenchRequest *request, const NZBenchCallbacks
         const uint32_t samplesBefore = run.sampleCount;
         hr = S_OK;
         try {
-            hr = Bench(g_ExternalCodecs_Ptr, nullptr, &callback, parsed.props, 1, false, nullptr);
+            hr = Bench(externalCodecs, nullptr, &callback, parsed.props, 1, false, nullptr);
         } catch (const CSystemException &e) {
             hr = e.ErrorCode;
         } catch (...) {

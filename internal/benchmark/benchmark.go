@@ -167,6 +167,28 @@ func validMethodName(s string) bool {
 	return true
 }
 
+// asciiEqualFold matches the native StringsAreEqualNoCase_Ascii behavior used
+// for the LZMA/LZMA2 dictionary family. Method names are validated ASCII, so
+// no Unicode folding is involved.
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
 func validPropertyName(s string) bool {
 	if s == "" || len(s) > 64 {
 		return false
@@ -329,8 +351,8 @@ func (r Request) ReportedDictionaryBytes() uint64 {
 	if r.DictionaryBytes != 0 {
 		return r.DictionaryBytes
 	}
-	switch r.EffectiveMethod() {
-	case "LZMA", "LZMA2", "lzma", "lzma2":
+	method := r.EffectiveMethod()
+	if asciiEqualFold(method, "LZMA") || asciiEqualFold(method, "LZMA2") {
 		return LZMADictionaryDefault(r.Level)
 	}
 	return 0

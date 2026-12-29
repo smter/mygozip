@@ -157,6 +157,56 @@ func TestDefaultsAndDictionaryReporting(t *testing.T) {
 	}
 }
 
+func TestReportedDictionaryCaseInsensitive(t *testing.T) {
+	cases := []struct {
+		method string
+		level  int32
+		want   uint64
+	}{
+		{"LZMA", 1, 1 << 18},
+		{"lzma", 1, 1 << 18},
+		{"Lzma", 1, 1 << 18},
+		{"lZmA", 1, 1 << 18},
+		{"LZMA2", 1, 1 << 18},
+		{"lzma2", 1, 1 << 18},
+		{"LzMa2", 1, 1 << 18},
+		{"lZmA2", 1, 1 << 18},
+		{"Lzma", 0, 1 << 16},
+		{"Lzma", 5, 1 << 25},
+		{"Lzma", LevelAuto, 1 << 25},
+		{"LZMA2", LevelAuto, 1 << 25},
+		{"PPMd", 1, 0},
+		{"ppmd", 1, 0},
+		{"Deflate", 1, 0},
+		{"deflate", 1, 0},
+		{"Deflate64", 1, 0},
+		{"", 1, 1 << 18},
+	}
+	for _, tc := range cases {
+		r := Request{Method: tc.method, Level: tc.level, Iterations: 1, Samples: 1}
+		if err := r.Validate(); err != nil {
+			t.Fatalf("method %q rejected: %v", tc.method, err)
+		}
+		if got := r.ReportedDictionaryBytes(); got != tc.want {
+			t.Fatalf("ReportedDictionaryBytes(%q, level %d) = %d, want %d", tc.method, tc.level, got, tc.want)
+		}
+	}
+	// Explicit d wins for every ASCII case and every method.
+	for _, method := range []string{"lZmA2", "LzMa", "PpMd", "deflate"} {
+		r := Request{Method: method, Level: 1, DictionaryBytes: 1 << 19, Iterations: 1, Samples: 1}
+		if got := r.ReportedDictionaryBytes(); got != 1<<19 {
+			t.Fatalf("explicit dictionary for %q = %d, want %d", method, got, uint64(1<<19))
+		}
+	}
+	// asciiEqualFold is ASCII-only; it must not accept non-ASCII lookalikes.
+	if asciiEqualFold("LZMA", "lzma") != true {
+		t.Fatalf("ASCII fold failed")
+	}
+	if asciiEqualFold("LZMA", "LZM\u00c4") != false {
+		t.Fatalf("non-ASCII folded")
+	}
+}
+
 func TestFormulas(t *testing.T) {
 	if got := UsagePercent(65536); got != 100 {
 		t.Fatalf("usage percent full = %d", got)

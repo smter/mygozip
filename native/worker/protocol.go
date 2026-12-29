@@ -297,7 +297,7 @@ var allowedKeys = map[string]map[string]bool{
 	"answer":          {"type": true, "promptId": true, "value": true},
 	"cancel":          {"type": true, "id": true},
 	"inspectPaged":    {"type": true, "id": true, "path": true},
-	"itemMetadata":    {"type": true, "id": true, "path": true},
+	"itemMetadata":    {"type": true, "id": true, "path": true, "includeAttrib": true},
 }
 
 // decodeInbound rejects unknown message types, unknown fields, wrong JSON

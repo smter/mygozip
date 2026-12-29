@@ -5,7 +5,28 @@ package main
 /*
 #cgo CFLAGS: -I${SRCDIR}/../engine
 #include <stdlib.h>
+#include <dlfcn.h>
 #include "NanaZipEngine.h"
+
+typedef bool (*mygo_nz_get_item_attrib_fn)(NZArchive *, uint32_t, NZItemAttrib *);
+
+// The worker may be linked against an engine library that predates the
+// additive nz_get_item_attrib symbol. Resolve it at runtime so such a link
+// still succeeds; when it is absent the backend does not advertise itemAttrib
+// and never calls it.
+static bool mygo_item_attrib_available(void)
+{
+    return dlsym(RTLD_DEFAULT, "nz_get_item_attrib") != NULL;
+}
+
+static bool mygo_get_item_attrib(NZArchive *archive, uint32_t index, NZItemAttrib *item)
+{
+    mygo_nz_get_item_attrib_fn fn =
+        (mygo_nz_get_item_attrib_fn)dlsym(RTLD_DEFAULT, "nz_get_item_attrib");
+    if (!fn)
+        return false;
+    return fn(archive, index, item);
+}
 */
 import "C"
 
@@ -40,10 +61,28 @@ func metadataText(ptr *C.char, length C.uint32_t) (string, bool) {
 	return C.GoStringN(ptr, C.int(length)), true
 }
 
+// itemAttribAvailable reports whether the additive nz_get_item_attrib symbol
+// is present in this process. An old engine library leaves it unresolved and
+// the worker omits the itemAttrib feature.
+func (cgoBackend) itemAttribAvailable() bool {
+	return bool(C.mygo_item_attrib_available())
+}
+
 // itemMetadataStream reads raw item metadata through the additive C ABI
 // getters. Every field comes from IInArchive::GetProperty/GetArchiveProperty
 // on the archive opened read-only; the legacy NZItem layout is untouched.
 func (cgoBackend) itemMetadataStream(path string, bridge Bridge, meta func(*ArchiveMetadata) error, item func(ItemMetadata) error) error {
+	return cgoBackend{}.itemMetadataStreamImpl(path, bridge, false, meta, item)
+}
+
+// itemMetadataStreamAttrib is the negotiated includeAttrib variant. It adds
+// one raw kpidAttrib query per item; a failed or unexpected-type query fails
+// the request instead of being reported as a known absence.
+func (cgoBackend) itemMetadataStreamAttrib(path string, bridge Bridge, meta func(*ArchiveMetadata) error, item func(ItemMetadata) error) error {
+	return cgoBackend{}.itemMetadataStreamImpl(path, bridge, true, meta, item)
+}
+
+func (cgoBackend) itemMetadataStreamImpl(path string, bridge Bridge, includeAttrib bool, meta func(*ArchiveMetadata) error, item func(ItemMetadata) error) error {
 	setActiveBridge(bridge)
 	defer setActiveBridge(nil)
 	cbs := fillCallbacks()
@@ -121,6 +160,20 @@ func (cgoBackend) itemMetadataStream(path string, bridge Bridge, meta func(*Arch
 			}
 		} else if cm.commentLen != 0 {
 			return &OpenError{Status: StatusFailed, Message: fmt.Sprintf("metadata comment of item %d is inconsistent", i)}
+		}
+		if includeAttrib {
+			var ca C.NZItemAttrib
+			if !bool(C.mygo_get_item_attrib(archive, C.uint32_t(i), &ca)) {
+				return &OpenError{Status: StatusFailed, Message: fmt.Sprintf("item attrib of item %d could not be read", i)}
+			}
+			if uint32(ca.index) != i {
+				return &OpenError{Status: StatusFailed, Message: fmt.Sprintf("attrib index %d does not match item %d", uint32(ca.index), i)}
+			}
+			it.HasAttrib = bool(ca.hasAttrib)
+			it.Attrib = uint32(ca.attrib)
+			if !it.HasAttrib && it.Attrib != 0 {
+				return &OpenError{Status: StatusFailed, Message: fmt.Sprintf("item attrib of item %d is inconsistent", i)}
+			}
 		}
 		if err := item(it); err != nil {
 			return err

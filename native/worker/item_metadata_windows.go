@@ -240,6 +240,44 @@ func winItemMetadata(archive uintptr, index uint32, commentAdvertised bool) (Ite
 	return it, nil
 }
 
+// winReadItemAttrib reads the raw kpidAttrib. VT_UI4 is a present value
+// (including 0) and VT_EMPTY is a known absence. A failed GetProperty or any
+// other PROPVARIANT type (including VT_NULL) is a query failure that must
+// fail the request, never a known absence.
+func winReadItemAttrib(archive uintptr, index, itemCount uint32) (uint32, bool, error) {
+	if archive == 0 {
+		return 0, false, errors.New("kpidAttrib query has no archive")
+	}
+	if index >= itemCount {
+		return 0, false, fmt.Errorf("kpidAttrib index %d is out of range (%d items)", index, itemCount)
+	}
+	v, ok := winItemProp(archive, index, winKpidAttrib)
+	if !ok {
+		return 0, false, fmt.Errorf("GetProperty(kpidAttrib) of item %d failed", index)
+	}
+	switch v.vt {
+	case 0: // VT_EMPTY
+		return 0, false, nil
+	case 19: // VT_UI4
+		return uint32(v.u64), true, nil
+	default:
+		return 0, false, fmt.Errorf("kpidAttrib of item %d has unexpected PROPVARIANT type %d", index, v.vt)
+	}
+}
+
+// winItemMetadataWithAttrib is the includeAttrib sibling of winItemMetadata.
+func winItemMetadataWithAttrib(archive uintptr, index, itemCount uint32, commentAdvertised bool) (ItemMetadata, error) {
+	it, err := winItemMetadata(archive, index, commentAdvertised)
+	if err != nil {
+		return it, err
+	}
+	it.Attrib, it.HasAttrib, err = winReadItemAttrib(archive, index, itemCount)
+	if err != nil {
+		return it, err
+	}
+	return it, nil
+}
+
 // winArchiveFileTimeType reads IOutArchive::GetFileTimeType through
 // QueryInterface on the already opened read-only handler. Some handlers do not
 // implement IOutArchive; those report hasFileTimeType=false.
@@ -260,10 +298,23 @@ func winArchiveFileTimeType(archive uintptr) (uint32, bool) {
 	return t, true
 }
 
+// itemAttribAvailable reports that the pure-Go COM backend can query the raw
+// kpidAttrib through the stable handler property.
+func (b *winComBackend) itemAttribAvailable() bool { return true }
+
 // itemMetadataStream is the Windows COM sibling of the macOS cgo reader. It
 // reuses the same package helpers (openBest/readArchiveMeta/winItemProp) and
 // reads every field from IInArchive::GetProperty on the read-only archive.
 func (b *winComBackend) itemMetadataStream(path string, bridge Bridge, meta func(*ArchiveMetadata) error, item func(ItemMetadata) error) error {
+	return b.itemMetadataStreamImpl(path, bridge, false, meta, item)
+}
+
+// itemMetadataStreamAttrib is the negotiated includeAttrib variant.
+func (b *winComBackend) itemMetadataStreamAttrib(path string, bridge Bridge, meta func(*ArchiveMetadata) error, item func(ItemMetadata) error) error {
+	return b.itemMetadataStreamImpl(path, bridge, true, meta, item)
+}
+
+func (b *winComBackend) itemMetadataStreamImpl(path string, bridge Bridge, includeAttrib bool, meta func(*ArchiveMetadata) error, item func(ItemMetadata) error) error {
 	if err := b.ready(); err != nil {
 		return err
 	}
@@ -288,7 +339,13 @@ func (b *winComBackend) itemMetadataStream(path string, bridge Bridge, meta func
 		return err
 	}
 	for i := uint32(0); i < info.ItemCount; i++ {
-		entry, rerr := winItemMetadata(sess.archive, i, itemCommentAdvertised)
+		var entry ItemMetadata
+		var rerr error
+		if includeAttrib {
+			entry, rerr = winItemMetadataWithAttrib(sess.archive, i, info.ItemCount, itemCommentAdvertised)
+		} else {
+			entry, rerr = winItemMetadata(sess.archive, i, itemCommentAdvertised)
+		}
 		if rerr != nil {
 			var ue *metadataUnsupportedError
 			if errors.As(rerr, &ue) {

@@ -15,6 +15,7 @@ import (
 // implements the real GetProperty reader below.
 const (
 	itemMetadataFeature = "itemMetadata"
+	itemAttribFeature   = "itemAttrib"
 
 	// Comment state values shared with the C ABI and the wire. ABSENT means
 	// the handler advertises kpidComment but this item has no comment value;
@@ -41,9 +42,10 @@ const (
 
 // itemMetadataMsg asks for bounded, read-only metadata of every archive item.
 type itemMetadataMsg struct {
-	Type string `json:"type"`
-	ID   uint64 `json:"id"`
-	Path string `json:"path"`
+	Type          string `json:"type"`
+	ID            uint64 `json:"id"`
+	Path          string `json:"path"`
+	IncludeAttrib bool   `json:"includeAttrib,omitempty"`
 }
 
 // itemMetadataItemMsg is one item's raw SDK property values. mtimeFiletime is
@@ -63,6 +65,13 @@ type itemMetadataItemMsg struct {
 	PosixMode     uint32  `json:"posixMode"`
 	CommentState  string  `json:"commentState"`
 	Comment       *string `json:"comment,omitempty"`
+	// HasAttrib and Attrib are present only in replies to a request with
+	// includeAttrib=true. The pointers keep them out of every legacy reply
+	// byte-for-byte. HasAttrib=false is a known absence and always carries
+	// attrib=0; a failed or unexpected-type GetProperty(kpidAttrib) fails the
+	// whole request instead of producing a false absence.
+	HasAttrib *bool   `json:"hasAttrib,omitempty"`
+	Attrib    *uint32 `json:"attrib,omitempty"`
 }
 
 // itemMetadataPageMsg is one bounded page. Seq starts at 0 and increases by
@@ -103,6 +112,10 @@ type ItemMetadata struct {
 	HasPosixMode  bool
 	CommentState  string
 	Comment       string
+	// Raw kpidAttrib. HasAttrib is true only for a present VT_UI4 value
+	// (including 0); a known absence is HasAttrib=false with Attrib=0.
+	HasAttrib bool
+	Attrib    uint32
 }
 
 // ArchiveMetadata is the backend-neutral archive result.
@@ -140,14 +153,49 @@ func supportsItemMetadata() bool {
 	return ok
 }
 
+// itemAttribStreamer is the optional seam for the additive raw kpidAttrib
+// reader. It is separate from itemMetadataReader so an old engine library
+// without the new getter symbol still satisfies itemMetadataReader and the
+// worker can omit the itemAttrib feature instead of referencing a missing
+// symbol.
+type itemAttribStreamer interface {
+	itemMetadataStreamAttrib(path string, bridge Bridge, meta func(*ArchiveMetadata) error, item func(ItemMetadata) error) error
+}
+
+// itemAttribAvailability reports whether the backend can really query the
+// raw attribute in this process. Darwin checks the additive C symbol at
+// runtime; Windows queries COM directly.
+type itemAttribAvailability interface {
+	itemAttribAvailable() bool
+}
+
+// supportsItemAttrib is the single gate for both advertising the feature and
+// accepting includeAttrib=true. A backend that only implements the legacy
+// metadata reader, or a Darwin worker linked against an old engine library
+// without nz_get_item_attrib, must not advertise or be asked for attribs.
+func supportsItemAttrib() bool {
+	if _, ok := platformBackend.(itemMetadataReader); !ok {
+		return false
+	}
+	if _, ok := platformBackend.(itemAttribStreamer); !ok {
+		return false
+	}
+	available, ok := platformBackend.(itemAttribAvailability)
+	return ok && available.itemAttribAvailable()
+}
+
 // advertisedProtocolFeatures is the additive feature list used in the helloAck
 // manifest. It composes the existing protocolFeatures body so the current
 // inspect/update/stage features and their tests are untouched; itemMetadata is
-// appended only when the active backend really implements the getter reader.
+// appended only when the active backend really implements the getter reader,
+// and itemAttrib only when the raw kpidAttrib query is really available.
 func advertisedProtocolFeatures() []string {
 	features := protocolFeatures()
 	if supportsItemMetadata() {
 		features = append(features, itemMetadataFeature)
+	}
+	if supportsItemAttrib() {
+		features = append(features, itemAttribFeature)
 	}
 	return features
 }
@@ -190,7 +238,7 @@ func validMetadataTimeTypeName(name string) bool {
 // itemMetadataToMsg validates one backend result against the running index and
 // the protocol text rules before it can enter a page. Any violation stops the
 // stream without a terminal page.
-func itemMetadataToMsg(it ItemMetadata, wantIndex uint32) (itemMetadataItemMsg, error) {
+func itemMetadataToMsg(it ItemMetadata, wantIndex uint32, includeAttrib bool) (itemMetadataItemMsg, error) {
 	if it.Index != wantIndex {
 		return itemMetadataItemMsg{}, fmt.Errorf("metadata index %d out of order (want %d)", it.Index, wantIndex)
 	}
@@ -244,6 +292,17 @@ func itemMetadataToMsg(it ItemMetadata, wantIndex uint32) (itemMetadataItemMsg, 
 	} else if it.Comment != "" {
 		return itemMetadataItemMsg{}, fmt.Errorf("metadata comment state %q carries a value", it.CommentState)
 	}
+	if includeAttrib {
+		// A known absence must never carry a stray value. A present VT_UI4
+		// value of 0 is valid and is reported with hasAttrib=true.
+		if !it.HasAttrib && it.Attrib != 0 {
+			return itemMetadataItemMsg{}, errors.New("metadata attrib is present without hasAttrib")
+		}
+		has := it.HasAttrib
+		attrib := it.Attrib
+		msg.HasAttrib = &has
+		msg.Attrib = &attrib
+	}
 	return msg, nil
 }
 
@@ -292,6 +351,14 @@ func (s *server) handleItemMetadata(se *session, m *itemMetadataMsg) {
 		s.reject(m.ID, "invalidRequest", msg)
 		return
 	}
+	if m.IncludeAttrib && !supportsItemAttrib() {
+		// The feature is only advertised when the raw getter is really
+		// queryable; a request that asks for it without that support is
+		// rejected instead of probing a missing symbol or returning an
+		// unknown attribute as a known absence.
+		s.reject(m.ID, "invalidRequest", "item attrib is not supported by this worker")
+		return
+	}
 	if se.cancelled() {
 		s.respond(se, doneMsg{Type: "done", ID: m.ID, Status: "cancelled"})
 		return
@@ -337,7 +404,7 @@ func (s *server) handleItemMetadata(se *session, m *itemMetadataMsg) {
 			w.stop = errors.New("item metadata arrived before archive metadata")
 			return errItemMetadataStop
 		}
-		msg, err := itemMetadataToMsg(it, w.emitted)
+		msg, err := itemMetadataToMsg(it, w.emitted, m.IncludeAttrib)
 		if err != nil {
 			w.stop = err
 			return errItemMetadataStop
@@ -348,7 +415,12 @@ func (s *server) handleItemMetadata(se *session, m *itemMetadataMsg) {
 		w.emitted++
 		return nil
 	}
-	err := reader.itemMetadataStream(m.Path, se, meta, item)
+	var err error
+	if m.IncludeAttrib {
+		err = platformBackend.(itemAttribStreamer).itemMetadataStreamAttrib(m.Path, se, meta, item)
+	} else {
+		err = reader.itemMetadataStream(m.Path, se, meta, item)
+	}
 	if s.writeFailed.Load() {
 		return
 	}

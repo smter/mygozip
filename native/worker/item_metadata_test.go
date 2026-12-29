@@ -804,7 +804,12 @@ type metadataWorkerReply struct {
 
 func metadataWorkerQuery(t *testing.T, w *workerProc, id uint64, path string, answer *string) metadataWorkerReply {
 	t.Helper()
-	w.send(t, itemMetadataMsg{Type: "itemMetadata", ID: id, Path: path})
+	return metadataWorkerQueryWithAttrib(t, w, id, path, false, answer)
+}
+
+func metadataWorkerQueryWithAttrib(t *testing.T, w *workerProc, id uint64, path string, includeAttrib bool, answer *string) metadataWorkerReply {
+	t.Helper()
+	w.send(t, itemMetadataMsg{Type: "itemMetadata", ID: id, Path: path, IncludeAttrib: includeAttrib})
 	var res metadataWorkerReply
 	for {
 		rm := w.next(t)
@@ -1490,5 +1495,591 @@ func TestItemMetadataArchiveCommentOverLimitIsUnsupported(t *testing.T) {
 	}
 	if metadataHasTerminalPage(frames) {
 		t.Fatalf("over-limit archive comment emitted a terminal page: %+v", frames)
+	}
+}
+
+// TestItemMetadataSevenZipRawAttrib proves the negotiated itemAttrib path on a
+// real 7z handler: raw kpidAttrib is present for files, directories, a
+// zero-byte file and a Windows-readonly (0444) file, the legacy request keeps
+// its exact old shape, and the source archive stays unchanged.
+func TestItemMetadataSevenZipRawAttrib(t *testing.T) {
+	_ = workerBinary(t)
+	dir := t.TempDir()
+	in := filepath.Join(dir, "in")
+	if err := os.MkdirAll(filepath.Join(in, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := []struct {
+		name string
+		mode os.FileMode
+		data []byte
+	}{
+		{"exec.sh", 0o755, []byte("#!/bin/sh\n")},
+		{"plain.txt", 0o644, []byte("plain\n")},
+		{"readonly.txt", 0o444, []byte("readonly\n")},
+		{"empty.bin", 0o644, nil},
+	}
+	for _, f := range files {
+		p := filepath.Join(in, f.name)
+		if err := os.WriteFile(p, f.data, f.mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, f.mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(filepath.Join(in, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(dir, "attrib.7z")
+	runOracle(t, dir, "a", "-bso0", "-bsp0", archive, "in")
+	before := metadataFileSHA(t, archive)
+	w := startWorker(t)
+	if feats := metadataHandshakeFeatures(t, w); !slicesContains(feats, itemAttribFeature) {
+		t.Fatalf("worker manifest protocolFeatures = %v, missing %s", feats, itemAttribFeature)
+	}
+	// An old request must not gain any new field.
+	oldReply := metadataWorkerQuery(t, w, 51, archive, nil)
+	if oldReply.frameType != "done" {
+		t.Fatalf("old 7z reply = %+v", oldReply)
+	}
+	oldItems, _ := metadataCollectPages(t, oldReply)
+	for _, raw := range oldReply.raws {
+		if bytes.Contains(raw, []byte(`"hasAttrib"`)) || bytes.Contains(raw, []byte(`"attrib"`)) {
+			t.Fatalf("old 7z request reply contains new fields: %s", raw)
+		}
+	}
+	reply := metadataWorkerQueryWithAttrib(t, w, 52, archive, true, nil)
+	if reply.frameType != "done" {
+		t.Fatalf("attrib 7z reply = %+v", reply)
+	}
+	items, done := metadataCollectPages(t, reply)
+	if done.Status != "ok" || len(items) != len(oldItems) {
+		t.Fatalf("attrib done = %+v, items = %d, old = %d", done, len(items), len(oldItems))
+	}
+	// Raw kpidAttrib from the 7z handler on macOS: low DOS bits | 0x8000 Unix
+	// extension | (st_mode & 0xFFFF) << 16 (st_mode includes the file type).
+	want := map[string]uint32{
+		"in":              0x41ed8010,
+		"in/dir":          0x41ed8010,
+		"in/exec.sh":      0x81ed8020,
+		"in/plain.txt":    0x81a48020,
+		"in/readonly.txt": 0x81248021,
+		"in/empty.bin":    0x81a48020,
+	}
+	for _, it := range items {
+		if it.HasAttrib == nil || it.Attrib == nil {
+			t.Fatalf("item %q is missing hasAttrib/attrib", it.Path)
+		}
+		if !*it.HasAttrib {
+			t.Fatalf("item %q hasAttrib=false, want a present raw attribute", it.Path)
+		}
+		wantAttrib, ok := want[it.Path]
+		if !ok {
+			t.Fatalf("unexpected 7z item %q", it.Path)
+		}
+		if *it.Attrib != wantAttrib {
+			t.Fatalf("item %q attrib = 0x%08x, want 0x%08x", it.Path, *it.Attrib, wantAttrib)
+		}
+		if *it.Attrib&0x8000 == 0 {
+			t.Fatalf("item %q lacks the 0x8000 Unix extension flag", it.Path)
+		}
+	}
+	// Legacy metadata fields are unchanged by the new request.
+	for i := range items {
+		o, a := oldItems[i], items[i]
+		if o.Path != a.Path || o.HasMTime != a.HasMTime || o.MTimeFiletime != a.MTimeFiletime ||
+			o.HasPosixMode != a.HasPosixMode || o.PosixMode != a.PosixMode || o.CommentState != a.CommentState {
+			t.Fatalf("legacy metadata changed at item %d: old=%+v new=%+v", i, o, a)
+		}
+	}
+	if after := metadataFileSHA(t, archive); after != before {
+		t.Fatalf("raw attrib read modified the source archive: %s -> %s", before, after)
+	}
+}
+
+// TestItemAttribOldLibWorkerOmitsFeature is run explicitly with
+// MYGOZIP_OLD_LIB_WORKER pointing at a worker built from this source but
+// linked against an engine library that predates nz_get_item_attrib. Such a
+// worker must still link/run, must not advertise itemAttrib, must keep the
+// old metadata request working, and must reject includeAttrib instead of
+// calling a missing symbol.
+func TestItemAttribOldLibWorkerOmitsFeature(t *testing.T) {
+	bin := os.Getenv("MYGOZIP_OLD_LIB_WORKER")
+	if bin == "" {
+		t.Skip("set MYGOZIP_OLD_LIB_WORKER to a new worker linked against an old engine library")
+	}
+	t.Setenv("MYGOZIP_WORKER_BIN", bin)
+	archive, specs, _ := metadataZIPFixture(t)
+	before := metadataFileSHA(t, archive)
+	w := startWorker(t)
+	feats := metadataHandshakeFeatures(t, w)
+	if slicesContains(feats, itemAttribFeature) {
+		t.Fatalf("old-lib worker advertised %s: %v", itemAttribFeature, feats)
+	}
+	if !slicesContains(feats, itemMetadataFeature) {
+		t.Fatalf("old-lib worker manifest protocolFeatures = %v, missing %s", feats, itemMetadataFeature)
+	}
+	reply := metadataWorkerQuery(t, w, 61, archive, nil)
+	if reply.frameType != "done" {
+		t.Fatalf("old-lib old request reply = %+v", reply)
+	}
+	items, done := metadataCollectPages(t, reply)
+	if done.Status != "ok" || len(items) != len(specs) {
+		t.Fatalf("old-lib old request items = %d done = %+v", len(items), done)
+	}
+	for _, raw := range reply.raws {
+		if bytes.Contains(raw, []byte(`"hasAttrib"`)) || bytes.Contains(raw, []byte(`"attrib"`)) {
+			t.Fatalf("old-lib old reply contains new fields: %s", raw)
+		}
+	}
+	reply = metadataWorkerQueryWithAttrib(t, w, 62, archive, true, nil)
+	if reply.frameType != "error" || reply.errCode != "invalidRequest" {
+		t.Fatalf("old-lib includeAttrib reply = %+v", reply)
+	}
+	// The worker must remain usable after the rejected request.
+	reply = metadataWorkerQuery(t, w, 63, archive, nil)
+	if reply.frameType != "done" {
+		t.Fatalf("old-lib worker unusable after rejected includeAttrib: %+v", reply)
+	}
+	if after := metadataFileSHA(t, archive); after != before {
+		t.Fatalf("old-lib metadata read modified the source: %s -> %s", before, after)
+	}
+}
+
+// TestItemMetadataExternal7zAttribFixture runs the negotiated includeAttrib
+// request against a prebuilt 7z fixture. The fixture is created by the host
+// oracle (with 0755/0644/dir/0444/zero-byte entries) so the same test can run
+// with the macOS worker and, under Wine, the Windows worker.
+func TestItemMetadataExternal7zAttribFixture(t *testing.T) {
+	path := os.Getenv("MYGOZIP_METADATA_7Z_FIXTURE")
+	if path == "" {
+		t.Skip("MYGOZIP_METADATA_7Z_FIXTURE is not set")
+	}
+	_ = workerBinary(t)
+	before := metadataFileSHA(t, path)
+	w := startWorker(t)
+	if feats := metadataHandshakeFeatures(t, w); !slicesContains(feats, itemAttribFeature) {
+		t.Fatalf("worker manifest protocolFeatures = %v, missing %s", feats, itemAttribFeature)
+	}
+	reply := metadataWorkerQueryWithAttrib(t, w, 71, path, true, nil)
+	if reply.frameType != "done" {
+		t.Fatalf("external 7z attrib reply = %+v", reply)
+	}
+	items, done := metadataCollectPages(t, reply)
+	if done.Status != "ok" || len(items) == 0 {
+		t.Fatalf("external 7z attrib items = %d done = %+v", len(items), done)
+	}
+	want := map[string]uint32{
+		"in":              0x41ed8010,
+		"in/dir":          0x41ed8010,
+		"in/exec.sh":      0x81ed8020,
+		"in/plain.txt":    0x81a48020,
+		"in/readonly.txt": 0x81248021,
+		"in/empty.bin":    0x81a48020,
+	}
+	for _, it := range items {
+		if it.HasAttrib == nil || it.Attrib == nil {
+			t.Fatalf("item %q is missing hasAttrib/attrib", it.Path)
+		}
+		wantAttrib, ok := want[it.Path]
+		if !ok {
+			t.Fatalf("unexpected external 7z item %q", it.Path)
+		}
+		if !*it.HasAttrib || *it.Attrib != wantAttrib {
+			t.Fatalf("item %q attrib = has %v value 0x%08x, want true/0x%08x", it.Path, *it.HasAttrib, *it.Attrib, wantAttrib)
+		}
+	}
+	if after := metadataFileSHA(t, path); after != before {
+		t.Fatalf("external 7z attrib read modified the source: %s -> %s", before, after)
+	}
+}
+
+// TestItemMetadataOldWorkerReplyByteEqual compares the old request reply of
+// the new worker with the reply of the pre-change worker binary for the same
+// archive. The legacy itemMetadata frame bytes must be identical.
+func TestItemMetadataOldWorkerReplyByteEqual(t *testing.T) {
+	oldBin := os.Getenv("MYGOZIP_OLD_WORKER")
+	if oldBin == "" {
+		t.Skip("set MYGOZIP_OLD_WORKER to a worker built before the itemAttrib change")
+	}
+	archive, _, _ := metadataZIPFixture(t)
+	newWorker := startWorker(t)
+	metadataHandshakeFeatures(t, newWorker)
+	newReply := metadataWorkerQuery(t, newWorker, 81, archive, nil)
+	if newReply.frameType != "done" {
+		t.Fatalf("new worker old request reply = %+v", newReply)
+	}
+	t.Setenv("MYGOZIP_WORKER_BIN", oldBin)
+	oldWorker := startWorker(t)
+	metadataHandshakeFeatures(t, oldWorker)
+	oldReply := metadataWorkerQuery(t, oldWorker, 81, archive, nil)
+	if oldReply.frameType != "done" {
+		t.Fatalf("old worker old request reply = %+v", oldReply)
+	}
+	if len(newReply.raws) != len(oldReply.raws) {
+		t.Fatalf("old request frame count: new=%d old=%d", len(newReply.raws), len(oldReply.raws))
+	}
+	for i := range oldReply.raws {
+		if !bytes.Equal(newReply.raws[i], oldReply.raws[i]) {
+			t.Fatalf("old request frame %d differs:\n new %s\n old %s", i, newReply.raws[i], oldReply.raws[i])
+		}
+	}
+}
+
+func TestItemMetadataSevenZipHeaderEncryptedAttribPrompt(t *testing.T) {
+	_ = workerBinary(t)
+	dir := t.TempDir()
+	in := filepath.Join(dir, "in")
+	if err := os.MkdirAll(in, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(in, "exec.sh")
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(dir, "encrypted-attrib.7z")
+	runOracle(t, dir, "a", "-bso0", "-bsp0", "-t7z", "-p"+testPassword, "-mhe=on", archive, "in")
+	w := startWorker(t)
+	if feats := metadataHandshakeFeatures(t, w); !slicesContains(feats, itemAttribFeature) {
+		t.Fatalf("worker manifest protocolFeatures = %v, missing %s", feats, itemAttribFeature)
+	}
+	answer := testPassword
+	reply := metadataWorkerQueryWithAttrib(t, w, 53, archive, true, &answer)
+	if len(reply.prompts) == 0 {
+		t.Fatal("encrypted attrib read did not prompt for the source password")
+	}
+	for _, prompt := range reply.prompts {
+		if prompt.Kind != "password" {
+			t.Fatalf("metadata password prompt kind = %q", prompt.Kind)
+		}
+	}
+	items, done := metadataCollectPages(t, reply)
+	if done.Status != "ok" || len(items) < 2 {
+		t.Fatalf("encrypted attrib items = %d done = %+v", len(items), done)
+	}
+	found := false
+	for _, it := range items {
+		if it.Path != "in/exec.sh" {
+			continue
+		}
+		found = true
+		if it.HasAttrib == nil || !*it.HasAttrib || it.Attrib == nil || *it.Attrib != 0x81ed8020 {
+			t.Fatalf("encrypted item raw attrib = %+v, want 0x81ed8020", it)
+		}
+	}
+	if !found {
+		t.Fatalf("encrypted attrib read returned no in/exec.sh item: %+v", items)
+	}
+	for _, raw := range reply.raws {
+		if bytes.Contains(raw, []byte(testPassword)) {
+			t.Fatalf("attrib reply leaked the source password")
+		}
+	}
+	if strings.Contains(w.stderr.String(), testPassword) {
+		t.Fatalf("worker stderr leaked the source password")
+	}
+}
+
+// ---- raw kpidAttrib (itemAttrib) tests -----------------------------------
+
+// metadataAttribFakeBackend wraps the metadata fake with the optional
+// itemAttrib seams. available models whether the additive raw getter symbol
+// is present in the linked engine library (Darwin old-lib case).
+type metadataAttribFakeBackend struct {
+	*metadataFakeBackend
+	available bool
+}
+
+func (b *metadataAttribFakeBackend) itemAttribAvailable() bool { return b.available }
+
+func (b *metadataAttribFakeBackend) itemMetadataStreamAttrib(path string, bridge Bridge, meta func(*ArchiveMetadata) error, item func(ItemMetadata) error) error {
+	return b.metadataFakeBackend.itemMetadataStream(path, bridge, meta, item)
+}
+
+func metadataManifestFeaturesFor(t *testing.T, backend nativeBackend) []string {
+	t.Helper()
+	base := platformBackend
+	platformBackend = backend
+	defer func() { platformBackend = base }()
+	var src sourceManifest
+	if err := json.Unmarshal(sourceManifestJSON, &src); err != nil {
+		t.Fatalf("source manifest: %v", err)
+	}
+	dir := t.TempDir()
+	build := map[string]any{
+		"schema":     1,
+		"abiVersion": src.ABIVersion,
+		"upstream": map[string]string{
+			"tag":       src.Upstream.Tag,
+			"tagObject": src.Upstream.TagObject,
+			"commit":    src.Upstream.Commit,
+		},
+	}
+	rawBuild, err := json.Marshal(build)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "engine-build.json"), rawBuild, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := loadManifest(dir)
+	if err != nil {
+		t.Fatalf("loadManifest: %v", err)
+	}
+	var m struct {
+		ProtocolFeatures []string `json:"protocolFeatures"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("manifest JSON: %v", err)
+	}
+	return m.ProtocolFeatures
+}
+
+func TestItemAttribFeatureGateAndManifest(t *testing.T) {
+	base := platformBackend
+	defer func() { platformBackend = base }()
+	platformBackend = metadataBaseBackend{}
+	if supportsItemAttrib() {
+		t.Fatal("base backend advertised item attrib")
+	}
+	if feats := metadataManifestFeaturesFor(t, metadataBaseBackend{}); slicesContains(feats, itemAttribFeature) {
+		t.Fatalf("base backend manifest features = %v", feats)
+	}
+	// Metadata-only backend: itemMetadata but no itemAttrib.
+	platformBackend = metadataNewFake(nil)
+	if supportsItemAttrib() {
+		t.Fatal("metadata-only backend advertised item attrib")
+	}
+	for _, f := range advertisedProtocolFeatures() {
+		if f == itemAttribFeature {
+			t.Fatalf("metadata-only backend advertised %s", itemAttribFeature)
+		}
+	}
+	// Symbol present but unavailable (old engine library): no feature.
+	platformBackend = &metadataAttribFakeBackend{metadataFakeBackend: metadataNewFake(nil), available: false}
+	if supportsItemAttrib() {
+		t.Fatal("unavailable item attrib getter advertised")
+	}
+	if feats := metadataManifestFeaturesFor(t, platformBackend); slicesContains(feats, itemAttribFeature) {
+		t.Fatalf("unavailable getter manifest features = %v", feats)
+	}
+	// Available getter: exactly one itemAttrib feature and still itemMetadata.
+	platformBackend = &metadataAttribFakeBackend{metadataFakeBackend: metadataNewFake(nil), available: true}
+	if !supportsItemAttrib() || !supportsItemMetadata() {
+		t.Fatal("available attrib backend not detected")
+	}
+	count := 0
+	for _, f := range advertisedProtocolFeatures() {
+		if f == itemAttribFeature {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("advertisedProtocolFeatures = %v, itemAttrib count = %d", advertisedProtocolFeatures(), count)
+	}
+	if feats := metadataManifestFeaturesFor(t, platformBackend); !slicesContains(feats, itemAttribFeature) || !slicesContains(feats, itemMetadataFeature) {
+		t.Fatalf("available getter manifest features = %v", feats)
+	}
+}
+
+func TestDecodeItemMetadataIncludeAttribStrictness(t *testing.T) {
+	msg, perr := decodeInbound([]byte(`{"type":"itemMetadata","id":7,"path":"/tmp/a.zip","includeAttrib":true}`))
+	if perr != nil {
+		t.Fatalf("valid itemMetadata with includeAttrib rejected: %v", perr)
+	}
+	im, ok := msg.(*itemMetadataMsg)
+	if !ok || im.ID != 7 || !im.IncludeAttrib {
+		t.Fatalf("decoded itemMetadata = %#v", msg)
+	}
+	msg, perr = decodeInbound([]byte(`{"type":"itemMetadata","id":7,"path":"/tmp/a.zip","includeAttrib":false}`))
+	if perr != nil {
+		t.Fatalf("valid itemMetadata with includeAttrib=false rejected: %v", perr)
+	}
+	if im, ok := msg.(*itemMetadataMsg); !ok || im.IncludeAttrib {
+		t.Fatalf("decoded includeAttrib=false = %#v", msg)
+	}
+	for _, body := range []string{
+		`{"type":"itemMetadata","id":1,"path":"/tmp/a","includeAttrib":"yes"}`,
+		`{"type":"itemMetadata","id":1,"path":"/tmp/a","includeAttrib":1}`,
+	} {
+		if _, perr := decodeInbound([]byte(body)); perr == nil || perr.Code != "badField" {
+			t.Fatalf("body %s: perr = %v, want badField", body, perr)
+		}
+	}
+}
+
+func TestItemMetadataIncludeAttribRequestGate(t *testing.T) {
+	src := metadataTestSource(t)
+	// No backend support: the feature is not advertised and includeAttrib is
+	// rejected before any getter is touched.
+	for name, backend := range map[string]nativeBackend{
+		"base":          metadataBaseBackend{},
+		"metadata-only": metadataNewFake(nil),
+		"unavailable":   &metadataAttribFakeBackend{metadataFakeBackend: metadataNewFake(nil), available: false},
+	} {
+		frames, _ := runMetadataHandler(t, backend, &itemMetadataMsg{Type: "itemMetadata", ID: 3, Path: src, IncludeAttrib: true}, nil)
+		if len(frames) != 1 || frames[0].Type != "error" || frames[0].Code != "invalidRequest" {
+			t.Fatalf("%s includeAttrib frames = %+v", name, frames)
+		}
+	}
+	// Available getter: the same request succeeds.
+	items := []ItemMetadata{{Index: 0, Path: "a.txt", CommentState: metadataCommentAbsent, HasAttrib: true, Attrib: 0}}
+	frames, _ := runMetadataHandler(t, &metadataAttribFakeBackend{metadataFakeBackend: metadataNewFake(items), available: true}, &itemMetadataMsg{Type: "itemMetadata", ID: 4, Path: src, IncludeAttrib: true}, nil)
+	if len(frames) != 2 || frames[1].Type != "done" || frames[1].Status != "ok" || frames[1].Metadata == nil {
+		t.Fatalf("available includeAttrib frames = %+v", frames)
+	}
+}
+
+func TestItemMetadataIncludeAttribReplyAndOldBytes(t *testing.T) {
+	src := metadataTestSource(t)
+	oldItems := []ItemMetadata{
+		{Index: 0, Path: "a.txt", CommentState: metadataCommentAbsent},
+		{Index: 1, Path: "b.txt", CommentState: metadataCommentPresent, Comment: "c"},
+	}
+	_, oldRaws := runMetadataHandler(t, metadataNewFake(oldItems), &itemMetadataMsg{Type: "itemMetadata", ID: 1, Path: src}, nil)
+	attribItems := []ItemMetadata{
+		{Index: 0, Path: "a.txt", CommentState: metadataCommentAbsent, HasAttrib: true, Attrib: 0},
+		{Index: 1, Path: "b.txt", CommentState: metadataCommentPresent, Comment: "c", HasAttrib: true, Attrib: 0x81a48020},
+	}
+	backend := &metadataAttribFakeBackend{metadataFakeBackend: metadataNewFake(attribItems), available: true}
+	// An old request to the new backend must produce byte-identical frames and
+	// must not leak the new field names.
+	_, newRaws := runMetadataHandler(t, backend, &itemMetadataMsg{Type: "itemMetadata", ID: 1, Path: src}, nil)
+	if len(oldRaws) != len(newRaws) {
+		t.Fatalf("old reply frame count = %d, baseline = %d", len(newRaws), len(oldRaws))
+	}
+	for i := range oldRaws {
+		if !bytes.Equal(oldRaws[i], newRaws[i]) {
+			t.Fatalf("old reply frame %d changed:\n got %s\nwant %s", i, newRaws[i], oldRaws[i])
+		}
+		if bytes.Contains(newRaws[i], []byte(`"hasAttrib"`)) || bytes.Contains(newRaws[i], []byte(`"attrib"`)) {
+			t.Fatalf("old reply frame %d contains new attrib fields: %s", i, newRaws[i])
+		}
+	}
+	// Explicit includeAttrib=false is also the old shape.
+	_, falseRaws := runMetadataHandler(t, backend, &itemMetadataMsg{Type: "itemMetadata", ID: 1, Path: src, IncludeAttrib: false}, nil)
+	for i := range oldRaws {
+		if !bytes.Equal(oldRaws[i], falseRaws[i]) {
+			t.Fatalf("includeAttrib=false frame %d changed: %s", i, falseRaws[i])
+		}
+	}
+	// The negotiated request adds exactly hasAttrib and attrib per item, at
+	// the end of each item object, with present zero and known absence.
+	frames, raws := runMetadataHandler(t, backend, &itemMetadataMsg{Type: "itemMetadata", ID: 2, Path: src, IncludeAttrib: true}, nil)
+	if len(frames) != 2 || frames[0].Type != "itemMetadataPage" || frames[0].Count != 2 || !frames[0].Terminal || frames[1].Type != "done" || frames[1].Status != "ok" {
+		t.Fatalf("includeAttrib frames = %+v", frames)
+	}
+	got := frames[0].Items
+	if got[0].HasAttrib == nil || !*got[0].HasAttrib || got[0].Attrib == nil || *got[0].Attrib != 0 {
+		t.Fatalf("present zero attrib item = %+v", got[0])
+	}
+	if got[1].HasAttrib == nil || !*got[1].HasAttrib || got[1].Attrib == nil || *got[1].Attrib != 0x81a48020 {
+		t.Fatalf("present 0644 attrib item = %+v", got[1])
+	}
+	if !bytes.Contains(raws[0], []byte(`"hasAttrib":true,"attrib":0`)) {
+		t.Fatalf("includeAttrib page JSON = %s", raws[0])
+	}
+	if !bytes.Contains(raws[0], []byte(`"hasAttrib":true,"attrib":2175041568`)) {
+		t.Fatalf("includeAttrib page JSON missing 0644 raw value: %s", raws[0])
+	}
+	// Known absence is explicit false/0, never a missing field.
+	absent := []ItemMetadata{{Index: 0, Path: "none.txt", CommentState: metadataCommentAbsent, HasAttrib: false, Attrib: 0}}
+	frames, raws = runMetadataHandler(t, &metadataAttribFakeBackend{metadataFakeBackend: metadataNewFake(absent), available: true}, &itemMetadataMsg{Type: "itemMetadata", ID: 5, Path: src, IncludeAttrib: true}, nil)
+	if len(frames) != 2 || frames[0].Items[0].HasAttrib == nil || *frames[0].Items[0].HasAttrib || frames[0].Items[0].Attrib == nil || *frames[0].Items[0].Attrib != 0 {
+		t.Fatalf("absent attrib frames = %+v", frames)
+	}
+	if !bytes.Contains(raws[0], []byte(`"hasAttrib":false,"attrib":0`)) {
+		t.Fatalf("absent attrib page JSON = %s", raws[0])
+	}
+}
+
+func TestItemMetadataIncludeAttribRejectsInconsistentAbsence(t *testing.T) {
+	src := metadataTestSource(t)
+	items := []ItemMetadata{{Index: 0, Path: "a.txt", CommentState: metadataCommentAbsent, HasAttrib: false, Attrib: 7}}
+	frames, _ := runMetadataHandler(t, &metadataAttribFakeBackend{metadataFakeBackend: metadataNewFake(items), available: true}, &itemMetadataMsg{Type: "itemMetadata", ID: 6, Path: src, IncludeAttrib: true}, nil)
+	last := frames[len(frames)-1]
+	if last.Type != "done" || last.Status != "failed" || last.Metadata != nil {
+		t.Fatalf("inconsistent absence frames = %+v", frames)
+	}
+	if metadataHasTerminalPage(frames) {
+		t.Fatalf("inconsistent absence emitted a terminal page: %+v", frames)
+	}
+}
+
+func TestItemMetadataIncludeAttribStreamsBoundedPages(t *testing.T) {
+	items := metadataTestItems(5000, 60)
+	for i := range items {
+		if i%2 == 0 {
+			items[i].HasAttrib = true
+			items[i].Attrib = 0x81a48020
+		} else {
+			items[i].HasAttrib = false
+			items[i].Attrib = 0
+		}
+	}
+	backend := &metadataAttribFakeBackend{metadataFakeBackend: metadataNewFake(items), available: true}
+	frames, payloads := runMetadataHandler(t, backend, &itemMetadataMsg{Type: "itemMetadata", ID: 9, Path: metadataTestSource(t), IncludeAttrib: true}, nil)
+	if len(frames) < 3 {
+		t.Fatalf("expected multiple pages plus done, got %d frames", len(frames))
+	}
+	done := frames[len(frames)-1]
+	if done.Type != "done" || done.Status != "ok" || done.Metadata == nil {
+		t.Fatalf("done = %+v", done)
+	}
+	total := 0
+	for i, f := range frames[:len(frames)-1] {
+		if f.Type != "itemMetadataPage" || f.Seq != uint64(i) || f.Count != len(f.Items) || f.Total != uint32(len(items)) || f.Terminal != (i == len(frames)-2) {
+			t.Fatalf("page %d = %+v", i, f)
+		}
+		if len(payloads[i]) > maxFrameBytes {
+			t.Fatalf("page %d payload %d exceeds the hard frame limit", i, len(payloads[i]))
+		}
+		if len(payloads[i]) > itemMetadataPageTargetBytes && f.Count > 1 {
+			t.Fatalf("page %d payload %d exceeds the target with %d items", i, len(payloads[i]), f.Count)
+		}
+		for _, it := range f.Items {
+			want := items[total]
+			if it.HasAttrib == nil || it.Attrib == nil || *it.HasAttrib != want.HasAttrib || *it.Attrib != want.Attrib {
+				t.Fatalf("item %d attrib = %v/%v, want %v/%d", total, it.HasAttrib, it.Attrib, want.HasAttrib, want.Attrib)
+			}
+			total++
+		}
+	}
+	if total != len(items) {
+		t.Fatalf("streamed %d items, want %d", total, len(items))
+	}
+	// The 8 MiB hard frame limit still fails closed when includeAttrib is on.
+	huge := strings.Repeat("\x00", itemMetadataMaxTextBytes)
+	hugeItems := []ItemMetadata{{Index: 0, Path: huge, CommentState: metadataCommentPresent, Comment: huge, HasAttrib: true, Attrib: 0x81a48020}}
+	frames, _ = runMetadataHandler(t, &metadataAttribFakeBackend{metadataFakeBackend: metadataNewFake(hugeItems), available: true}, &itemMetadataMsg{Type: "itemMetadata", ID: 10, Path: metadataTestSource(t), IncludeAttrib: true}, nil)
+	if len(frames) != 1 || frames[0].Type != "done" || frames[0].Status != "unsupported" || frames[0].Metadata != nil || metadataHasTerminalPage(frames) {
+		t.Fatalf("includeAttrib hard-limit frames = %+v", frames)
+	}
+}
+
+func TestItemMetadataIncludeAttribMidStreamCancel(t *testing.T) {
+	items := metadataTestItems(5000, 60)
+	for i := range items {
+		items[i].HasAttrib = true
+		items[i].Attrib = 0x81a48020
+	}
+	var srv *server
+	cancel := &metadataAttribFakeBackend{metadataFakeBackend: metadataNewFake(items), available: true}
+	cancel.onItem = func(i int) {
+		if i == 4000 {
+			srv.active.Load().cancel()
+		}
+	}
+	frames, _ := runMetadataHandler(t, cancel, &itemMetadataMsg{Type: "itemMetadata", ID: 13, Path: metadataTestSource(t), IncludeAttrib: true}, func(s *server) { srv = s })
+	if len(frames) < 2 {
+		t.Fatalf("cancel before a page was flushed: %+v", frames)
+	}
+	last := frames[len(frames)-1]
+	if last.Type != "done" || last.Status != "cancelled" || last.Metadata != nil || metadataHasTerminalPage(frames) {
+		t.Fatalf("cancel frames = %+v", frames)
 	}
 }

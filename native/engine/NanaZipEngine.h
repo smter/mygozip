@@ -285,6 +285,26 @@ bool nz_get_item(NZArchive *archive, uint32_t index, NZItem *item);
 // commentState instead of an empty comment.
 bool nz_get_item_metadata(NZArchive *archive, uint32_t index, NZItemMetadata *item);
 
+// Raw kpidAttrib of one item read through IInArchive::GetProperty without
+// changing the legacy NZItem/NZItemMetadata layouts. The value is the
+// handler's raw attribute word: this layer never interprets the 0x8000 Unix
+// extension flag or the high 16 mode bits. Callers derive any POSIX or
+// Windows meaning themselves.
+typedef struct {
+    uint32_t index;
+    uint32_t attrib;
+    bool hasAttrib;
+} NZItemAttrib;
+
+// Reads one item's raw kpidAttrib. Returns false for a NULL archive, a NULL
+// item, an unreadable item count, an out-of-range index, a failed
+// GetProperty, or a PROPVARIANT type other than VT_UI4/VT_EMPTY; on every
+// false return *item is zero-initialized and the caller must treat the query
+// as failed, never as an absent attribute. Returns true for a valid index:
+// VT_UI4 sets hasAttrib=true with the raw value (0 is a present attribute);
+// VT_EMPTY sets hasAttrib=false with attrib=0 (known absence).
+bool nz_get_item_attrib(NZArchive *archive, uint32_t index, NZItemAttrib *item);
+
 // Reads archive-level metadata (archive comment and IOutArchive file time
 // type). Returns false only for a NULL archive. On failure *meta is
 // zero-initialized; callers must check the return value before reading it.

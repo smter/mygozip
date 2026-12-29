@@ -1064,6 +1064,41 @@ bool nz_get_item_metadata(NZArchive *archive, uint32_t index, NZItemMetadata *it
     return true;
 }
 
+bool nz_get_item_attrib(NZArchive *archive, uint32_t index, NZItemAttrib *item)
+{
+    if (!item)
+        return false;
+    *item = NZItemAttrib();
+    if (!archive || archive->Link.Arcs.IsEmpty())
+        return false;
+    const CArc &arc = archive->Arc();
+    IInArchive *in = arc.Archive;
+    if (!in)
+        return false;
+    UInt32 numItems = 0;
+    if (in->GetNumberOfItems(&numItems) != S_OK || index >= numItems)
+        return false;
+    item->index = index;
+    NCOM::CPropVariant prop;
+    const HRESULT hr = in->GetProperty(index, kpidAttrib, &prop);
+    if (hr != S_OK) {
+        // A failed read is a query failure, not an absent attribute.
+        *item = NZItemAttrib();
+        return false;
+    }
+    if (prop.vt == VT_UI4) {
+        item->attrib = prop.ulVal;
+        item->hasAttrib = true;
+        return true;
+    }
+    if (prop.vt == VT_EMPTY)
+        return true;  // Known absence: hasAttrib stays false, attrib stays 0.
+    // Any other PROPVARIANT type (including VT_NULL) violates the handler
+    // contract and must not be reported as a known absence.
+    *item = NZItemAttrib();
+    return false;
+}
+
 bool nz_get_archive_metadata(NZArchive *archive, NZArchiveMetadata *meta)
 {
     if (!meta)

@@ -231,9 +231,10 @@ func (s *Service) ResolveCommand(id command.ID, ctx command.Context) (command.In
 
 // Plan resolves one request against the live engine without writing files. It
 // never re-plans in Submit. A request never carries a password. Pass one
-// explicit batch credential only when an encrypted archive header needs a
-// password to read; without one the engine fails with its stable
-// PasswordRequired error, and no empty password is guessed.
+// explicit source-role batch credential only when the old archive needs a
+// password to read or inspect; without one the engine fails with its stable
+// PasswordRequired error, and no empty password is guessed. A new-role
+// credential is refused here: Plan only reads the old archive.
 func (s *Service) Plan(ctx context.Context, req archive.Request, credentials ...*BatchCredential) (archive.OperationPlan, error) {
 	if s.closed.Load() {
 		return archive.OperationPlan{}, ErrClosed
@@ -245,6 +246,9 @@ func (s *Service) Plan(ctx context.Context, req archive.Request, credentials ...
 	if len(credentials) == 1 && credentials[0] != nil {
 		if credentials[0].IsDestroyed() {
 			return archive.OperationPlan{}, ErrCredentialDestroyed
+		}
+		if credentials[0].Role() != CredentialRoleSource {
+			return archive.OperationPlan{}, fmt.Errorf("%w: Plan reads the old archive and accepts only a source-role credential", ErrInvalidIntent)
 		}
 		ctx = enginehost.WithPrompter(ctx, credentials[0])
 	}

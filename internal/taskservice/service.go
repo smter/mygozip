@@ -67,11 +67,12 @@ func (k taskKind) String() string {
 }
 
 type batchState struct {
-	id     task.BatchID
-	kind   taskKind
-	active int
-	cred   *BatchCredential
-	tasks  []string
+	id      task.BatchID
+	kind    taskKind
+	active  int
+	cred    *BatchCredential
+	newCred *BatchCredential
+	tasks   []string
 }
 
 type pendingPrompt struct {
@@ -215,6 +216,9 @@ func (s *Service) SubmitBatch(intents []JobIntent, opts SubmitOptions) ([]TaskVi
 	if opts.Credential != nil && opts.Credential.IsDestroyed() {
 		return nil, ErrCredentialDestroyed
 	}
+	if opts.NewCredential != nil && opts.NewCredential.IsDestroyed() {
+		return nil, ErrCredentialDestroyed
+	}
 	// Reject mixing live archive and file intents in one batch before any
 	// credential check or state change: the batch can never end early.
 	for i := range intents {
@@ -224,15 +228,20 @@ func (s *Service) SubmitBatch(intents []JobIntent, opts SubmitOptions) ([]TaskVi
 	}
 	// Check every credential conflict before mutating any state, so a
 	// rejected batch never leaves partial tasks or an empty batch behind.
-	if opts.Credential != nil {
+	if opts.Credential != nil || opts.NewCredential != nil {
 		checked := make(map[task.BatchID]bool, len(intents))
 		for _, intent := range intents {
 			if checked[intent.BatchID] {
 				continue
 			}
 			checked[intent.BatchID] = true
-			if batch := s.batches[intent.BatchID]; batch != nil && batch.cred != nil && batch.cred != opts.Credential {
-				return nil, ErrBatchCredentialConflict
+			if batch := s.batches[intent.BatchID]; batch != nil {
+				if opts.Credential != nil && batch.cred != nil && batch.cred != opts.Credential {
+					return nil, ErrBatchCredentialConflict
+				}
+				if opts.NewCredential != nil && batch.newCred != nil && batch.newCred != opts.NewCredential {
+					return nil, ErrBatchCredentialConflict
+				}
 			}
 		}
 	}
@@ -246,6 +255,9 @@ func (s *Service) SubmitBatch(intents []JobIntent, opts SubmitOptions) ([]TaskVi
 		}
 		if opts.Credential != nil && batch.cred == nil {
 			batch.cred = opts.Credential
+		}
+		if opts.NewCredential != nil && batch.newCred == nil {
+			batch.newCred = opts.NewCredential
 		}
 		id := s.newTaskIDLocked()
 		rec := &taskRecord{
@@ -845,6 +857,10 @@ func (s *Service) Close() error {
 			batch.cred.Destroy()
 			batch.cred = nil
 		}
+		if batch.newCred != nil {
+			batch.newCred.Destroy()
+			batch.newCred = nil
+		}
 	}
 	s.batches = make(map[task.BatchID]*batchState)
 	subs := make([]*Subscription, 0, len(s.subs))
@@ -896,6 +912,10 @@ func (s *Service) finishTerminalLocked(rec *taskRecord) *followUpJob {
 	if batch.cred != nil {
 		batch.cred.Destroy()
 		batch.cred = nil
+	}
+	if batch.newCred != nil {
+		batch.newCred.Destroy()
+		batch.newCred = nil
 	}
 	return job
 }
@@ -998,7 +1018,15 @@ func (p *taskPrompter) Password(ctx context.Context, prompt enginehost.Prompt) (
 	}
 	cred := (*BatchCredential)(nil)
 	if batch := s.batches[rec.batch]; batch != nil {
-		cred = batch.cred
+		// The newPassword prompt belongs to the new archive role; every other
+		// prompt (generic reader password, sourcePassword) belongs to the old
+		// archive role. A credential of the other role refuses and the task
+		// falls back to an interactive prompt.
+		if prompt.Kind == "newPassword" {
+			cred = batch.newCred
+		} else {
+			cred = batch.cred
+		}
 	}
 	if cred != nil && !cred.IsDestroyed() {
 		s.mu.Unlock()

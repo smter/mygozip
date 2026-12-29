@@ -145,7 +145,7 @@ func testMetadataItem(index uint32, path string) itemMetadataItemWire {
 
 func TestUpdateMetadataItemValidation(t *testing.T) {
 	valid := testMetadataItem(0, "a.txt")
-	item, err := validateMetadataItemWire(valid, 0)
+	item, err := validateMetadataItemWire(valid, 0, false)
 	if err != nil {
 		t.Fatalf("valid metadata item: %v", err)
 	}
@@ -155,7 +155,7 @@ func TestUpdateMetadataItemValidation(t *testing.T) {
 	present := testMetadataItem(0, "a.txt")
 	present.CommentState = func() *string { s := archive.MetadataCommentPresent; return &s }()
 	present.Comment = func() *string { s := "note"; return &s }()
-	if got, err := validateMetadataItemWire(present, 0); err != nil || got.Comment != "note" {
+	if got, err := validateMetadataItemWire(present, 0, false); err != nil || got.Comment != "note" {
 		t.Fatalf("present comment = %+v, %v", got, err)
 	}
 	tooLong := strings.Repeat("x", updateTextLimitBytes+1)
@@ -183,8 +183,47 @@ func TestUpdateMetadataItemValidation(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			w := testMetadataItem(0, "a.txt")
 			mutate(&w)
-			if _, err := validateMetadataItemWire(w, 0); err == nil {
+			if _, err := validateMetadataItemWire(w, 0, false); err == nil {
 				t.Fatal("invalid metadata item accepted")
+			}
+		})
+	}
+	// The old request never carries hasAttrib/attrib; the negotiated
+	// includeAttrib request requires both fields on every item and refuses a
+	// value without its presence flag.
+	unexpected := testMetadataItem(0, "a.txt")
+	unexpected.HasAttrib = func() *bool { v := true; return &v }()
+	unexpected.Attrib = func() *uint32 { v := uint32(0x81ed); return &v }()
+	if _, err := validateMetadataItemWire(unexpected, 0, false); err == nil {
+		t.Fatal("old request accepted unrequested attribute fields")
+	}
+	attrib := testMetadataItem(0, "a.txt")
+	attrib.HasAttrib = func() *bool { v := true; return &v }()
+	attrib.Attrib = func() *uint32 { v := uint32(0x81ed); return &v }()
+	got, err := validateMetadataItemWire(attrib, 0, true)
+	if err != nil || !got.HasAttrib || got.Attrib != 0x81ed {
+		t.Fatalf("negotiated attrib item = %+v, %v", got, err)
+	}
+	absent := testMetadataItem(0, "a.txt")
+	absent.HasAttrib = func() *bool { v := false; return &v }()
+	absent.Attrib = func() *uint32 { v := uint32(0); return &v }()
+	if got, err := validateMetadataItemWire(absent, 0, true); err != nil || got.HasAttrib || got.Attrib != 0 {
+		t.Fatalf("negotiated absent attrib item = %+v, %v", got, err)
+	}
+	badAttrib := map[string]func(*itemMetadataItemWire){
+		"requested attrib missing":    func(w *itemMetadataItemWire) { w.HasAttrib, w.Attrib = nil, nil },
+		"requested presence missing":  func(w *itemMetadataItemWire) { w.HasAttrib = nil },
+		"requested value missing":     func(w *itemMetadataItemWire) { w.Attrib = nil },
+		"value without presence flag": func(w *itemMetadataItemWire) { v := false; w.HasAttrib = &v },
+	}
+	for name, mutate := range badAttrib {
+		t.Run(name, func(t *testing.T) {
+			w := testMetadataItem(0, "a.txt")
+			w.HasAttrib = func() *bool { v := true; return &v }()
+			w.Attrib = func() *uint32 { v := uint32(0x81ed); return &v }()
+			mutate(&w)
+			if _, err := validateMetadataItemWire(w, 0, true); err == nil {
+				t.Fatal("invalid attribute item accepted")
 			}
 		})
 	}
@@ -1553,10 +1592,15 @@ func TestUpdatePlanRejections(t *testing.T) {
 		req  func() archive.Request
 		code ErrorCode
 	}{
-		{"multiple comments", func() archive.Request {
-			r := baseReq()
-			r.Update = &archive.UpdateRequest{Comments: []archive.UpdateComment{{Index: 0, Comment: "a"}, {Index: 1, Comment: "b"}}}
-			return r
+		// Multiple ZIP comments now run the chained advanced update (covered by
+		// the rebuild tests); 7z has no item comments and is refused at plan.
+		{"multiple comments on 7z", func() archive.Request {
+			_, _, target7, arc7 := updateFixture(t, archive.Format7z)
+			idxA := updateRawIndex(t, e, arc7, "a.txt")
+			idxB := updateRawIndex(t, e, arc7, "dir/b.txt")
+			ref7 := publishRef(t, arc7)
+			return archive.Request{Operation: archive.OperationModify, Archive: &ref7, TargetDir: target7, Overwrite: archive.OverwriteReplace,
+				Update: &archive.UpdateRequest{Comments: []archive.UpdateComment{{Index: idxA, Comment: "a"}, {Index: idxB, Comment: "b"}}}}
 		}, CodeUnsupported},
 		{"encryption change", func() archive.Request {
 			r := baseReq()

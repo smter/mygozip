@@ -2,13 +2,16 @@ package taskservice
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"mygozip/internal/archive"
 	"mygozip/internal/command"
+	"mygozip/internal/enginehost"
 )
 
 // captureObserved returns the fields of a plan as the engine actually saw them.
@@ -242,17 +245,22 @@ func TestCloneOperationPlanDeepCopiesUpdate(t *testing.T) {
 	plan := archive.OperationPlan{
 		Operation: archive.OperationModify,
 		Update: &archive.UpdateSpec{
-			Mode:               archive.UpdateAddAndReplace,
-			Inputs:             []archive.UpdateInput{{Source: "/abs/a.txt", Path: "a.txt"}},
-			DeleteIndices:      []uint32{1},
-			Renames:            []archive.UpdateRename{{Index: 2, Path: "renamed.txt"}},
-			Comments:           []archive.UpdateComment{{Index: 3, Comment: "note"}},
-			SourceSHA256:       strings.Repeat("a", 64),
-			SourceSize:         10,
-			SourceMTimeNano:    11,
-			TargetIdentity:     "v1:0000000000000001:00000000000000000000000000000002",
-			TargetRootIdentity: "v1:0000000000000001:00000000000000000000000000000003",
-			SourceEncrypted:    true,
+			Mode:                  archive.UpdateAddAndReplace,
+			Inputs:                []archive.UpdateInput{{Source: "/abs/a.txt", Path: "a.txt"}},
+			DeleteIndices:         []uint32{1},
+			Renames:               []archive.UpdateRename{{Index: 2, Path: "renamed.txt"}},
+			Copies:                []archive.UpdateCopy{{SourceIndex: 4, Path: "copy.txt"}},
+			Comments:              []archive.UpdateComment{{Index: 3, Comment: "note"}},
+			PasswordMode:          archive.UpdatePasswordSet,
+			Cipher:                archive.EncryptionAES256,
+			EncryptHeaders:        true,
+			SourceHeaderEncrypted: true,
+			SourceSHA256:          strings.Repeat("a", 64),
+			SourceSize:            10,
+			SourceMTimeNano:       11,
+			TargetIdentity:        "v1:0000000000000001:00000000000000000000000000000002",
+			TargetRootIdentity:    "v1:0000000000000001:00000000000000000000000000000003",
+			SourceEncrypted:       true,
 			InputBinding: &archive.UpdateInputBinding{
 				Entries: []archive.UpdateInputBindingEntry{{
 					Path: "a.txt", Source: "/abs/a.txt", Size: 3, MTimeNano: 11, CRC32: 7,
@@ -271,14 +279,20 @@ func TestCloneOperationPlanDeepCopiesUpdate(t *testing.T) {
 	if clone.Update.Mode != plan.Update.Mode || clone.Update.SourceSHA256 != plan.Update.SourceSHA256 ||
 		clone.Update.SourceSize != plan.Update.SourceSize || clone.Update.SourceMTimeNano != plan.Update.SourceMTimeNano ||
 		clone.Update.TargetIdentity != plan.Update.TargetIdentity || clone.Update.TargetRootIdentity != plan.Update.TargetRootIdentity ||
-		clone.Update.SourceEncrypted != plan.Update.SourceEncrypted {
+		clone.Update.SourceEncrypted != plan.Update.SourceEncrypted || clone.Update.PasswordMode != plan.Update.PasswordMode ||
+		clone.Update.Cipher != plan.Update.Cipher || clone.Update.EncryptHeaders != plan.Update.EncryptHeaders ||
+		clone.Update.SourceHeaderEncrypted != plan.Update.SourceHeaderEncrypted {
 		t.Fatalf("clone changed scalar Update fields: %+v", clone.Update)
 	}
 	clone.Update.Mode = archive.UpdateSynchronize
 	clone.Update.Inputs[0].Source = "/tampered/input"
 	clone.Update.DeleteIndices[0] = 99
 	clone.Update.Renames[0].Path = "tampered.txt"
+	clone.Update.Copies[0].Path = "tampered-copy.txt"
+	clone.Update.Copies[0].SourceIndex = 77
 	clone.Update.Comments[0].Comment = "tampered"
+	clone.Update.PasswordMode = archive.UpdatePasswordNone
+	clone.Update.EncryptHeaders = false
 	clone.Update.SourceSHA256 = strings.Repeat("b", 64)
 	if clone.Update.InputBinding == nil || clone.Update.InputBinding == plan.Update.InputBinding {
 		t.Fatalf("clone did not copy the input binding pointer: %+v", clone.Update.InputBinding)
@@ -289,7 +303,9 @@ func TestCloneOperationPlanDeepCopiesUpdate(t *testing.T) {
 	clone.Update.InputBinding.SHA256 = strings.Repeat("f", 64)
 	if plan.Update.Mode != archive.UpdateAddAndReplace || plan.Update.Inputs[0].Source != "/abs/a.txt" ||
 		plan.Update.DeleteIndices[0] != 1 || plan.Update.Renames[0].Path != "renamed.txt" ||
-		plan.Update.Comments[0].Comment != "note" || plan.Update.SourceSHA256 != strings.Repeat("a", 64) {
+		plan.Update.Copies[0].Path != "copy.txt" || plan.Update.Copies[0].SourceIndex != 4 ||
+		plan.Update.Comments[0].Comment != "note" || plan.Update.SourceSHA256 != strings.Repeat("a", 64) ||
+		plan.Update.PasswordMode != archive.UpdatePasswordSet || !plan.Update.EncryptHeaders {
 		t.Fatalf("mutating clone changed original Update: %+v", plan.Update)
 	}
 	if plan.Update.InputBinding.Entries[0].Path != "a.txt" || plan.Update.InputBinding.Entries[0].SHA256 != strings.Repeat("c", 64) ||
@@ -573,5 +589,131 @@ func awaitCloneTerminalEvent(t *testing.T, sub *Subscription, taskID string) Tas
 		case <-deadline:
 			t.Fatalf("timed out waiting for terminal event of %s", taskID)
 		}
+	}
+}
+
+func TestBatchCredentialRoles(t *testing.T) {
+	ctx := context.Background()
+	src := NewBatchCredential([]byte("old-secret"))
+	if src.Role() != CredentialRoleSource {
+		t.Fatalf("NewBatchCredential role = %q, want source", src.Role())
+	}
+	if NewSourceBatchCredential([]byte("old-secret")).Role() != CredentialRoleSource {
+		t.Fatal("NewSourceBatchCredential role is not source")
+	}
+	for _, kind := range []string{"", "password", "sourcePassword"} {
+		if _, err := src.Password(ctx, enginehost.Prompt{Kind: kind}); err != nil {
+			t.Fatalf("source credential refused %q: %v", kind, err)
+		}
+	}
+	if _, err := src.Password(ctx, enginehost.Prompt{Kind: "newPassword"}); !errors.Is(err, ErrCredentialRoleMismatch) {
+		t.Fatalf("source credential answered newPassword: %v", err)
+	}
+	nw := NewNewBatchCredential([]byte("new-secret"))
+	if nw.Role() != CredentialRoleNew {
+		t.Fatalf("NewNewBatchCredential role = %q, want new", nw.Role())
+	}
+	if _, err := nw.Password(ctx, enginehost.Prompt{Kind: "newPassword"}); err != nil {
+		t.Fatalf("new credential refused newPassword: %v", err)
+	}
+	for _, kind := range []string{"", "password", "sourcePassword"} {
+		if _, err := nw.Password(ctx, enginehost.Prompt{Kind: kind}); !errors.Is(err, ErrCredentialRoleMismatch) {
+			t.Fatalf("new credential answered %q: %v", kind, err)
+		}
+	}
+	// Destroy is idempotent on both roles and both report destroyed afterwards.
+	src.Destroy()
+	src.Destroy()
+	nw.Destroy()
+	nw.Destroy()
+	if _, err := src.Password(ctx, enginehost.Prompt{Kind: "sourcePassword"}); !errors.Is(err, ErrCredentialDestroyed) {
+		t.Fatalf("destroyed source credential error = %v", err)
+	}
+	if _, err := nw.Password(ctx, enginehost.Prompt{Kind: "newPassword"}); !errors.Is(err, ErrCredentialDestroyed) {
+		t.Fatalf("destroyed new credential error = %v", err)
+	}
+	// A zero value reads as source and still answers nothing.
+	var zero BatchCredential
+	if zero.Role() != CredentialRoleSource {
+		t.Fatalf("zero credential role = %q, want source", zero.Role())
+	}
+	if _, err := zero.Password(ctx, enginehost.Prompt{}); !errors.Is(err, ErrCredentialDestroyed) {
+		t.Fatalf("zero credential error = %v, want destroyed", err)
+	}
+}
+
+func TestSubmitBatchDestroysBothCredentialRoles(t *testing.T) {
+	root := t.TempDir()
+	svc := newTestService(t, &fakeEngine{run: func(context.Context, archive.OperationPlan, archive.RunOptions) (archive.RunResult, error) {
+		return archive.RunResult{Status: archive.RunCompleted}, nil
+	}}, nil)
+	src := NewSourceBatchCredential([]byte("old-secret"))
+	nw := NewNewBatchCredential([]byte("new-secret"))
+	views, err := svc.SubmitBatch([]JobIntent{
+		testIntent(t, "roles", "batch-roles", root, "out.7z", command.IDArchiveCreate7z, nil),
+	}, SubmitOptions{Credential: src, NewCredential: nw})
+	if err != nil {
+		t.Fatalf("SubmitBatch: %v", err)
+	}
+	awaitTerminal(t, svc, views[0].ID)
+	deadline := time.Now().Add(5 * time.Second)
+	for !(src.IsDestroyed() && nw.IsDestroyed()) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !src.IsDestroyed() || !nw.IsDestroyed() {
+		t.Fatalf("batch credentials after the batch ended: source=%v new=%v", src.IsDestroyed(), nw.IsDestroyed())
+	}
+}
+
+func TestSubmitOptionsNewCredentialValidationAndConflict(t *testing.T) {
+	root := t.TempDir()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	engine := &fakeEngine{run: func(ctx context.Context, _ archive.OperationPlan, _ archive.RunOptions) (archive.RunResult, error) {
+		once.Do(func() { close(started) })
+		select {
+		case <-release:
+			return archive.RunResult{Status: archive.RunCompleted}, nil
+		case <-ctx.Done():
+			return archive.RunResult{Status: archive.RunCancelled}, nil
+		}
+	}}
+	svc := newTestService(t, engine, nil)
+	dead := NewNewBatchCredential([]byte("dead"))
+	dead.Destroy()
+	if _, err := svc.SubmitBatch([]JobIntent{testIntent(t, "dead", "batch-dead", root, "dead.7z", command.IDArchiveCreate7z, nil)}, SubmitOptions{NewCredential: dead}); !errors.Is(err, ErrCredentialDestroyed) {
+		t.Fatalf("destroyed new credential error = %v, want ErrCredentialDestroyed", err)
+	}
+	deadSrc := NewSourceBatchCredential([]byte("dead"))
+	deadSrc.Destroy()
+	if _, err := svc.SubmitBatch([]JobIntent{testIntent(t, "deadsrc", "batch-deadsrc", root, "deadsrc.7z", command.IDArchiveCreate7z, nil)}, SubmitOptions{Credential: deadSrc}); !errors.Is(err, ErrCredentialDestroyed) {
+		t.Fatalf("destroyed source credential error = %v, want ErrCredentialDestroyed", err)
+	}
+	first := NewNewBatchCredential([]byte("first"))
+	second := NewNewBatchCredential([]byte("second"))
+	views, err := svc.SubmitBatch([]JobIntent{testIntent(t, "first", "batch-conflict", root, "first.7z", command.IDArchiveCreate7z, nil)}, SubmitOptions{NewCredential: first})
+	if err != nil {
+		t.Fatalf("first SubmitBatch: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first task did not start")
+	}
+	if _, err := svc.SubmitBatch([]JobIntent{testIntent(t, "second", "batch-conflict", root, "second.7z", command.IDArchiveCreate7z, nil)}, SubmitOptions{NewCredential: second}); !errors.Is(err, ErrBatchCredentialConflict) {
+		t.Fatalf("second new credential error = %v, want ErrBatchCredentialConflict", err)
+	}
+	if second.IsDestroyed() {
+		t.Fatal("a rejected new credential was destroyed by the service")
+	}
+	close(release)
+	awaitTerminal(t, svc, views[0].ID)
+	deadline := time.Now().Add(5 * time.Second)
+	for !first.IsDestroyed() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !first.IsDestroyed() {
+		t.Fatal("registered new credential was not destroyed after the batch ended")
 	}
 }

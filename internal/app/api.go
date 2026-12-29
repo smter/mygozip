@@ -28,6 +28,7 @@ type (
 	JobIntent       = taskservice.JobIntent
 	SubmitOptions   = taskservice.SubmitOptions
 	BatchCredential = taskservice.BatchCredential
+	CredentialRole  = taskservice.CredentialRole
 	TaskView        = taskservice.TaskView
 	TaskEvent       = taskservice.TaskEvent
 	Subscription    = taskservice.Subscription
@@ -58,6 +59,18 @@ type (
 	FileError          = taskservice.FileError
 	FileErrorCode      = taskservice.FileErrorCode
 	FileCounts         = taskservice.FileCounts
+
+	// Update types for the modify chain (advanced rebuild, copies, password
+	// policy, multiple comments). They are pure plan data: no request or spec
+	// ever carries a password, and the frozen plan stores no credential.
+	UpdateRequest      = archive.UpdateRequest
+	UpdateSpec         = archive.UpdateSpec
+	UpdateInput        = archive.UpdateInput
+	UpdateRename       = archive.UpdateRename
+	UpdateCopy         = archive.UpdateCopy
+	UpdateComment      = archive.UpdateComment
+	UpdateMode         = archive.UpdateMode
+	UpdatePasswordMode = archive.UpdatePasswordMode
 )
 
 // File operation and conflict policy constants, aliased so a UI can build
@@ -99,6 +112,24 @@ const (
 	FileErrorTrashFailed    = taskservice.FileErrorTrashFailed
 	FileErrorCancelled      = taskservice.FileErrorCancelled
 	FileErrorFailed         = taskservice.FileErrorFailed
+
+	// Credential roles: a source credential answers only the old archive
+	// password; a new credential answers only the newPassword prompt of a
+	// password-set rebuild. A mismatched credential refuses and the task falls
+	// back to an interactive prompt.
+	CredentialRoleSource = taskservice.CredentialRoleSource
+	CredentialRoleNew    = taskservice.CredentialRoleNew
+
+	// Update password policy modes (the empty value reads as keep).
+	UpdatePasswordKeep = archive.UpdatePasswordKeep
+	UpdatePasswordNone = archive.UpdatePasswordNone
+	UpdatePasswordSet  = archive.UpdatePasswordSet
+
+	// Update modes for new inputs.
+	UpdateAddAndReplace = archive.UpdateAddAndReplace
+	UpdateUpdateAndAdd  = archive.UpdateUpdateAndAdd
+	UpdateFreshen       = archive.UpdateFreshen
+	UpdateSynchronize   = archive.UpdateSynchronize
 )
 
 var (
@@ -112,6 +143,9 @@ var (
 	ErrNoPendingPrompt = taskservice.ErrNoPendingPrompt
 	// ErrCredentialDestroyed reports a wiped batch credential.
 	ErrCredentialDestroyed = taskservice.ErrCredentialDestroyed
+	// ErrCredentialRoleMismatch reports a credential used for the other role's
+	// prompt (source vs new archive).
+	ErrCredentialRoleMismatch = taskservice.ErrCredentialRoleMismatch
 	// ErrWindowUnavailable reports that no live window can show the share sheet.
 	ErrWindowUnavailable = platform.ErrWindowUnavailable
 	// ErrShareFailed reports that the window or OS refused to show the share sheet.
@@ -144,6 +178,20 @@ var (
 // batch finishes or the service closes.
 func NewBatchCredential(password []byte) *BatchCredential {
 	return taskservice.NewBatchCredential(password)
+}
+
+// NewSourceBatchCredential copies password into a source-role (old archive)
+// batch credential. It answers generic reader prompts and sourcePassword, and
+// refuses newPassword.
+func NewSourceBatchCredential(password []byte) *BatchCredential {
+	return taskservice.NewSourceBatchCredential(password)
+}
+
+// NewNewBatchCredential copies password into a new-role (new archive) batch
+// credential for a password-set update rebuild. It answers only newPassword
+// and never the old archive password. Pass it as SubmitOptions.NewCredential.
+func NewNewBatchCredential(password []byte) *BatchCredential {
+	return taskservice.NewNewBatchCredential(password)
 }
 
 // ReasonOf returns the stable command reason code of a platform failure (for

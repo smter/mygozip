@@ -1612,3 +1612,294 @@ func TestModifyPlanInputBindingJSONRoundTrip(t *testing.T) {
 		t.Fatal("modify plan with inputs and no binding validated")
 	}
 }
+
+func TestUpdateCipherClassification(t *testing.T) {
+	cases := []struct {
+		format    archive.Format
+		method    string
+		encrypted bool
+		want      archive.UpdateCipher
+	}{
+		{archive.FormatZip, "Store", false, archive.UpdateCipherPlain},
+		{archive.FormatZip, "AES-256 Store", true, archive.UpdateCipherAES256},
+		{archive.FormatZip, "AES-192 Deflate", true, archive.UpdateCipherAES192},
+		{archive.FormatZip, "AES-128 Store", true, archive.UpdateCipherAES128},
+		{archive.FormatZip, "ZipCrypto Deflate", true, archive.UpdateCipherZipCrypto},
+		{archive.Format7z, "LZMA2:12 7zAES:19", true, archive.UpdateCipher7zAES},
+		{archive.Format7z, "LZMA2:12", false, archive.UpdateCipherPlain},
+		{archive.Format7z, "LZMA2:12 7zAES:19", false, archive.UpdateCipherPlain},
+		{archive.Format7z, "LZMA2:12 Unknown:1", true, archive.UpdateCipherUnknown},
+		{archive.FormatZip, "Weird Store", true, archive.UpdateCipherUnknown},
+	}
+	for _, tc := range cases {
+		if got := archive.ClassifyUpdateItemCipher(tc.format, tc.method, tc.encrypted); got != tc.want {
+			t.Fatalf("ClassifyUpdateItemCipher(%s, %q, %v) = %q, want %q", tc.format, tc.method, tc.encrypted, got, tc.want)
+		}
+	}
+}
+
+func TestUpdateEncryptionProfileKeepGates(t *testing.T) {
+	file := func(path string, size int64, method string, encrypted bool) archive.UpdateOldEntry {
+		return archive.UpdateOldEntry{Path: path, Size: size, HasSize: true, Method: method, Encrypted: encrypted}
+	}
+	cases := []struct {
+		name      string
+		format    archive.Format
+		old       []archive.UpdateOldEntry
+		header    bool
+		wantErr   bool
+		wantEnc   bool
+		wantPlain bool
+	}{
+		{"plain zip", archive.FormatZip, []archive.UpdateOldEntry{file("a", 3, "Store", false)}, false, false, false, true},
+		{"aes256 zip", archive.FormatZip, []archive.UpdateOldEntry{file("a", 3, "AES-256 Store", true)}, false, false, true, false},
+		{"zipcrypto zip", archive.FormatZip, []archive.UpdateOldEntry{file("a", 3, "ZipCrypto Deflate", true)}, false, false, true, false},
+		{"aes128 zip", archive.FormatZip, []archive.UpdateOldEntry{file("a", 3, "AES-128 Store", true)}, false, true, true, false},
+		{"aes192 zip", archive.FormatZip, []archive.UpdateOldEntry{file("a", 3, "AES-192 Store", true)}, false, true, true, false},
+		{"mixed aes and zipcrypto", archive.FormatZip, []archive.UpdateOldEntry{file("a", 3, "AES-256 Store", true), file("b", 3, "ZipCrypto Deflate", true)}, false, true, true, false},
+		{"mixed plain and encrypted zip", archive.FormatZip, []archive.UpdateOldEntry{file("a", 3, "Store", false), file("b", 3, "AES-256 Store", true)}, false, true, true, true},
+		{"mixed plain and encrypted 7z", archive.Format7z, []archive.UpdateOldEntry{file("a", 3, "LZMA2:12", false), file("b", 3, "LZMA2:12 7zAES:19", true)}, false, true, true, true},
+		{"7z empty plain is not mixed", archive.Format7z, []archive.UpdateOldEntry{file("a", 0, "LZMA2:12", false), file("b", 3, "LZMA2:12 7zAES:19", true)}, false, false, true, false},
+		{"zip empty plain is mixed", archive.FormatZip, []archive.UpdateOldEntry{file("a", 0, "Store", false), file("b", 3, "AES-256 Store", true)}, false, true, true, true},
+		{"7z aes only", archive.Format7z, []archive.UpdateOldEntry{file("a", 3, "LZMA2:12 7zAES:19", true)}, false, false, true, false},
+		{"7z header encrypted plain items", archive.Format7z, []archive.UpdateOldEntry{file("a", 3, "LZMA2:12", false)}, true, true, false, true},
+		{"zip header encrypted", archive.FormatZip, []archive.UpdateOldEntry{file("a", 3, "AES-256 Store", true)}, true, true, true, false},
+		{"unknown cipher", archive.FormatZip, []archive.UpdateOldEntry{file("a", 3, "Weird", true)}, false, true, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := archive.ClassifyUpdateEncryption(tc.format, tc.old, tc.header)
+			if p.HeaderEncrypted != tc.header || p.Encrypted != tc.wantEnc || p.Plain != tc.wantPlain {
+				t.Fatalf("profile = %+v", p)
+			}
+			err := p.KeepUnsupported(tc.format)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("KeepUnsupported = %v, wantErr %v", err, tc.wantErr)
+			}
+			if err != nil && !errors.Is(err, archive.ErrUnsupported) {
+				t.Fatalf("KeepUnsupported error = %v, want ErrUnsupported", err)
+			}
+		})
+	}
+}
+
+func TestUpdatePasswordModeValidation(t *testing.T) {
+	input := []archive.UpdateInput{{Source: "/abs/a.txt", Path: "a.txt"}}
+	good := []archive.UpdateRequest{
+		{PasswordMode: archive.UpdatePasswordNone},
+		{PasswordMode: archive.UpdatePasswordSet},
+		{PasswordMode: archive.UpdatePasswordSet, Cipher: archive.EncryptionAES256},
+		{PasswordMode: archive.UpdatePasswordSet, Cipher: archive.EncryptionZipCrypto},
+		{Mode: archive.UpdateAddAndReplace, Inputs: input, PasswordMode: archive.UpdatePasswordKeep},
+		{Mode: archive.UpdateAddAndReplace, Inputs: input, PasswordMode: archive.UpdatePasswordSet, Cipher: archive.EncryptionAES256},
+		{Comments: []archive.UpdateComment{{Index: 0, Comment: "c"}}, PasswordMode: archive.UpdatePasswordNone},
+	}
+	for i, req := range good {
+		if err := req.Validate(); err != nil {
+			t.Fatalf("good request %d rejected: %v (%+v)", i, err, req)
+		}
+	}
+	off := false
+	bad := []archive.UpdateRequest{
+		{},
+		{PasswordMode: "bogus"},
+		{PasswordMode: archive.UpdatePasswordNone, Cipher: archive.EncryptionAES256},
+		{PasswordMode: archive.UpdatePasswordKeep, EncryptHeaders: &off},
+		{PasswordMode: archive.UpdatePasswordSet, Cipher: archive.EncryptionNone},
+		{PasswordMode: archive.UpdatePasswordSet, Cipher: archive.EncryptionMode("aes128")},
+		{PasswordMode: archive.UpdatePasswordSet, Cipher: archive.EncryptionMode("7zAES")},
+		{Mode: archive.UpdateAddAndReplace, PasswordMode: archive.UpdatePasswordSet},
+	}
+	for i, req := range bad {
+		if err := req.Validate(); err == nil {
+			t.Fatalf("bad request %d accepted: %+v", i, req)
+		}
+	}
+	// The spec is the frozen resolved policy: set always carries aes256 or
+	// zipCrypto and the resolved header flag.
+	base := archive.UpdateSpec{
+		PasswordMode: archive.UpdatePasswordSet, Cipher: archive.EncryptionAES256,
+		SourceSHA256: strings.Repeat("a", 64), SourceSize: 1,
+		TargetIdentity:     "v1:0000000000000001:00000000000000000000000000000002",
+		TargetRootIdentity: "v1:0000000000000001:00000000000000000000000000000003",
+	}
+	if err := base.Validate(); err != nil {
+		t.Fatalf("valid set spec rejected: %v", err)
+	}
+	missingCipher := base
+	missingCipher.Cipher = ""
+	if err := missingCipher.Validate(); err == nil {
+		t.Fatal("set spec without a cipher accepted")
+	}
+	keepCipher := base
+	keepCipher.PasswordMode = archive.UpdatePasswordKeep
+	if err := keepCipher.Validate(); err == nil {
+		t.Fatal("keep spec with a cipher accepted")
+	}
+	noneHeaders := base
+	noneHeaders.PasswordMode = archive.UpdatePasswordNone
+	noneHeaders.Cipher = ""
+	noneHeaders.EncryptHeaders = true
+	if err := noneHeaders.Validate(); err == nil {
+		t.Fatal("none spec with header encryption accepted")
+	}
+}
+
+func TestResolveRebuild(t *testing.T) {
+	old := []archive.UpdateOldEntry{
+		{Index: 0, Path: "a.txt", Size: 5, HasSize: true},
+		{Index: 1, Path: "dir", Directory: true},
+		{Index: 2, Path: "dir/b.txt", Size: 6, HasSize: true},
+		{Index: 3, Path: "c.txt", Size: 7, HasSize: true},
+	}
+	paths := func(res archive.UpdateResolved) map[string]*uint32 {
+		out := make(map[string]*uint32, len(res.Expected))
+		for p, e := range res.Expected {
+			out[p] = e.FromOldIndex
+		}
+		return out
+	}
+	from := func(idx uint32) *uint32 { return &idx }
+	t.Run("copy file and directory cascade", func(t *testing.T) {
+		res, err := archive.ResolveRebuild(old, archive.UpdateSpec{
+			Copies:       []archive.UpdateCopy{{SourceIndex: 0, Path: "copy.txt"}, {SourceIndex: 1, Path: "dup"}},
+			PasswordMode: archive.UpdatePasswordNone,
+		})
+		if err != nil {
+			t.Fatalf("ResolveRebuild: %v", err)
+		}
+		want := map[string]*uint32{"a.txt": from(0), "dir": from(1), "dir/b.txt": from(2), "c.txt": from(3), "copy.txt": from(0), "dup": from(1), "dup/b.txt": from(2)}
+		got := paths(res)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("expected paths = %v, want %v", got, want)
+		}
+		if res.Expected["copy.txt"].Size != 5 || res.Expected["dup/b.txt"].Size != 6 {
+			t.Fatalf("copied sizes = %+v / %+v", res.Expected["copy.txt"], res.Expected["dup/b.txt"])
+		}
+		if len(res.RetainedOld) != 4 {
+			t.Fatalf("retained old = %v, want 0..3", res.RetainedOld)
+		}
+	})
+	t.Run("copy directory and delete the original", func(t *testing.T) {
+		res, err := archive.ResolveRebuild(old, archive.UpdateSpec{
+			DeleteIndices: []uint32{1},
+			Copies:        []archive.UpdateCopy{{SourceIndex: 1, Path: "dup"}},
+			PasswordMode:  archive.UpdatePasswordSet, Cipher: archive.EncryptionAES256,
+		})
+		if err != nil {
+			t.Fatalf("ResolveRebuild: %v", err)
+		}
+		want := map[string]*uint32{"a.txt": from(0), "c.txt": from(3), "dup": from(1), "dup/b.txt": from(2)}
+		got := paths(res)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("expected paths = %v, want %v", got, want)
+		}
+		if len(res.RetainedOld) != 4 {
+			t.Fatalf("retained old = %v, want the copied descendants retained", res.RetainedOld)
+		}
+	})
+	t.Run("copy source deleted is retained for the copy", func(t *testing.T) {
+		res, err := archive.ResolveRebuild(old, archive.UpdateSpec{
+			DeleteIndices: []uint32{0},
+			Copies:        []archive.UpdateCopy{{SourceIndex: 0, Path: "copy.txt"}},
+			PasswordMode:  archive.UpdatePasswordNone,
+		})
+		if err != nil {
+			t.Fatalf("ResolveRebuild: %v", err)
+		}
+		if _, ok := res.Expected["a.txt"]; ok {
+			t.Fatal("deleted original survived")
+		}
+		if res.Expected["copy.txt"].FromOldIndex == nil || *res.Expected["copy.txt"].FromOldIndex != 0 {
+			t.Fatalf("copy source = %+v", res.Expected["copy.txt"])
+		}
+		found := false
+		for _, idx := range res.RetainedOld {
+			if idx == 0 {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("retained old = %v, want old index 0 for the copy", res.RetainedOld)
+		}
+	})
+	t.Run("rename and copy the same source", func(t *testing.T) {
+		res, err := archive.ResolveRebuild(old, archive.UpdateSpec{
+			Renames:      []archive.UpdateRename{{Index: 0, Path: "renamed.txt"}},
+			Copies:       []archive.UpdateCopy{{SourceIndex: 0, Path: "copy.txt"}},
+			PasswordMode: archive.UpdatePasswordNone,
+		})
+		if err != nil {
+			t.Fatalf("ResolveRebuild: %v", err)
+		}
+		if res.Expected["renamed.txt"].FromOldIndex == nil || *res.Expected["renamed.txt"].FromOldIndex != 0 ||
+			res.Expected["copy.txt"].FromOldIndex == nil || *res.Expected["copy.txt"].FromOldIndex != 0 {
+			t.Fatalf("rename/copy expected = %+v", res.Expected)
+		}
+	})
+	t.Run("pure password rebuild", func(t *testing.T) {
+		res, err := archive.ResolveRebuild(old, archive.UpdateSpec{PasswordMode: archive.UpdatePasswordNone})
+		if err != nil {
+			t.Fatalf("ResolveRebuild: %v", err)
+		}
+		if len(res.Expected) != len(old) {
+			t.Fatalf("expected items = %d, want %d", len(res.Expected), len(old))
+		}
+		if _, err := archive.ResolveRebuild(old, archive.UpdateSpec{}); err == nil {
+			t.Fatal("keep rebuild with no actions was accepted")
+		}
+	})
+	t.Run("rejections", func(t *testing.T) {
+		cases := map[string]archive.UpdateSpec{
+			"comments":                {Comments: []archive.UpdateComment{{Index: 0, Comment: "x"}}, PasswordMode: archive.UpdatePasswordNone},
+			"inputs":                  {Mode: archive.UpdateAddAndReplace, Inputs: []archive.UpdateInput{{Source: "/abs/a.txt", Path: "a.txt"}}, PasswordMode: archive.UpdatePasswordNone},
+			"copy onto existing":      {Copies: []archive.UpdateCopy{{SourceIndex: 0, Path: "c.txt"}}, PasswordMode: archive.UpdatePasswordNone},
+			"copy onto source":        {Copies: []archive.UpdateCopy{{SourceIndex: 0, Path: "a.txt"}}, PasswordMode: archive.UpdatePasswordNone},
+			"file onto dir":           {Copies: []archive.UpdateCopy{{SourceIndex: 0, Path: "dir"}}, PasswordMode: archive.UpdatePasswordNone},
+			"dir onto file":           {Copies: []archive.UpdateCopy{{SourceIndex: 1, Path: "c.txt"}}, PasswordMode: archive.UpdatePasswordNone},
+			"duplicate copies":        {Copies: []archive.UpdateCopy{{SourceIndex: 0, Path: "copy.txt"}, {SourceIndex: 3, Path: "copy.txt"}}, PasswordMode: archive.UpdatePasswordNone},
+			"unsafe copy target":      {Copies: []archive.UpdateCopy{{SourceIndex: 0, Path: "../evil.txt"}}, PasswordMode: archive.UpdatePasswordNone},
+			"rename deleted":          {DeleteIndices: []uint32{1}, Renames: []archive.UpdateRename{{Index: 1, Path: "x"}}, PasswordMode: archive.UpdatePasswordNone},
+			"rename folder and child": {Renames: []archive.UpdateRename{{Index: 1, Path: "x"}, {Index: 2, Path: "y"}}, PasswordMode: archive.UpdatePasswordNone},
+		}
+		for name, spec := range cases {
+			if _, err := archive.ResolveRebuild(old, spec); err == nil {
+				t.Fatalf("%s: invalid rebuild accepted", name)
+			}
+		}
+	})
+	t.Run("unsafe old path repair", func(t *testing.T) {
+		unsafe := []archive.UpdateOldEntry{
+			{Index: 0, Path: "../evil.txt", Size: 4, HasSize: true},
+			{Index: 1, Path: "safe.txt", Size: 4, HasSize: true},
+		}
+		if _, err := archive.ResolveRebuild(unsafe, archive.UpdateSpec{PasswordMode: archive.UpdatePasswordNone}); err == nil {
+			t.Fatal("unrepaired unsafe path accepted")
+		}
+		res, err := archive.ResolveRebuild(unsafe, archive.UpdateSpec{DeleteIndices: []uint32{0}, PasswordMode: archive.UpdatePasswordNone})
+		if err != nil {
+			t.Fatalf("delete repair: %v", err)
+		}
+		if _, ok := res.Expected["../evil.txt"]; ok || len(res.Expected) != 1 {
+			t.Fatalf("delete repair expected = %+v", res.Expected)
+		}
+		res, err = archive.ResolveRebuild(unsafe, archive.UpdateSpec{Renames: []archive.UpdateRename{{Index: 0, Path: "fixed.txt"}}, PasswordMode: archive.UpdatePasswordNone})
+		if err != nil {
+			t.Fatalf("rename repair: %v", err)
+		}
+		if _, ok := res.Expected["fixed.txt"]; !ok {
+			t.Fatalf("rename repair expected = %+v", res.Expected)
+		}
+		if _, err := archive.ResolveRebuild(unsafe, archive.UpdateSpec{Renames: []archive.UpdateRename{{Index: 0, Path: "../still.txt"}}, PasswordMode: archive.UpdatePasswordNone}); err == nil {
+			t.Fatal("rename to an unsafe path accepted")
+		}
+	})
+	t.Run("single-step plan rejects copies", func(t *testing.T) {
+		if err := archive.ValidateUpdatePlan(old, nil, archive.UpdateSpec{Copies: []archive.UpdateCopy{{SourceIndex: 0, Path: "copy.txt"}}}); !errors.Is(err, archive.ErrUnsupported) {
+			t.Fatalf("ValidateUpdatePlan copies error = %v, want ErrUnsupported", err)
+		}
+		if _, err := archive.ResolveUpdate(old, nil, archive.UpdateSpec{Copies: []archive.UpdateCopy{{SourceIndex: 0, Path: "copy.txt"}}}); !errors.Is(err, archive.ErrUnsupported) {
+			t.Fatalf("ResolveUpdate copies error = %v, want ErrUnsupported", err)
+		}
+	})
+}

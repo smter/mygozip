@@ -79,8 +79,6 @@ func TestUpdateModeAndValidateRequest(t *testing.T) {
 		"mode without inputs": {Mode: UpdateFreshen},
 		"inputs without mode": {Inputs: []UpdateInput{{Source: "/abs/a.txt", Path: "a.txt"}}},
 		"empty actions":       {},
-		"mixed actions": {Mode: UpdateAddAndReplace, Inputs: []UpdateInput{{Source: "/abs/a.txt", Path: "a.txt"}},
-			DeleteIndices: []uint32{0}},
 		"duplicate input path": {Mode: UpdateAddAndReplace, Inputs: []UpdateInput{
 			{Source: "/abs/a.txt", Path: "a.txt"}, {Source: "/other/a.txt", Path: "a.txt"}}},
 		"input name mismatch":   {Mode: UpdateAddAndReplace, Inputs: []UpdateInput{{Source: "/abs/a.txt", Path: "b.txt"}}},
@@ -98,6 +96,13 @@ func TestUpdateModeAndValidateRequest(t *testing.T) {
 		if err := req.Validate(); err == nil {
 			t.Fatalf("%s: invalid request accepted", name)
 		}
+	}
+	// The chained host update accepts inputs together with explicit actions at
+	// the request/spec boundary; each worker step still carries one kind. The
+	// single-step ResolveUpdate/ValidateUpdatePlan keep the strict rule.
+	mixed := UpdateRequest{Mode: UpdateAddAndReplace, Inputs: []UpdateInput{{Source: "/abs/a.txt", Path: "a.txt"}}, DeleteIndices: []uint32{0}}
+	if err := mixed.Validate(); err != nil {
+		t.Fatalf("mixed chain request rejected: %v", err)
 	}
 }
 

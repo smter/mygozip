@@ -3,6 +3,7 @@ package enginehost
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 
@@ -189,6 +190,97 @@ func (b runBudget) Update(oldSize, retainedBytes, inputBytes int64) (UpdateCeili
 		Main: b.Stage(a), OldDecode: b.Stage(oldDecodeTotal),
 		NewSnapshot: StageLimits{TotalBytes: a}, NewDecode: b.Stage(newDecodeTotal),
 		OldDecodePeakBytes: oldPeak, VerifyPeakBytes: verifyPeak, MaxPeakBytes: maxPeak,
+	}, nil
+}
+
+// UpdateRebuildCeilings is the fixed split of one advanced update/rebuild run.
+// O is the original archive snapshot (kept through the whole run). V is the
+// largest per-round output payload bound (including duplicated copies and new
+// inputs). Aout caps the final archive output of every round:
+//
+//	Aout = floor((R - O - max(V,1)) / 2)
+//
+// The worker stage limit is NOT Aout: it must hold the native rebuild spool K
+// plus the produced archive. For a round whose previous verified snapshot is
+// prevActual bytes, the writer aggregate limit is W = R - O - prevActual and the
+// native ledger enforces K + actualOutput <= W. The old-decode limit of the same
+// round is also R - O - prevActual. After the worker succeeds and has removed K,
+// the host checks actualOutput <= Aout, snapshots the output (<= Aout), releases
+// the previous snapshot only after a proven cleanup, and verifies the new
+// archive with O + actualOutput + actualOutput + Dnew <= R (Dnew <= V <=
+// R - O - 2*Aout). Every peak is bounded by R; per-file limits come from the
+// real policy and are never clamped to Aout.
+type UpdateRebuildCeilings struct {
+	SourceBytes    int64
+	DecodeBytes    int64
+	PayloadBytes   int64
+	OutputCap      int64
+	NewDecodeTotal int64
+	MaxPeakBytes   int64
+}
+
+// UpdateRebuild derives the advanced rebuild shares from the old archive size
+// O, the largest per-round old decode bound Dold and the largest per-round
+// output payload bound V (Dold <= V). Any host raw decode or spool that remains
+// during the writer is refused before the writer starts, never silently counted
+// as free.
+func (b runBudget) UpdateRebuild(oldSize, decodeBytes, payloadBytes int64) (UpdateRebuildCeilings, error) {
+	r := b.policy.MaxRunBytes
+	if oldSize <= 0 || decodeBytes < 0 || payloadBytes < 0 {
+		return UpdateRebuildCeilings{}, fmt.Errorf("%w: update rebuild byte inputs are invalid", resourcebudget.ErrInvalid)
+	}
+	over := func(value int64) error {
+		return &resourcebudget.BudgetError{Kind: resourcebudget.LimitRunBytes, Limit: r, Value: value}
+	}
+	// satAdd reports a value above r without wrapping when the logical sum
+	// would overflow int64; the error value is diagnostic only.
+	satAdd := func(a, b int64) int64 {
+		if a > math.MaxInt64-b {
+			return math.MaxInt64
+		}
+		return a + b
+	}
+	if oldSize >= r {
+		return UpdateRebuildCeilings{}, over(oldSize)
+	}
+	if decodeBytes > r-oldSize {
+		return UpdateRebuildCeilings{}, over(satAdd(oldSize, decodeBytes))
+	}
+	if decodeBytes > payloadBytes {
+		return UpdateRebuildCeilings{}, fmt.Errorf("%w: the old decode bound exceeds the output payload bound", resourcebudget.ErrInvalid)
+	}
+	v := payloadBytes
+	vFloor := v
+	if vFloor < 1 {
+		vFloor = 1
+	}
+	if v > r-oldSize {
+		return UpdateRebuildCeilings{}, over(satAdd(oldSize, v))
+	}
+	if r-oldSize-vFloor < 2 {
+		return UpdateRebuildCeilings{}, over(satAdd(satAdd(oldSize, vFloor), 2))
+	}
+	aout := (r - oldSize - vFloor) / 2
+	newDecode := r - oldSize - 2*aout
+	if aout <= 0 || newDecode < v || newDecode < 1 {
+		return UpdateRebuildCeilings{}, over(satAdd(satAdd(oldSize, vFloor), 2))
+	}
+	oldPeak := oldSize + decodeBytes
+	workerPeak := oldSize + v + aout
+	verifyPeak := oldSize + 2*aout + v
+	maxPeak := oldPeak
+	if workerPeak > maxPeak {
+		maxPeak = workerPeak
+	}
+	if verifyPeak > maxPeak {
+		maxPeak = verifyPeak
+	}
+	if maxPeak > r {
+		return UpdateRebuildCeilings{}, fmt.Errorf("%w: update rebuild ceiling arithmetic exceeded the run ceiling", resourcebudget.ErrInvalid)
+	}
+	return UpdateRebuildCeilings{
+		SourceBytes: oldSize, DecodeBytes: decodeBytes, PayloadBytes: v,
+		OutputCap: aout, NewDecodeTotal: newDecode, MaxPeakBytes: maxPeak,
 	}, nil
 }
 

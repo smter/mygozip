@@ -87,6 +87,36 @@ type UpdateComment struct {
 	Comment string `json:"comment"`
 }
 
+// UpdatePasswordMode is the whole-archive password/encryption policy of one
+// update. The empty value is read as keep for plans written before the policy
+// existed. Passwords themselves are never part of any request or spec: the
+// engine asks through role-typed prompts only.
+type UpdatePasswordMode string
+
+const (
+	UpdatePasswordKeep UpdatePasswordMode = "keep"
+	UpdatePasswordNone UpdatePasswordMode = "none"
+	UpdatePasswordSet  UpdatePasswordMode = "set"
+)
+
+// Valid reports whether m is a known password mode.
+func (m UpdatePasswordMode) Valid() bool {
+	switch m {
+	case UpdatePasswordKeep, UpdatePasswordNone, UpdatePasswordSet:
+		return true
+	}
+	return false
+}
+
+// UpdateCopy copies one old archive item (a file or link, or a directory with
+// every archived descendant) to a new safe archive path. The source item stays
+// in the archive unless it is also deleted or renamed. Copies are executed by
+// the whole-archive rebuild, not by a single updateToStage request.
+type UpdateCopy struct {
+	SourceIndex uint32 `json:"sourceIndex"`
+	Path        string `json:"path"`
+}
+
 // UpdateRequest is the caller's update intent. Inputs and explicit actions are
 // mutually exclusive, exactly like the worker's updateToStage request. It
 // never carries credentials.
@@ -95,7 +125,23 @@ type UpdateRequest struct {
 	Inputs        []UpdateInput   `json:"inputs,omitempty"`
 	DeleteIndices []uint32        `json:"deleteIndices,omitempty"`
 	Renames       []UpdateRename  `json:"renames,omitempty"`
+	Copies        []UpdateCopy    `json:"copies,omitempty"`
 	Comments      []UpdateComment `json:"comments,omitempty"`
+	// PasswordMode selects keep/none/set. Keep (and the empty legacy value)
+	// preserves the archive's existing encryption state and needs no password
+	// policy. None decrypts the whole archive; set re-encrypts it with a new
+	// password supplied only through the new-password prompt role.
+	PasswordMode UpdatePasswordMode `json:"passwordMode,omitempty"`
+	// Cipher is the requested output cipher for PasswordMode set: empty means
+	// the format default (AES-256), aes256 is explicit AES-256 and zipCrypto is
+	// the explicit weak ZIP compatibility mode. It is never valid with keep or
+	// none.
+	Cipher EncryptionMode `json:"cipher,omitempty"`
+	// EncryptHeaders selects 7z file-name (header) encryption for PasswordMode
+	// set. Nil keeps the product default (on for 7z, irrelevant for ZIP); false
+	// is the explicit opt-out. It is never valid with keep or none because those
+	// preserve the existing header state.
+	EncryptHeaders *bool `json:"encryptHeaders,omitempty"`
 }
 
 // UpdateSpec is the frozen, serializable update portion of OperationPlan. Every
@@ -105,7 +151,18 @@ type UpdateSpec struct {
 	Inputs        []UpdateInput   `json:"inputs,omitempty"`
 	DeleteIndices []uint32        `json:"deleteIndices,omitempty"`
 	Renames       []UpdateRename  `json:"renames,omitempty"`
+	Copies        []UpdateCopy    `json:"copies,omitempty"`
 	Comments      []UpdateComment `json:"comments,omitempty"`
+	// PasswordMode is the frozen password policy (empty legacy value means
+	// keep). Cipher is the resolved output cipher for set (aes256 or zipCrypto)
+	// and empty for keep/none. EncryptHeaders is the resolved 7z header choice
+	// for set. SourceHeaderEncrypted records the Plan-time fact that the old
+	// archive's header was encrypted; it is part of the plan digest and Run
+	// re-derives it from the stable old snapshot.
+	PasswordMode          UpdatePasswordMode `json:"passwordMode,omitempty"`
+	Cipher                EncryptionMode     `json:"cipher,omitempty"`
+	EncryptHeaders        bool               `json:"encryptHeaders,omitempty"`
+	SourceHeaderEncrypted bool               `json:"sourceHeaderEncrypted,omitempty"`
 	// InputBinding freezes the full approved input tree: canonical source
 	// paths, archive mapping paths, kinds, sizes, mtimes and content SHA-256.
 	// It is computed by Plan from the real filesystem and is part of the plan
@@ -149,6 +206,7 @@ func (s UpdateSpec) Clone() UpdateSpec {
 	out.Inputs = append([]UpdateInput(nil), s.Inputs...)
 	out.DeleteIndices = append([]uint32(nil), s.DeleteIndices...)
 	out.Renames = append([]UpdateRename(nil), s.Renames...)
+	out.Copies = append([]UpdateCopy(nil), s.Copies...)
 	out.Comments = append([]UpdateComment(nil), s.Comments...)
 	if s.InputBinding != nil {
 		binding := *s.InputBinding
@@ -164,7 +222,12 @@ func (r UpdateRequest) Clone() UpdateRequest {
 	out.Inputs = append([]UpdateInput(nil), r.Inputs...)
 	out.DeleteIndices = append([]uint32(nil), r.DeleteIndices...)
 	out.Renames = append([]UpdateRename(nil), r.Renames...)
+	out.Copies = append([]UpdateCopy(nil), r.Copies...)
 	out.Comments = append([]UpdateComment(nil), r.Comments...)
+	if r.EncryptHeaders != nil {
+		v := *r.EncryptHeaders
+		out.EncryptHeaders = &v
+	}
 	return out
 }
 
@@ -192,8 +255,15 @@ type UpdateOldEntry struct {
 	TimeType      string
 	HasPosixMode  bool
 	PosixMode     uint32
-	CommentState  string
-	Comment       string
+	// HasAttrib/Attrib carry the raw kpidAttrib when the worker advertises the
+	// itemAttrib feature (requested through itemMetadata includeAttrib). 7z
+	// stores Unix st_mode in the high 16 bits with the 0x8000 flag; the host
+	// derives HasPosixMode/PosixMode from it for 7z and never invents a mode
+	// when the raw attribute is unknown.
+	HasAttrib    bool
+	Attrib       uint32
+	CommentState string
+	Comment      string
 	// Archive-level file time type repeated on every entry so the pure
 	// resolver needs no hidden side channel. All entries must agree.
 	HasFileTimeType bool
@@ -259,6 +329,8 @@ type UpdateExpectedEntry struct {
 	TimeType        string
 	HasPosixMode    bool
 	PosixMode       uint32
+	HasAttrib       bool
+	Attrib          uint32
 }
 
 // UpdateResolved is the pure action-set result. Expected is keyed by final
@@ -269,6 +341,7 @@ type UpdateResolved struct {
 	RetainedOld  []uint32
 	WireDelete   []uint32
 	WireRenames  []UpdateRename
+	WireCopies   []UpdateCopy
 	WireComments []UpdateComment
 	FinalPaths   []string
 }
@@ -387,13 +460,81 @@ func updateValidComment(comment string) error {
 	return nil
 }
 
-func validateUpdateActions(mode UpdateMode, inputs []UpdateInput, deleteIndices []uint32, renames []UpdateRename, comments []UpdateComment) error {
+// validateUpdatePasswordRequest checks the caller's password/encryption policy.
+// It never sees a password: only the mode, the requested output cipher and the
+// 7z header choice are policy fields.
+func validateUpdatePasswordRequest(mode UpdatePasswordMode, cipher EncryptionMode, headers *bool) error {
+	if mode == "" {
+		mode = UpdatePasswordKeep
+	}
+	if !mode.Valid() {
+		return fmt.Errorf("%w: unknown update password mode %q", ErrInvalid, mode)
+	}
+	switch mode {
+	case UpdatePasswordKeep, UpdatePasswordNone:
+		if cipher != "" {
+			return fmt.Errorf("%w: a cipher applies only to password mode set", ErrInvalid)
+		}
+		if headers != nil {
+			return fmt.Errorf("%w: header encryption applies only to password mode set", ErrInvalid)
+		}
+	case UpdatePasswordSet:
+		if cipher != "" && cipher != EncryptionAES256 && cipher != EncryptionZipCrypto {
+			return fmt.Errorf("%w: the update cipher must be aes256 or zipCrypto", ErrInvalid)
+		}
+	}
+	return nil
+}
+
+// validateUpdatePasswordSpec checks the frozen, resolved password policy. A set
+// plan always carries its concrete cipher and header choice; keep/none carry
+// neither.
+func validateUpdatePasswordSpec(mode UpdatePasswordMode, cipher EncryptionMode, headers bool) error {
+	if mode == "" {
+		mode = UpdatePasswordKeep
+	}
+	if !mode.Valid() {
+		return fmt.Errorf("%w: unknown update password mode %q", ErrInvalid, mode)
+	}
+	switch mode {
+	case UpdatePasswordKeep, UpdatePasswordNone:
+		if cipher != "" {
+			return fmt.Errorf("%w: a cipher applies only to password mode set", ErrInvalid)
+		}
+		if headers {
+			return fmt.Errorf("%w: header encryption applies only to password mode set", ErrInvalid)
+		}
+	case UpdatePasswordSet:
+		if cipher != EncryptionAES256 && cipher != EncryptionZipCrypto {
+			return fmt.Errorf("%w: a set update plan needs its resolved cipher", ErrInvalid)
+		}
+		if headers && cipher != EncryptionAES256 {
+			return fmt.Errorf("%w: header encryption requires aes256", ErrInvalid)
+		}
+	}
+	return nil
+}
+
+func updateHasActions(inputs []UpdateInput, deleteIndices []uint32, renames []UpdateRename, copies []UpdateCopy, comments []UpdateComment) bool {
+	return len(inputs) > 0 || len(deleteIndices) > 0 || len(renames) > 0 || len(copies) > 0 || len(comments) > 0
+}
+
+func validateUpdateActions(mode UpdateMode, inputs []UpdateInput, deleteIndices []uint32, renames []UpdateRename, copies []UpdateCopy, comments []UpdateComment) error {
+	return validateUpdateActionsMode(mode, inputs, deleteIndices, renames, copies, comments, false)
+}
+
+// validateUpdateActionsMode checks the action shape. allowMixed accepts inputs
+// together with explicit actions for the chained host update (each worker step
+// still carries either inputs or explicit actions); single-step resolvers keep
+// the strict rule.
+func validateUpdateActionsMode(mode UpdateMode, inputs []UpdateInput, deleteIndices []uint32, renames []UpdateRename, copies []UpdateCopy, comments []UpdateComment, allowMixed bool) error {
 	if len(inputs) > 0 {
 		if !mode.Valid() {
 			return fmt.Errorf("%w: update mode is required for inputs", ErrInvalid)
 		}
-		if len(deleteIndices) > 0 || len(renames) > 0 || len(comments) > 0 {
-			return fmt.Errorf("%w: inputs cannot be mixed with delete, rename or comment", ErrInvalid)
+		explicit := len(deleteIndices) > 0 || len(renames) > 0 || len(copies) > 0 || len(comments) > 0
+		if !allowMixed && explicit {
+			return fmt.Errorf("%w: inputs cannot be mixed with delete, rename, copy or comment", ErrInvalid)
 		}
 		seenPaths := make(map[string]struct{}, len(inputs))
 		for _, in := range inputs {
@@ -412,13 +553,15 @@ func validateUpdateActions(mode UpdateMode, inputs []UpdateInput, deleteIndices 
 			}
 			seenPaths[in.Path] = struct{}{}
 		}
-		return nil
+		if !explicit {
+			return nil
+		}
 	}
-	if mode != "" {
+	if len(inputs) == 0 && mode != "" {
 		return fmt.Errorf("%w: update mode requires inputs", ErrInvalid)
 	}
-	if len(deleteIndices) == 0 && len(renames) == 0 && len(comments) == 0 {
-		return fmt.Errorf("%w: an update needs inputs or an explicit delete, rename or comment", ErrInvalid)
+	if len(deleteIndices) == 0 && len(renames) == 0 && len(copies) == 0 && len(comments) == 0 {
+		return fmt.Errorf("%w: an update needs inputs or an explicit delete, rename, copy or comment", ErrInvalid)
 	}
 	deleted := make(map[uint32]struct{}, len(deleteIndices))
 	for _, idx := range deleteIndices {
@@ -440,6 +583,17 @@ func validateUpdateActions(mode UpdateMode, inputs []UpdateInput, deleteIndices 
 		}
 		renamed[rn.Index] = struct{}{}
 	}
+	copyTargets := make(map[string]struct{}, len(copies))
+	for _, cp := range copies {
+		if err := ValidateUpdatePath(cp.Path); err != nil {
+			return err
+		}
+		key := updateNeutralPath(cp.Path)
+		if _, dup := copyTargets[key]; dup {
+			return fmt.Errorf("%w: duplicate copy target path", ErrInvalid)
+		}
+		copyTargets[key] = struct{}{}
+	}
 	commented := make(map[uint32]struct{}, len(comments))
 	for _, cm := range comments {
 		if _, bad := deleted[cm.Index]; bad {
@@ -459,7 +613,19 @@ func validateUpdateActions(mode UpdateMode, inputs []UpdateInput, deleteIndices 
 // Validate checks the update request's pure invariants. It does not consult
 // the filesystem.
 func (r UpdateRequest) Validate() error {
-	return validateUpdateActions(r.Mode, r.Inputs, r.DeleteIndices, r.Renames, r.Comments)
+	if err := validateUpdatePasswordRequest(r.PasswordMode, r.Cipher, r.EncryptHeaders); err != nil {
+		return err
+	}
+	if !updateHasActions(r.Inputs, r.DeleteIndices, r.Renames, r.Copies, r.Comments) {
+		if r.PasswordMode == UpdatePasswordNone || r.PasswordMode == UpdatePasswordSet {
+			if r.Mode != "" {
+				return fmt.Errorf("%w: update mode requires inputs", ErrInvalid)
+			}
+			return nil
+		}
+		return fmt.Errorf("%w: an update needs inputs, an explicit delete, rename, copy or comment, or a password change", ErrInvalid)
+	}
+	return validateUpdateActionsMode(r.Mode, r.Inputs, r.DeleteIndices, r.Renames, r.Copies, r.Comments, true)
 }
 
 func validLowerHex64(s string) bool {
@@ -670,7 +836,17 @@ func validateUpdateInputBinding(b *UpdateInputBinding, inputs []UpdateInput) err
 // identities are opaque pinned strings validated for basic shape here; the
 // enginehost Plan computes and verifies them.
 func (s UpdateSpec) Validate() error {
-	if err := validateUpdateActions(s.Mode, s.Inputs, s.DeleteIndices, s.Renames, s.Comments); err != nil {
+	if err := validateUpdatePasswordSpec(s.PasswordMode, s.Cipher, s.EncryptHeaders); err != nil {
+		return err
+	}
+	if !updateHasActions(s.Inputs, s.DeleteIndices, s.Renames, s.Copies, s.Comments) {
+		if s.PasswordMode != UpdatePasswordNone && s.PasswordMode != UpdatePasswordSet {
+			return fmt.Errorf("%w: an update needs inputs, an explicit delete, rename, copy or comment, or a password change", ErrInvalid)
+		}
+		if s.Mode != "" {
+			return fmt.Errorf("%w: update mode requires inputs", ErrInvalid)
+		}
+	} else if err := validateUpdateActionsMode(s.Mode, s.Inputs, s.DeleteIndices, s.Renames, s.Copies, s.Comments, true); err != nil {
 		return err
 	}
 	if err := validateUpdateInputBinding(s.InputBinding, s.Inputs); err != nil {
@@ -1018,7 +1194,10 @@ func updateModeAction(mode UpdateMode, state updatePairState) updateAction {
 // the filesystem. It mirrors the SDK pair-state table and delete/rename
 // cascades. Inputs and explicit actions are mutually exclusive.
 func ResolveUpdate(old []UpdateOldEntry, inputs []UpdateInputEntry, spec UpdateSpec) (UpdateResolved, error) {
-	if err := validateUpdateActions(spec.Mode, spec.Inputs, spec.DeleteIndices, spec.Renames, spec.Comments); err != nil {
+	if len(spec.Copies) > 0 {
+		return UpdateResolved{}, fmt.Errorf("%w: copies are executed by the whole-archive rebuild, not by a single update step", ErrUnsupported)
+	}
+	if err := validateUpdateActions(spec.Mode, spec.Inputs, spec.DeleteIndices, spec.Renames, nil, spec.Comments); err != nil {
 		return UpdateResolved{}, err
 	}
 	if err := validateOldEntries(old); err != nil {
@@ -1215,6 +1394,7 @@ func expectedFromOld(old UpdateOldEntry, path string, idx *uint32) UpdateExpecte
 		HasMTime: old.HasMTime, MTimeFiletime: old.MTimeFiletime, MTimePrec: old.MTimePrec,
 		MTimeNs100: old.MTimeNs100, HasTimeType: old.HasTimeType, TimeType: old.TimeType,
 		HasPosixMode: old.HasPosixMode, PosixMode: old.PosixMode,
+		HasAttrib: old.HasAttrib, Attrib: old.Attrib,
 	}
 }
 
@@ -1238,7 +1418,15 @@ func retainedOldIndices(expected map[string]UpdateExpectedEntry) []uint32 {
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	return out
+	// Copies reuse one old index for several final paths; the old index is
+	// decoded once, so the retained set is unique.
+	uniq := out[:0]
+	for i, idx := range out {
+		if i == 0 || idx != out[i-1] {
+			uniq = append(uniq, idx)
+		}
+	}
+	return uniq
 }
 
 func sortedExpectedPaths(expected map[string]UpdateExpectedEntry) []string {
@@ -1476,7 +1664,10 @@ func BindUpdateOldContent(res *UpdateResolved, decoded map[uint32]UpdateDecodedE
 // same path/collision validation ResolveUpdate uses, but for inputs it only
 // sees the top-level entries the host stat'ed at Plan time.
 func ValidateUpdatePlan(old []UpdateOldEntry, topInputs []UpdateInputEntry, spec UpdateSpec) error {
-	if err := validateUpdateActions(spec.Mode, spec.Inputs, spec.DeleteIndices, spec.Renames, spec.Comments); err != nil {
+	if len(spec.Copies) > 0 {
+		return fmt.Errorf("%w: copies are executed by the whole-archive rebuild, not by a single update step", ErrUnsupported)
+	}
+	if err := validateUpdateActions(spec.Mode, spec.Inputs, spec.DeleteIndices, spec.Renames, spec.Copies, spec.Comments); err != nil {
 		return err
 	}
 	if err := validateOldEntries(old); err != nil {
@@ -1500,4 +1691,283 @@ func ValidateUpdatePlan(old []UpdateOldEntry, topInputs []UpdateInputEntry, spec
 		return err
 	}
 	return nil
+}
+
+// --- whole-archive rebuild resolution -------------------------------------
+
+// UpdateCipher names the effective cipher of one archive item as the host can
+// observe it from the inspect listing. It is used for keep-mode fidelity gates
+// and for output verification; it is never a key.
+type UpdateCipher string
+
+const (
+	UpdateCipherPlain     UpdateCipher = "plain"
+	UpdateCipher7zAES     UpdateCipher = "7zAES"
+	UpdateCipherAES128    UpdateCipher = "AES-128"
+	UpdateCipherAES192    UpdateCipher = "AES-192"
+	UpdateCipherAES256    UpdateCipher = "AES-256"
+	UpdateCipherZipCrypto UpdateCipher = "ZipCrypto"
+	UpdateCipherUnknown   UpdateCipher = "unknown"
+)
+
+// ClassifyUpdateItemCipher maps one item's inspect method and encrypted bit to
+// the cipher a rebuild must preserve (keep) or replace (none/set).
+func ClassifyUpdateItemCipher(format Format, method string, encrypted bool) UpdateCipher {
+	if !encrypted {
+		return UpdateCipherPlain
+	}
+	upper := strings.ToUpper(method)
+	switch {
+	case strings.Contains(upper, "AES-128"):
+		return UpdateCipherAES128
+	case strings.Contains(upper, "AES-192"):
+		return UpdateCipherAES192
+	case strings.Contains(upper, "AES-256"):
+		return UpdateCipherAES256
+	case strings.Contains(upper, "ZIPCRYPTO"):
+		return UpdateCipherZipCrypto
+	case format == Format7z && strings.Contains(upper, "7ZAES"):
+		return UpdateCipher7zAES
+	case format == Format7z && strings.Contains(upper, "AES"):
+		// 7z implements AES-256 only; a generic AES method name is still
+		// AES-256 for that handler.
+		return UpdateCipher7zAES
+	}
+	return UpdateCipherUnknown
+}
+
+// UpdateEncryptionProfile summarizes the old archive's encryption for Plan/Run
+// fidelity checks. It carries no key material.
+type UpdateEncryptionProfile struct {
+	HeaderEncrypted bool
+	Encrypted       bool
+	Plain           bool
+	AES128          bool
+	AES192          bool
+	AES256          bool
+	ZipCrypto       bool
+	Unknown         bool
+}
+
+// ClassifyUpdateEncryption classifies the whole old archive. For 7z, zero-length
+// plain items are an inherent representation (the handler cannot encrypt a
+// stream-less item) and do not count as mixed plain content; ZIP keeps the
+// strict rule. headerEncrypted is the Plan/Run fact that opening the archive
+// required a source password before any item was read (7z header encryption;
+// for ZIP it means an unsupported encrypted central directory).
+func ClassifyUpdateEncryption(format Format, old []UpdateOldEntry, headerEncrypted bool) UpdateEncryptionProfile {
+	p := UpdateEncryptionProfile{HeaderEncrypted: headerEncrypted}
+	for _, e := range old {
+		if e.Directory {
+			if e.Encrypted {
+				p.Encrypted, p.Unknown = true, true
+			}
+			continue
+		}
+		if e.Encrypted {
+			p.Encrypted = true
+			switch ClassifyUpdateItemCipher(format, e.Method, true) {
+			case UpdateCipherAES128:
+				p.AES128 = true
+			case UpdateCipherAES192:
+				p.AES192 = true
+			case UpdateCipherAES256, UpdateCipher7zAES:
+				p.AES256 = true
+			case UpdateCipherZipCrypto:
+				p.ZipCrypto = true
+			default:
+				p.Unknown = true
+			}
+			continue
+		}
+		if format == Format7z && e.HasSize && e.Size == 0 {
+			continue
+		}
+		p.Plain = true
+	}
+	return p
+}
+
+// KeepUnsupported reports why PasswordMode keep cannot faithfully preserve this
+// archive's per-item encryption, or nil when it can. It never silently upgrades
+// or decrypts.
+func (p UpdateEncryptionProfile) KeepUnsupported(format Format) error {
+	if p.Unknown {
+		return fmt.Errorf("%w: the archive uses an encryption cipher this rebuild can not faithfully preserve; use password mode none or set", ErrUnsupported)
+	}
+	if p.AES128 || p.AES192 {
+		return fmt.Errorf("%w: the archive uses AES-128/AES-192, which the rebuild can not preserve faithfully; use password mode none or set (AES-256)", ErrUnsupported)
+	}
+	if p.AES256 && p.ZipCrypto {
+		return fmt.Errorf("%w: the archive mixes AES and ZipCrypto items, which the rebuild can not preserve faithfully; use password mode none or set", ErrUnsupported)
+	}
+	if format == FormatZip && p.HeaderEncrypted {
+		return fmt.Errorf("%w: an encrypted ZIP central directory can not be preserved by the rebuild", ErrUnsupported)
+	}
+	if p.Encrypted && p.Plain {
+		return fmt.Errorf("%w: the archive mixes plain and encrypted items, which the rebuild can not preserve faithfully; use password mode none or set to make encryption uniform", ErrUnsupported)
+	}
+	if p.HeaderEncrypted && p.Plain {
+		return fmt.Errorf("%w: a header-encrypted archive with plain items can not be preserved faithfully by the rebuild; use password mode none or set", ErrUnsupported)
+	}
+	return nil
+}
+
+// ResolveRebuild resolves the explicit whole-archive rebuild action set: delete
+// and rename cascades, archive-internal copies (a file or link copies itself; a
+// directory copies every archived descendant, deleted or not, mirroring the
+// native rebuild plan) and final safe-path/collision checks. Old archive paths
+// are not required to be safe when they are deleted or renamed to safe paths;
+// every final path must be safe. Comments are applied by separate update steps
+// and new inputs by a separate update step, so this resolver rejects both.
+func ResolveRebuild(old []UpdateOldEntry, spec UpdateSpec) (UpdateResolved, error) {
+	if len(spec.Inputs) > 0 {
+		return UpdateResolved{}, fmt.Errorf("%w: the whole-archive rebuild takes no new inputs; add inputs with an update step", ErrUnsupported)
+	}
+	if len(spec.Comments) > 0 {
+		return UpdateResolved{}, fmt.Errorf("%w: the whole-archive rebuild does not set item comments; apply comments with update steps", ErrUnsupported)
+	}
+	if len(spec.DeleteIndices) == 0 && len(spec.Renames) == 0 && len(spec.Copies) == 0 {
+		// A pure password rebuild has no item actions; only none/set can ask
+		// for one (keep alone changes nothing and is not a rebuild).
+		if spec.PasswordMode != UpdatePasswordNone && spec.PasswordMode != UpdatePasswordSet {
+			return UpdateResolved{}, fmt.Errorf("%w: a rebuild needs delete, rename, copy or a password change", ErrInvalid)
+		}
+	} else if err := validateUpdateActions("", nil, spec.DeleteIndices, spec.Renames, spec.Copies, nil); err != nil {
+		return UpdateResolved{}, err
+	}
+	n := len(old)
+	for i, e := range old {
+		if e.Index != uint32(i) {
+			return UpdateResolved{}, fmt.Errorf("%w: old archive indices must be sequential", ErrInvalid)
+		}
+		if e.Directory && e.LinkTarget != "" {
+			return UpdateResolved{}, fmt.Errorf("%w: directory entry carries a link target", ErrInvalid)
+		}
+	}
+	deleted := make([]bool, n)
+	for _, idx := range spec.DeleteIndices {
+		if idx >= uint32(n) {
+			return UpdateResolved{}, fmt.Errorf("%w: delete index is out of range", ErrInvalid)
+		}
+		if deleted[idx] {
+			return UpdateResolved{}, fmt.Errorf("%w: duplicate delete index", ErrInvalid)
+		}
+		deleted[idx] = true
+	}
+	for i := 0; i < n; i++ {
+		if !deleted[i] || !old[i].Directory {
+			continue
+		}
+		prefix := old[i].Path + "/"
+		for j := 0; j < n; j++ {
+			if j != i && !deleted[j] && strings.HasPrefix(old[j].Path, prefix) {
+				deleted[j] = true
+			}
+		}
+	}
+	hasTarget := make([]bool, n)
+	targetNames := make([]string, n)
+	mainRename := make([]bool, n)
+	for _, rn := range spec.Renames {
+		if rn.Index >= uint32(n) {
+			return UpdateResolved{}, fmt.Errorf("%w: rename index is out of range", ErrInvalid)
+		}
+		if deleted[rn.Index] {
+			return UpdateResolved{}, fmt.Errorf("%w: a deleted archive item cannot be renamed", ErrInvalid)
+		}
+		if hasTarget[rn.Index] {
+			return UpdateResolved{}, fmt.Errorf("%w: duplicate rename index", ErrInvalid)
+		}
+		if err := ValidateUpdatePath(rn.Path); err != nil {
+			return UpdateResolved{}, err
+		}
+		targetNames[rn.Index] = rn.Path
+		hasTarget[rn.Index] = true
+		mainRename[rn.Index] = true
+	}
+	for i := 0; i < n; i++ {
+		if !mainRename[i] || !old[i].Directory {
+			continue
+		}
+		prefix := old[i].Path + "/"
+		for j := 0; j < n; j++ {
+			if j == i || deleted[j] || !strings.HasPrefix(old[j].Path, prefix) {
+				continue
+			}
+			if hasTarget[j] {
+				return UpdateResolved{}, fmt.Errorf("%w: renaming a folder and one of its children together is ambiguous", ErrUpdatePathConflict)
+			}
+			expanded := targetNames[i] + strings.TrimPrefix(old[j].Path, old[i].Path)
+			if err := ValidateUpdatePath(expanded); err != nil {
+				return UpdateResolved{}, fmt.Errorf("expanded rename target: %w", err)
+			}
+			targetNames[j] = expanded
+			hasTarget[j] = true
+		}
+	}
+	type rebuildItem struct {
+		src  uint32
+		path string
+	}
+	items := make([]rebuildItem, 0, n)
+	for i := 0; i < n; i++ {
+		if deleted[i] {
+			continue
+		}
+		final := old[i].Path
+		if hasTarget[i] {
+			final = targetNames[i]
+		}
+		if err := ValidateUpdatePath(final); err != nil {
+			return UpdateResolved{}, fmt.Errorf("%w: old archive item %q must be deleted or renamed before it can be rebuilt safely", ErrUnsupported, old[i].Path)
+		}
+		items = append(items, rebuildItem{src: uint32(i), path: final})
+	}
+	for _, cp := range spec.Copies {
+		if cp.SourceIndex >= uint32(n) {
+			return UpdateResolved{}, fmt.Errorf("%w: copy source index is out of range", ErrInvalid)
+		}
+		if err := ValidateUpdatePath(cp.Path); err != nil {
+			return UpdateResolved{}, err
+		}
+		src := old[cp.SourceIndex]
+		items = append(items, rebuildItem{src: cp.SourceIndex, path: cp.Path})
+		if !src.Directory {
+			continue
+		}
+		prefix := src.Path + "/"
+		for j := 0; j < n; j++ {
+			if j == int(cp.SourceIndex) || !strings.HasPrefix(old[j].Path, prefix) {
+				continue
+			}
+			expanded := cp.Path + old[j].Path[len(src.Path):]
+			if err := ValidateUpdatePath(expanded); err != nil {
+				return UpdateResolved{}, fmt.Errorf("expanded copy target: %w", err)
+			}
+			items = append(items, rebuildItem{src: uint32(j), path: expanded})
+		}
+	}
+	out := UpdateResolved{
+		Expected:    make(map[string]UpdateExpectedEntry, len(items)),
+		WireDelete:  append([]uint32(nil), spec.DeleteIndices...),
+		WireRenames: append([]UpdateRename(nil), spec.Renames...),
+		WireCopies:  append([]UpdateCopy(nil), spec.Copies...),
+	}
+	seen := make(map[string]string, len(items))
+	for _, it := range items {
+		key := updateNeutralPath(it.path)
+		if prev, dup := seen[key]; dup {
+			return UpdateResolved{}, fmt.Errorf("%w: rebuild would create duplicate archive paths %q and %q", ErrUpdatePathConflict, prev, it.path)
+		}
+		seen[key] = it.path
+		idx := it.src
+		out.Expected[it.path] = expectedFromOld(old[it.src], it.path, &idx)
+	}
+	if err := checkExpectedFinalCollisions(out.Expected); err != nil {
+		return UpdateResolved{}, err
+	}
+	out.RetainedOld = retainedOldIndices(out.Expected)
+	out.FinalPaths = sortedExpectedPaths(out.Expected)
+	return out, nil
 }

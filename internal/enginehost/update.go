@@ -67,6 +67,11 @@ type itemMetadataItemWire struct {
 	PosixMode     *uint32 `json:"posixMode"`
 	CommentState  *string `json:"commentState"`
 	Comment       *string `json:"comment,omitempty"`
+	// HasAttrib/Attrib are present only when the request asked for includeAttrib
+	// and the worker advertises the itemAttrib feature. Old replies never carry
+	// them and old requests never ask for them.
+	HasAttrib *bool   `json:"hasAttrib,omitempty"`
+	Attrib    *uint32 `json:"attrib,omitempty"`
 }
 
 type itemMetadataPageWire struct {
@@ -92,6 +97,8 @@ type UpdateMetadataItem struct {
 	TimeType      string
 	HasPosixMode  bool
 	PosixMode     uint32
+	HasAttrib     bool
+	Attrib        uint32
 	CommentState  string
 	Comment       string
 }
@@ -392,24 +399,29 @@ func validateUpdateReceipt(w *updateReceiptWire, in UpdateToStageInput, stageIde
 // --- itemMetadata client and bounded frame collector ----------------------
 
 type updateMetadataPages struct {
-	limits   *resourcebudget.ListingLimits
-	entries  int
-	bytes    int64
-	items    []UpdateMetadataItem
-	nextSeq  uint64
-	total    uint32
-	haveTot  bool
-	terminal bool
-	quota    *resourcebudget.BudgetError
+	limits *resourcebudget.ListingLimits
+	// includeAttrib records whether this request asked the worker for the
+	// itemAttrib fields; the reply must carry them exactly when requested.
+	includeAttrib bool
+	entries       int
+	bytes         int64
+	items         []UpdateMetadataItem
+	nextSeq       uint64
+	total         uint32
+	haveTot       bool
+	terminal      bool
+	quota         *resourcebudget.BudgetError
 }
 
 func newUpdateMetadataPages(limits *resourcebudget.ListingLimits) *updateMetadataPages {
 	return &updateMetadataPages{limits: limits}
 }
 
-func updateMetadataPageMode(limits *resourcebudget.ListingLimits) exchangeOption {
+func updateMetadataPageMode(limits *resourcebudget.ListingLimits, includeAttrib bool) exchangeOption {
 	return func(e *exchange) {
-		e.metaPages = newUpdateMetadataPages(limits)
+		p := newUpdateMetadataPages(limits)
+		p.includeAttrib = includeAttrib
+		e.metaPages = p
 	}
 }
 
@@ -436,7 +448,7 @@ func (p *updateMetadataPages) add(page *itemMetadataPageWire) error {
 		return errors.New("worker changed the metadata total between pages")
 	}
 	for i, it := range page.Items {
-		item, err := validateMetadataItemWire(it, uint32(len(p.items)))
+		item, err := validateMetadataItemWire(it, uint32(len(p.items)), p.includeAttrib)
 		if err != nil {
 			return err
 		}
@@ -467,8 +479,18 @@ func (p *updateMetadataPages) add(page *itemMetadataPageWire) error {
 	return nil
 }
 
-func validateMetadataItemWire(w itemMetadataItemWire, expectedIndex uint32) (UpdateMetadataItem, error) {
+func validateMetadataItemWire(w itemMetadataItemWire, expectedIndex uint32, includeAttrib bool) (UpdateMetadataItem, error) {
 	bad := func(msg string) (UpdateMetadataItem, error) { return UpdateMetadataItem{}, errors.New(msg) }
+	if includeAttrib {
+		if w.HasAttrib == nil || w.Attrib == nil {
+			return bad("worker metadata item is missing the requested item attributes")
+		}
+		if !*w.HasAttrib && *w.Attrib != 0 {
+			return bad("worker metadata item carries an attribute value without its presence flag")
+		}
+	} else if w.HasAttrib != nil || w.Attrib != nil {
+		return bad("worker metadata item carries item attributes that were not requested")
+	}
 	if w.Index == nil || w.Path == nil || w.HasMTime == nil || w.MTimeFiletime == nil || w.MTimePrec == nil ||
 		w.MTimeNs100 == nil || w.HasTimeType == nil || w.TimeType == nil || w.HasPosixMode == nil ||
 		w.PosixMode == nil || w.CommentState == nil {
@@ -497,6 +519,10 @@ func validateMetadataItemWire(w itemMetadataItemWire, expectedIndex uint32) (Upd
 		Index: *w.Index, Path: *w.Path, HasMTime: *w.HasMTime, MTimeFiletime: *w.MTimeFiletime,
 		MTimePrec: *w.MTimePrec, MTimeNs100: *w.MTimeNs100, HasTimeType: *w.HasTimeType, TimeType: *w.TimeType,
 		HasPosixMode: *w.HasPosixMode, PosixMode: *w.PosixMode, CommentState: *w.CommentState,
+	}
+	if includeAttrib {
+		item.HasAttrib = *w.HasAttrib
+		item.Attrib = *w.Attrib
 	}
 	if *w.CommentState == archive.MetadataCommentPresent {
 		if w.Comment == nil {
@@ -545,6 +571,18 @@ func validateMetadataSummaryWire(w *metadataSummaryWire) (archive.UpdateMetadata
 // on the negotiated feature, validates every page and the completed summary,
 // and never returns partial metadata after a failure or cancellation.
 func (c *Client) ItemMetadata(ctx context.Context, src FileSource, limits *resourcebudget.ListingLimits) (UpdateMetadata, error) {
+	return c.itemMetadataRequest(ctx, src, limits, false)
+}
+
+// ItemMetadataWithAttrib is the negotiated itemMetadata variant that asks the
+// worker for the raw kpidAttrib of every item (includeAttrib). It requires the
+// itemAttrib feature; without it no request is sent. The reply must carry
+// hasAttrib/attrib on every item, and a reply to the old request must not.
+func (c *Client) ItemMetadataWithAttrib(ctx context.Context, src FileSource, limits *resourcebudget.ListingLimits) (UpdateMetadata, error) {
+	return c.itemMetadataRequest(ctx, src, limits, true)
+}
+
+func (c *Client) itemMetadataRequest(ctx context.Context, src FileSource, limits *resourcebudget.ListingLimits, includeAttrib bool) (UpdateMetadata, error) {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	if err := c.ready("itemMetadata"); err != nil {
@@ -556,17 +594,28 @@ func (c *Client) ItemMetadata(ctx context.Context, src FileSource, limits *resou
 	if !c.itemMetadata {
 		return UpdateMetadata{}, fmtError(CodeUnsupported, "itemMetadata", src.path, "the worker does not advertise itemMetadata; no request was sent")
 	}
+	if includeAttrib && !c.itemAttrib {
+		return UpdateMetadata{}, fmtError(CodeUnsupported, "itemMetadata", src.path, "the worker does not advertise itemAttrib; no request was sent")
+	}
 	if err := src.verify(); err != nil {
 		return UpdateMetadata{}, err
 	}
 	id := c.newID()
 	res, rerr := c.roundTrip(ctx, "itemMetadata", id, true, src.path, nil, func() error {
+		if includeAttrib {
+			return c.writeJSON(struct {
+				Type          string `json:"type"`
+				ID            uint64 `json:"id"`
+				Path          string `json:"path"`
+				IncludeAttrib bool   `json:"includeAttrib"`
+			}{Type: "itemMetadata", ID: id, Path: src.path, IncludeAttrib: true})
+		}
 		return c.writeJSON(struct {
 			Type string `json:"type"`
 			ID   uint64 `json:"id"`
 			Path string `json:"path"`
 		}{Type: "itemMetadata", ID: id, Path: src.path})
-	}, updateMetadataPageMode(limits))
+	}, updateMetadataPageMode(limits, includeAttrib))
 	if rerr != nil {
 		return UpdateMetadata{}, rerr
 	}
@@ -747,6 +796,11 @@ func withUpdatePlanPrompter(ctx context.Context) (context.Context, *updatePlanPr
 type updatePlanState struct {
 	rootID         string
 	targetIdentity string
+	// advanced marks a plan that runs the chained update/rebuild path (password
+	// policy, copies, multiple comments or unsafe-path repair) instead of the
+	// single updateToStage path.
+	advanced              bool
+	sourceHeaderEncrypted bool
 }
 
 type updateFileDigest struct {
@@ -900,9 +954,18 @@ func updateOldEntriesFrom(raw rawListing, summary archive.UpdateMetadataSummary,
 			HasMTime: m.HasMTime, MTimeFiletime: m.MTimeFiletime, MTimePrec: m.MTimePrec, MTimeNs100: m.MTimeNs100,
 			HasTimeType: m.HasTimeType, TimeType: m.TimeType,
 			HasPosixMode: m.HasPosixMode, PosixMode: m.PosixMode,
+			HasAttrib: m.HasAttrib, Attrib: m.Attrib,
 			CommentState: m.CommentState, Comment: m.Comment,
 			HasFileTimeType: summary.HasFileTimeType, FileTimeType: summary.FileTimeType,
 		})
+		// 7z stores Unix st_mode in the high 16 bits of kpidAttrib with the
+		// 0x8000 flag. The worker returns the raw attribute only when the
+		// itemAttrib feature was negotiated; when the raw attribute is unknown
+		// no mode is invented.
+		if summary.Format == string(archive.Format7z) && m.HasAttrib && m.Attrib&0x8000 != 0 {
+			out[len(out)-1].HasPosixMode = true
+			out[len(out)-1].PosixMode = m.Attrib >> 16
+		}
 	}
 	return out, nil
 }
@@ -931,9 +994,6 @@ func (e *Engine) planUpdate(ctx context.Context, req archive.Request, overwrite 
 	}
 	if len(req.Update.Inputs) > updateMaxInputs || len(req.Update.DeleteIndices) > updateMaxOps || len(req.Update.Renames) > updateMaxOps || len(req.Update.Comments) > updateMaxOps {
 		return archive.OperationPlan{}, &Error{Code: CodeUnsupported, Stage: "plan", Path: req.Archive.Path, Message: "the update request contains too many items", ExitCode: -1}
-	}
-	if len(req.Update.Comments) > 1 {
-		return archive.OperationPlan{}, &Error{Code: CodeUnsupported, Stage: "plan", Path: req.Archive.Path, Message: "multiple item comments need the advanced update task; this host path supports one ZIP item comment", ExitCode: -1}
 	}
 	if !noEncryption(req.Encryption) {
 		return archive.OperationPlan{}, &Error{Code: CodeUnsupported, Stage: "plan", Path: req.Archive.Path, Message: "changing or adding archive encryption requires a whole-archive rebuild and is not available in this update path", ExitCode: -1}
@@ -1011,6 +1071,33 @@ func (e *Engine) planUpdate(ctx context.Context, req archive.Request, overwrite 
 	if fc, ok := e.writeCaps.Format(format); !ok || !fc.Write {
 		return archive.OperationPlan{}, &Error{Code: CodeUnsupported, Stage: "plan", Path: ref.Path, Message: "the detected archive format is not writable in the verified capability snapshot", ExitCode: -1}
 	}
+	meta, merr := e.client.ItemMetadata(planCtx, src, e.listingLimits())
+	if merr != nil {
+		return archive.OperationPlan{}, merr
+	}
+	if meta.Summary.Format != string(format) {
+		return archive.OperationPlan{}, verificationError("plan", ref.Path, "item metadata format does not match the archive format")
+	}
+	if alerr := validateUpdateMetadataAlignment(raw, meta); alerr != nil {
+		return archive.OperationPlan{}, alerr
+	}
+	oldEntries, oeErr := updateOldEntriesFrom(raw, meta.Summary, meta.Items)
+	if oeErr != nil {
+		return archive.OperationPlan{}, oeErr
+	}
+	encrypted := promptCounter.Calls() > 0
+	for _, item := range raw.Items {
+		if item.IsEncrypted {
+			encrypted = true
+		}
+	}
+	oldUnsafe := updateListingUnsafe(raw.Items)
+	if updateNeedsAdvanced(req.Update, oldUnsafe) {
+		return e.planAdvancedUpdate(planCtx, src, req, overwrite, ref, targetDir, targetName, root, rel, targetIdentity, rootID, raw, format, oldEntries, encrypted, format == archive.Format7z && promptCounter.Calls() > 0)
+	}
+	if len(req.Update.Comments) > 1 {
+		return archive.OperationPlan{}, &Error{Code: CodeUnsupported, Stage: "plan", Path: req.Archive.Path, Message: "multiple item comments need the advanced update task; this host path supports one ZIP item comment", ExitCode: -1}
+	}
 	guarded, gerr := guardEntries(raw.Listing.Items)
 	if gerr != nil {
 		return archive.OperationPlan{}, gerr
@@ -1026,20 +1113,6 @@ func (e *Engine) planUpdate(ctx context.Context, req archive.Request, overwrite 
 		if rootMarker || normPath != item.Path || norm.NFC.String(item.Path) != item.Path {
 			return archive.OperationPlan{}, &Error{Code: CodeUnsupported, Stage: "plan", Path: item.Path, Message: "old archive entry paths must be canonical NFC relative paths for update", ExitCode: -1}
 		}
-	}
-	meta, merr := e.client.ItemMetadata(planCtx, src, e.listingLimits())
-	if merr != nil {
-		return archive.OperationPlan{}, merr
-	}
-	if meta.Summary.Format != string(format) {
-		return archive.OperationPlan{}, verificationError("plan", ref.Path, "item metadata format does not match the archive format")
-	}
-	if alerr := validateUpdateMetadataAlignment(raw, meta); alerr != nil {
-		return archive.OperationPlan{}, alerr
-	}
-	oldEntries, oeErr := updateOldEntriesFrom(raw, meta.Summary, meta.Items)
-	if oeErr != nil {
-		return archive.OperationPlan{}, oeErr
 	}
 	spec := archive.UpdateSpec{
 		Mode: req.Update.Mode, Inputs: append([]archive.UpdateInput(nil), req.Update.Inputs...),
@@ -1075,12 +1148,6 @@ func (e *Engine) planUpdate(ctx context.Context, req archive.Request, overwrite 
 	}
 	if digest.Size <= 0 {
 		return archive.OperationPlan{}, &Error{Code: CodeCorrupt, Stage: "plan", Path: ref.Path, Message: "the archive to modify is empty", ExitCode: -1}
-	}
-	encrypted := promptCounter.Calls() > 0
-	for _, item := range raw.Items {
-		if item.IsEncrypted {
-			encrypted = true
-		}
 	}
 	spec.SourceSHA256 = digest.SHA256
 	spec.SourceSize = digest.Size
@@ -1138,11 +1205,23 @@ func (s *updateSourceSnapshot) cleanup() error {
 	if s == nil || s.cleaned || s.dir == "" {
 		return nil
 	}
-	if err := removeSnapshotDir(s.dir); err != nil {
+	if err := cleanupUpdateSnapshotDir(s.dir); err != nil {
 		return err
 	}
 	s.cleaned = true
 	return nil
+}
+
+// updateSnapshotCleanupHook is nil in production. Tests replace it to inject a
+// private snapshot cleanup failure; a failed cleanup is never treated as a
+// released snapshot and must surface as CleanupIncomplete.
+var updateSnapshotCleanupHook func(dir string) error
+
+func cleanupUpdateSnapshotDir(dir string) error {
+	if updateSnapshotCleanupHook != nil {
+		return updateSnapshotCleanupHook(dir)
+	}
+	return removeSnapshotDir(dir)
 }
 
 // redactUpdatePrivateError replaces a private snapshot path in a user-facing
@@ -1929,6 +2008,9 @@ func (e *Engine) runUpdate(ctx context.Context, plan archive.OperationPlan, opts
 	if state == nil || state.listing == nil || state.update == nil {
 		return archive.RunResult{}, &Error{Code: CodePlanStale, Stage: "run", Path: firstSourcePath(plan), Message: "plan is stale: its runtime update state is unavailable; re-plan", ExitCode: -1}
 	}
+	if state.update.advanced {
+		return e.runUpdateAdvanced(ctx, plan, opts, state)
+	}
 	emitPlanWarnings(opts, plan.Warnings)
 	if ctx.Err() != nil {
 		return canceledRunResult(plan), nil
@@ -2506,10 +2588,25 @@ func verifyUpdatedMetadata(plan archive.OperationPlan, oldRaw rawListing, oldMet
 			if !ok {
 				return verificationError("verify", item.Path, "the old archive item metadata is missing")
 			}
-			if m.HasMTime != oldItem.HasMTime || m.MTimeFiletime != oldItem.MTimeFiletime || m.MTimePrec != oldItem.MTimePrec || m.MTimeNs100 != oldItem.MTimeNs100 ||
-				m.HasTimeType != oldItem.HasTimeType || m.TimeType != oldItem.TimeType ||
-				m.HasPosixMode != oldItem.HasPosixMode || m.PosixMode != oldItem.PosixMode {
-				return verificationError("verify", item.Path, "a retained old entry changed its time or attribute metadata")
+			// The exact FILETIME value and sub-100ns part never change (no
+			// tolerance). Only a proven SDK representation normalization is
+			// allowed: a rewritten ZIP entry whose old DOS (2 s) or Unix (1 s)
+			// tag is regenerated as windows/100ns with the same value.
+			if m.HasMTime != oldItem.HasMTime || m.MTimeFiletime != oldItem.MTimeFiletime || m.MTimeNs100 != oldItem.MTimeNs100 {
+				return verificationError("verify", item.Path, fmt.Sprintf("a retained old entry changed its mtime value (old mtime=%d ns100=%d has=%v; new mtime=%d ns100=%d has=%v)", oldItem.MTimeFiletime, oldItem.MTimeNs100, oldItem.HasMTime, m.MTimeFiletime, m.MTimeNs100, m.HasMTime))
+			}
+			if m.HasTimeType != oldItem.HasTimeType || m.TimeType != oldItem.TimeType || m.MTimePrec != oldItem.MTimePrec {
+				if !updateTimeRepresentationNormalized(plan.Format, oldItem, m) {
+					return verificationError("verify", item.Path, fmt.Sprintf("a retained old entry changed its time representation (old prec=%d type=%q/%v; new prec=%d type=%q/%v; mtime=%d)", oldItem.MTimePrec, oldItem.TimeType, oldItem.HasTimeType, m.MTimePrec, m.TimeType, m.HasTimeType, m.MTimeFiletime))
+				}
+			}
+			oldPosixHas, oldPosix := updateItemPosix(plan.Format, oldItem)
+			newPosixHas, newPosix := updateItemPosix(plan.Format, m)
+			if oldPosixHas != newPosixHas || oldPosix != newPosix {
+				return verificationError("verify", item.Path, fmt.Sprintf("a retained old entry changed its POSIX mode (old %v/%o; new %v/%o)", oldPosixHas, oldPosix, newPosixHas, newPosix))
+			}
+			if !updateItemAttribMatches(plan.Format, oldItem, m) {
+				return verificationError("verify", item.Path, fmt.Sprintf("a retained old entry changed its raw attribute (old present=%v value=%#x; new present=%v value=%#x)", oldItem.HasAttrib, oldItem.Attrib, m.HasAttrib, m.Attrib))
 			}
 			if m.CommentState != exp.CommentState || (m.CommentState == archive.MetadataCommentPresent && m.Comment != exp.Comment) {
 				return verificationError("verify", item.Path, "a retained old entry comment does not match the expected comment")
@@ -2630,4 +2727,71 @@ func (e *Engine) verifyUpdatedContent(ctx context.Context, snapshotPath string, 
 		return verificationError("verify", "", fmt.Sprintf("the decoded archive tree (%d files, %d links, %d directories) does not match the expected tree (%d files, %d links, %d directories)", decoded.Files, decoded.Links, decoded.Dirs, wantFiles, wantLinks, wantDirs))
 	}
 	return nil
+}
+
+// updateTimeRepresentationNormalized reports whether a rewritten ZIP entry's
+// time metadata is the SDK's allowed representation normalization of its old
+// item: the exact FILETIME instant is identical (no tolerance), both ns100
+// parts are zero, and a DOS (2 s, prec 2) or Unix (1 s, prec 1) tag was
+// regenerated as windows/100ns (prec 23) because the entry was rewritten for a
+// comment or rename. Only the representation tag and precision move; any
+// other type, precision or a different FILETIME is not covered and stays a
+// verification failure. 7z keeps its representation and never uses this.
+func updateTimeRepresentationNormalized(format archive.Format, oldItem, newItem UpdateMetadataItem) bool {
+	if format != archive.FormatZip {
+		return false
+	}
+	if !oldItem.HasMTime || !newItem.HasMTime || oldItem.MTimeFiletime != newItem.MTimeFiletime {
+		return false
+	}
+	if oldItem.MTimeNs100 != 0 || newItem.MTimeNs100 != 0 {
+		return false
+	}
+	if !newItem.HasTimeType || newItem.TimeType != archive.UpdateTimeTypeWindows || newItem.MTimePrec != 23 {
+		return false
+	}
+	if !oldItem.HasTimeType {
+		return false
+	}
+	switch oldItem.TimeType {
+	case archive.UpdateTimeTypeDOS:
+		return oldItem.MTimePrec == 2
+	case archive.UpdateTimeTypeUnix:
+		return oldItem.MTimePrec == 1
+	}
+	return false
+}
+
+// updateItemPosix returns the item POSIX mode as the host can verify it. 7z
+// metadata has no kpidPosixAttrib; when the negotiated itemAttrib raw value
+// carries the 0x8000 Unix-mode flag, st_mode is the high 16 bits. When the raw
+// attribute is unknown (worker without itemAttrib, or the property is missing)
+// no mode is invented and the metadata own HasPosixMode (false for 7z) stays.
+func updateItemPosix(format archive.Format, it UpdateMetadataItem) (bool, uint32) {
+	if format == archive.Format7z && it.HasAttrib {
+		if it.Attrib&0x8000 != 0 {
+			return true, it.Attrib >> 16
+		}
+		return it.HasPosixMode, it.PosixMode
+	}
+	return it.HasPosixMode, it.PosixMode
+}
+
+// updateItemAttribMatches reports whether the produced 7z item raw kpidAttrib
+// is exactly the old item raw attribute: presence must agree and, when both
+// are present, the uint32 value must be identical. When neither side carries
+// the raw attribute (worker without itemAttrib or property missing) this
+// returns true but proves nothing about attributes; callers must not claim
+// attribute verification in that case.
+func updateItemAttribMatches(format archive.Format, oldItem, newItem UpdateMetadataItem) bool {
+	if format != archive.Format7z {
+		return true
+	}
+	if oldItem.HasAttrib != newItem.HasAttrib {
+		return false
+	}
+	if oldItem.HasAttrib && oldItem.Attrib != newItem.Attrib {
+		return false
+	}
+	return true
 }

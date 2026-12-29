@@ -38,6 +38,11 @@ var (
 	ErrCredentialDestroyed = errors.New("taskservice: batch credential was destroyed")
 	// ErrBatchCredentialConflict reports two different credentials for one batch.
 	ErrBatchCredentialConflict = errors.New("taskservice: the batch already has a different credential")
+	// ErrCredentialRoleMismatch reports a credential asked to answer a prompt
+	// of the other role (source vs new archive). A source credential never
+	// answers a newPassword prompt and a new credential never answers an old
+	// archive prompt; the caller falls back to an interactive prompt.
+	ErrCredentialRoleMismatch = errors.New("taskservice: the batch credential role does not match the password prompt")
 )
 
 // JobIntent is one confirmed job: the command that produced it, its confirmed
@@ -55,7 +60,15 @@ type SubmitOptions struct {
 	// Credential explicitly enables password reuse inside this task's batch.
 	// Nil keeps prompts interactive: the task waits for AnswerPrompt and
 	// never guesses an empty password.
+	//
+	// Credential is the source (old archive) role: it answers generic reader
+	// prompts and sourcePassword prompts only. It never answers a newPassword
+	// prompt of a password-set rebuild.
 	Credential *BatchCredential
+	// NewCredential is the new-archive role for a password-set update rebuild.
+	// It answers only newPassword prompts and never the old archive password.
+	// Both roles live only until the batch ends and are destroyed separately.
+	NewCredential *BatchCredential
 }
 
 // Phase names what a task is doing. It is derived from the task state, so it
@@ -220,6 +233,18 @@ type TaskEvent struct {
 	Cleared    bool
 }
 
+// CredentialRole names which archive one batch credential may answer for. The
+// source role answers the old archive password (generic reader prompts and
+// sourcePassword); the new role answers only the newPassword prompt of a
+// password-set rebuild. The empty role on a zero value reads as source for
+// callers that predate the split.
+type CredentialRole string
+
+const (
+	CredentialRoleSource CredentialRole = "source"
+	CredentialRoleNew    CredentialRole = "new"
+)
+
 // BatchCredential is an explicit, memory-only password source for one batch.
 // The UI creates it only when the user opts into reusing a password inside the
 // current batch. It has no JSON or String form and is never stored in a task
@@ -232,7 +257,8 @@ type TaskEvent struct {
 // credential, its value copies or any containing value cannot reach the bytes.
 // Destroy wipes the shared backing bytes, and every copy shares that wipe.
 type BatchCredential struct {
-	box *credentialBox
+	box  *credentialBox
+	role CredentialRole
 }
 
 // credentialBox keeps the batch password in closure state. withPassword exposes
@@ -245,12 +271,30 @@ type credentialBox struct {
 	isDestroyed  func() bool
 }
 
-// NewBatchCredential copies password into a transient batch credential.
+// NewBatchCredential copies password into a transient source-role batch
+// credential. It is the historical constructor: the credential answers the
+// old/source archive password and refuses newPassword prompts.
 func NewBatchCredential(password []byte) *BatchCredential {
+	return NewSourceBatchCredential(password)
+}
+
+// NewSourceBatchCredential copies password into a transient source-role batch
+// credential for the old archive.
+func NewSourceBatchCredential(password []byte) *BatchCredential {
+	return newBatchCredential(password, CredentialRoleSource)
+}
+
+// NewNewBatchCredential copies password into a transient new-role batch
+// credential for the archive produced by a password-set update rebuild.
+func NewNewBatchCredential(password []byte) *BatchCredential {
+	return newBatchCredential(password, CredentialRoleNew)
+}
+
+func newBatchCredential(password []byte, role CredentialRole) *BatchCredential {
 	mu := &sync.Mutex{}
 	shared := append([]byte(nil), password...)
 	destroyed := false
-	return &BatchCredential{box: &credentialBox{
+	return &BatchCredential{role: role, box: &credentialBox{
 		withPassword: func(yield func([]byte)) bool {
 			mu.Lock()
 			defer mu.Unlock()
@@ -277,6 +321,31 @@ func NewBatchCredential(password []byte) *BatchCredential {
 	}}
 }
 
+// Role reports the credential's role. A zero-value or nil credential reports
+// the source role (and still answers nothing because it is destroyed).
+func (c *BatchCredential) Role() CredentialRole {
+	if c == nil || c.role == "" {
+		return CredentialRoleSource
+	}
+	return c.role
+}
+
+// credentialAnswersKind reports whether a credential of role may answer one
+// engine prompt kind. Generic reader prompts and sourcePassword belong to the
+// old archive; newPassword belongs only to the new archive.
+func credentialAnswersKind(role CredentialRole, kind string) bool {
+	switch role {
+	case CredentialRoleSource:
+		switch kind {
+		case "", "password", "sourcePassword":
+			return true
+		}
+	case CredentialRoleNew:
+		return kind == "newPassword"
+	}
+	return false
+}
+
 // Destroy wipes the shared password bytes and makes the credential unusable.
 // It is safe to call more than once, on a nil or zero-value credential, and
 // from any goroutine.
@@ -300,9 +369,12 @@ func (c *BatchCredential) IsDestroyed() bool {
 // implements enginehost.Prompter, so planning and running can use the same
 // explicit source without exposing the password bytes. The copy is taken while
 // the lock is held, so a concurrent Destroy never tears or observes it.
-func (c *BatchCredential) Password(_ context.Context, _ enginehost.Prompt) (enginehost.Secret, error) {
+func (c *BatchCredential) Password(_ context.Context, prompt enginehost.Prompt) (enginehost.Secret, error) {
 	if c == nil || c.box == nil {
 		return enginehost.Secret{}, ErrCredentialDestroyed
+	}
+	if !credentialAnswersKind(c.Role(), prompt.Kind) {
+		return enginehost.Secret{}, ErrCredentialRoleMismatch
 	}
 	var secret enginehost.Secret
 	if !c.box.withPassword(func(password []byte) {

@@ -320,7 +320,14 @@ type Client struct {
 	// Old workers that do not advertise them are never sent those requests.
 	updateToStage bool
 	itemMetadata  bool
-	nextSeq       uint64
+	// rawEntryDecode and rebuildToStage come from the verified protocolFeatures.
+	// Old workers that do not advertise them are never sent those requests.
+	rawEntryDecode bool
+	rebuildToStage bool
+	// itemAttrib comes from the verified protocolFeatures and gates the
+	// includeAttrib itemMetadata request and the raw kpidAttrib reply fields.
+	itemAttrib bool
+	nextSeq    uint64
 
 	closeOnce   sync.Once
 	closed      atomic.Bool
@@ -800,12 +807,20 @@ func (c *Client) route(fr *inboundFrame) {
 			c.protocolFailure(ex.kind, ex.path, "worker sent item metadata on a non-metadata request")
 			return
 		}
+		if fr.done.RebuildReceipt != nil && ex.kind != "rebuildToStage" {
+			c.protocolFailure(ex.kind, ex.path, "worker sent a rebuild receipt on a non-rebuild request")
+			return
+		}
 		if ex.kind == "updateToStage" && ((status == RawOK) != (fr.done.UpdateReceipt != nil)) {
 			c.protocolFailure(ex.kind, ex.path, "worker update receipt is inconsistent with the done status")
 			return
 		}
 		if ex.kind == "itemMetadata" && ((status == RawOK) != (fr.done.Metadata != nil)) {
 			c.protocolFailure(ex.kind, ex.path, "worker metadata summary is inconsistent with the done status")
+			return
+		}
+		if ex.kind == "rebuildToStage" && ((status == RawOK) != (fr.done.RebuildReceipt != nil)) {
+			c.protocolFailure(ex.kind, ex.path, "worker rebuild receipt is inconsistent with the done status")
 			return
 		}
 		ex.finish(&terminal{kind: termDone, done: fr.done})
@@ -822,7 +837,7 @@ func (c *Client) route(fr *inboundFrame) {
 		}
 		kind := *fr.prompt.Kind
 		allowed := false
-		if ex.kind == "updateToStage" {
+		if ex.kind == "updateToStage" || ex.kind == "rawEntryDecode" || ex.kind == "rebuildToStage" {
 			allowed = kind == updateSourcePasswordPrompt || kind == updateNewPasswordPrompt
 		} else {
 			allowed = kind == "password"
@@ -1674,6 +1689,9 @@ func (c *Client) validateHandshake(ack *helloAckWire) (EngineManifest, *Error) {
 	c.stageLimits = supportsStageLimitsFeature(m.ProtocolFeatures)
 	c.updateToStage = supportsUpdateToStageFeature(m.ProtocolFeatures)
 	c.itemMetadata = supportsItemMetadataFeature(m.ProtocolFeatures)
+	c.rawEntryDecode = supportsProtocolFeature(m.ProtocolFeatures, rawEntryDecodeFeature)
+	c.rebuildToStage = supportsProtocolFeature(m.ProtocolFeatures, rebuildToStageFeature)
+	c.itemAttrib = supportsProtocolFeature(m.ProtocolFeatures, itemAttribFeature)
 	return EngineManifest{
 		Protocol:   *ack.Protocol,
 		ABIVersion: *ack.ABIVersion,

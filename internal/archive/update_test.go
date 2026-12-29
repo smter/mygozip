@@ -3,6 +3,7 @@ package archive
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"strings"
 	"testing"
@@ -101,6 +102,14 @@ func TestUpdateModeAndValidateRequest(t *testing.T) {
 }
 
 func TestUpdateSpecValidateAndClone(t *testing.T) {
+	shaB := strings.Repeat("b", 64)
+	binding, berr := UpdateInputBindingFromEntries([]UpdateInputEntry{{
+		Path: "a.txt", Source: "/abs/a.txt", Size: 3, MTimeNano: 11, CRC32: 0x12345678, SHA256: shaB,
+		Identity: testUpdateIdentity(2), ParentIdentity: testUpdateIdentity(1),
+	}})
+	if berr != nil {
+		t.Fatalf("build binding: %v", berr)
+	}
 	base := UpdateSpec{
 		Mode:          UpdateAddAndReplace,
 		Inputs:        []UpdateInput{{Source: "/abs/a.txt", Path: "a.txt"}},
@@ -116,6 +125,7 @@ func TestUpdateSpecValidateAndClone(t *testing.T) {
 	// valid input spec and a valid explicit spec.
 	inputSpec := base
 	inputSpec.DeleteIndices, inputSpec.Renames, inputSpec.Comments = nil, nil, nil
+	inputSpec.InputBinding = &binding
 	if err := inputSpec.Validate(); err != nil {
 		t.Fatalf("valid input spec rejected: %v", err)
 	}
@@ -133,12 +143,34 @@ func TestUpdateSpecValidateAndClone(t *testing.T) {
 		"newline root id":     func(s *UpdateSpec) { s.TargetRootIdentity = "v1:x\ny" },
 		"bad mode":            func(s *UpdateSpec) { s.Mode = "bogus" },
 		"no mode with inputs": func(s *UpdateSpec) { s.Mode = "" },
+		"missing binding":     func(s *UpdateSpec) { s.InputBinding = nil },
+		"binding digest tampered": func(s *UpdateSpec) {
+			s.InputBinding.SHA256 = strings.Repeat("c", 64)
+		},
+		"binding entry tampered": func(s *UpdateSpec) {
+			s.InputBinding.Entries[0].SHA256 = strings.Repeat("c", 64)
+		},
+		"binding top-level source differs": func(s *UpdateSpec) {
+			s.InputBinding.Entries[0].Source = "/abs/other.txt"
+		},
+		"binding directory with content": func(s *UpdateSpec) {
+			s.InputBinding.Entries[0].Directory = true
+		},
+		"binding identity tampered": func(s *UpdateSpec) {
+			s.InputBinding.Entries[0].Identity = "v1:0000000000000001:00000000000000000000000000000009"
+		},
 	} {
-		cp := inputSpec
+		cp := inputSpec.Clone()
 		mutate(&cp)
 		if err := cp.Validate(); err == nil {
 			t.Fatalf("%s: invalid spec accepted", name)
 		}
+	}
+	// A spec without inputs must not carry a binding.
+	noInputs := explicit
+	noInputs.InputBinding = &binding
+	if err := noInputs.Validate(); err == nil {
+		t.Fatal("explicit spec with an input binding accepted")
 	}
 
 	clone := base.Clone()
@@ -149,6 +181,17 @@ func TestUpdateSpecValidateAndClone(t *testing.T) {
 	if base.Inputs[0].Path != "a.txt" || base.DeleteIndices[0] != 1 ||
 		base.Renames[0].Path != "new.txt" || base.Comments[0].Comment != "note" {
 		t.Fatalf("Clone aliased mutable slices: %+v", base)
+	}
+	bclone := inputSpec.Clone()
+	if bclone.InputBinding == nil || bclone.InputBinding == inputSpec.InputBinding {
+		t.Fatalf("Clone did not copy the input binding pointer")
+	}
+	bclone.InputBinding.Entries[0].SHA256 = strings.Repeat("d", 64)
+	bclone.InputBinding.Entries[0].Path = "changed.txt"
+	bclone.InputBinding.SHA256 = strings.Repeat("d", 64)
+	if inputSpec.InputBinding.Entries[0].SHA256 != shaB || inputSpec.InputBinding.Entries[0].Path != "a.txt" ||
+		inputSpec.InputBinding.SHA256 != binding.SHA256 {
+		t.Fatalf("Clone aliased input binding entries: %+v", inputSpec.InputBinding)
 	}
 	req := UpdateRequest{Mode: base.Mode, Inputs: base.Inputs, DeleteIndices: base.DeleteIndices,
 		Renames: base.Renames, Comments: base.Comments}
@@ -698,5 +741,192 @@ func TestValidateUpdatePlanStructural(t *testing.T) {
 	}
 	if err := ValidateUpdatePlan(old, top, UpdateSpec{Renames: []UpdateRename{{Index: 0, Path: "dir"}}}); err == nil {
 		t.Fatal("rename conflict accepted at plan time")
+	}
+}
+
+func testUpdateIdentity(n int) string {
+	return fmt.Sprintf("v1:%016x:%032x", 1, n)
+}
+
+func testBindingEntries(t *testing.T) []UpdateInputEntry {
+	t.Helper()
+	emptySHA := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	return []UpdateInputEntry{
+		{Path: "dir/sub/a.txt", Source: "/abs/dir/sub/a.txt", Size: 3, MTimeNano: 30, CRC32: 7, SHA256: strings.Repeat("d", 64), Identity: testUpdateIdentity(6), ParentIdentity: testUpdateIdentity(5)},
+		{Path: "dir", Source: "/abs/dir", Directory: true, MTimeNano: 10, Identity: testUpdateIdentity(3), ParentIdentity: testUpdateIdentity(1)},
+		{Path: "dir/empty", Source: "/abs/dir/empty", Size: 0, MTimeNano: 20, CRC32: 0, SHA256: emptySHA, Identity: testUpdateIdentity(4), ParentIdentity: testUpdateIdentity(3)},
+		{Path: "dir/sub", Source: "/abs/dir/sub", Directory: true, MTimeNano: 25, Identity: testUpdateIdentity(5), ParentIdentity: testUpdateIdentity(3)},
+	}
+}
+
+func TestUpdateInputBindingCanonicalAndVerify(t *testing.T) {
+	entries := testBindingEntries(t)
+	binding, err := UpdateInputBindingFromEntries(entries)
+	if err != nil {
+		t.Fatalf("build binding: %v", err)
+	}
+	if len(binding.Entries) != 4 {
+		t.Fatalf("binding entries = %d, want 4", len(binding.Entries))
+	}
+	wantOrder := []string{"dir", "dir/empty", "dir/sub", "dir/sub/a.txt"}
+	for i, want := range wantOrder {
+		if binding.Entries[i].Path != want {
+			t.Fatalf("binding entry %d path = %q, want %q", i, binding.Entries[i].Path, want)
+		}
+	}
+	if !validLowerHex64(binding.SHA256) {
+		t.Fatalf("binding digest is not 64 lowercase hex: %q", binding.SHA256)
+	}
+	if updateInputBindingDigest(binding.Entries) != binding.SHA256 {
+		t.Fatal("binding digest is not reproducible")
+	}
+	empty := binding.Entries[1]
+	if empty.SHA256 != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" || empty.Size != 0 || empty.Directory {
+		t.Fatalf("empty file entry = %+v", empty)
+	}
+	dirEntry := binding.Entries[0]
+	if !dirEntry.Directory || dirEntry.SHA256 != "" || dirEntry.Size != 0 {
+		t.Fatalf("empty directory entry = %+v", dirEntry)
+	}
+	if err := CheckUpdateInputBinding(&binding, entries); err != nil {
+		t.Fatalf("unchanged entries rejected: %v", err)
+	}
+	// Reordered input entries still produce the same canonical binding.
+	reordered := []UpdateInputEntry{entries[1], entries[3], entries[0], entries[2]}
+	if err := CheckUpdateInputBinding(&binding, reordered); err != nil {
+		t.Fatalf("reordered entries rejected: %v", err)
+	}
+	mutate := func(name string, fn func([]UpdateInputEntry) []UpdateInputEntry) {
+		t.Run(name, func(t *testing.T) {
+			cp := append([]UpdateInputEntry(nil), entries...)
+			cp = fn(cp)
+			err := CheckUpdateInputBinding(&binding, cp)
+			if !errors.Is(err, ErrUpdateInputChanged) {
+				t.Fatalf("mutation %s error = %v, want ErrUpdateInputChanged", name, err)
+			}
+		})
+	}
+	mutate("content changed", func(e []UpdateInputEntry) []UpdateInputEntry {
+		e[0].SHA256 = strings.Repeat("e", 64)
+		return e
+	})
+	mutate("size changed", func(e []UpdateInputEntry) []UpdateInputEntry {
+		e[0].Size = 4
+		return e
+	})
+	mutate("mtime changed", func(e []UpdateInputEntry) []UpdateInputEntry {
+		e[0].MTimeNano = 31
+		return e
+	})
+	mutate("member removed", func(e []UpdateInputEntry) []UpdateInputEntry {
+		return append(e[:2], e[3:]...)
+	})
+	mutate("member added", func(e []UpdateInputEntry) []UpdateInputEntry {
+		return append(e, UpdateInputEntry{Path: "dir/new", Source: "/abs/dir/new", Size: 1, SHA256: strings.Repeat("f", 64), Identity: testUpdateIdentity(7), ParentIdentity: testUpdateIdentity(3)})
+	})
+	mutate("identity changed", func(e []UpdateInputEntry) []UpdateInputEntry {
+		e[3].Identity = testUpdateIdentity(8)
+		return e
+	})
+	mutate("parent identity changed", func(e []UpdateInputEntry) []UpdateInputEntry {
+		e[3].ParentIdentity = testUpdateIdentity(9)
+		return e
+	})
+	mutate("directory became file", func(e []UpdateInputEntry) []UpdateInputEntry {
+		e[2].Directory = false
+		e[2].Size = 1
+		e[2].SHA256 = strings.Repeat("a", 64)
+		return e
+	})
+	if err := CheckUpdateInputBinding(nil, entries); err == nil {
+		t.Fatal("nil binding accepted")
+	}
+	if _, err := UpdateInputBindingFromEntries([]UpdateInputEntry{{Path: "a", Source: "/abs/a", Size: 0, SHA256: strings.Repeat("a", 64)}}); err == nil {
+		t.Fatal("entry without identity accepted")
+	}
+	if _, err := UpdateInputBindingFromEntries([]UpdateInputEntry{{Path: "dir", Source: "/abs/dir", Directory: true, Identity: testUpdateIdentity(3)}}); err == nil {
+		t.Fatal("entry without parent identity accepted")
+	}
+}
+
+func TestUpdateInputBindingMappingValidation(t *testing.T) {
+	emptySHA := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	file := func(path, source string, id, parent int) UpdateInputEntry {
+		return UpdateInputEntry{Path: path, Source: source, Size: 0, SHA256: emptySHA, Identity: testUpdateIdentity(id), ParentIdentity: testUpdateIdentity(parent)}
+	}
+	dir := func(path, source string, id, parent int) UpdateInputEntry {
+		return UpdateInputEntry{Path: path, Source: source, Directory: true, Identity: testUpdateIdentity(id), ParentIdentity: testUpdateIdentity(parent)}
+	}
+	specFor := func(inputs ...UpdateInput) UpdateSpec {
+		return UpdateSpec{
+			Mode: UpdateAddAndReplace, Inputs: inputs,
+			SourceSHA256: strings.Repeat("a", 64), SourceSize: 10,
+			TargetIdentity: testUpdateIdentity(100), TargetRootIdentity: testUpdateIdentity(101),
+		}
+	}
+	build := func(entries ...UpdateInputEntry) *UpdateInputBinding {
+		b, err := UpdateInputBindingFromEntries(entries)
+		if err != nil {
+			t.Fatalf("build binding: %v", err)
+		}
+		return &b
+	}
+	topDir := UpdateInput{Source: "/abs/dir", Path: "dir"}
+	// Valid tree: top-level directory plus mapped nested members.
+	good := specFor(topDir)
+	good.InputBinding = build(
+		dir("dir", "/abs/dir", 3, 1),
+		dir("dir/sub", "/abs/dir/sub", 5, 3),
+		file("dir/sub/a.txt", "/abs/dir/sub/a.txt", 6, 5),
+	)
+	if err := good.Validate(); err != nil {
+		t.Fatalf("valid mapped binding rejected: %v", err)
+	}
+	// Top-level file input maps only that file; nested members are invalid.
+	topFile := UpdateInput{Source: "/abs/dir/a.txt", Path: "dir/a.txt"}
+	badUnderFile := specFor(topFile)
+	badUnderFile.InputBinding = build(
+		file("dir/a.txt", "/abs/dir/a.txt", 3, 1),
+		file("dir/a.txt/x", "/abs/dir/a.txt/x", 4, 3),
+	)
+	if err := badUnderFile.Validate(); err == nil {
+		t.Fatal("member under a top-level file input accepted")
+	}
+	badSource := specFor(topDir)
+	badSource.InputBinding = build(
+		dir("dir", "/abs/dir", 3, 1),
+		file("dir/a.txt", "/abs/other/a.txt", 4, 3),
+	)
+	if err := badSource.Validate(); err == nil {
+		t.Fatal("member with a foreign source root accepted")
+	}
+	badSuffix := specFor(topDir)
+	badSuffix.InputBinding = build(
+		dir("dir", "/abs/dir", 3, 1),
+		file("dir/a.txt", "/abs/dir/b.txt", 4, 3),
+	)
+	if err := badSuffix.Validate(); err == nil {
+		t.Fatal("member with a mismatched relative suffix accepted")
+	}
+	badTop := specFor(topDir)
+	badTop.InputBinding = build(
+		dir("dir", "/abs/other", 3, 1),
+	)
+	if err := badTop.Validate(); err == nil {
+		t.Fatal("top-level source mismatch accepted")
+	}
+	badExtra := specFor(topDir)
+	badExtra.InputBinding = build(
+		dir("dir", "/abs/dir", 3, 1),
+		file("other/a.txt", "/abs/other/a.txt", 4, 1),
+	)
+	if err := badExtra.Validate(); err == nil {
+		t.Fatal("member outside the top-level inputs accepted")
+	}
+	// Top-level inputs must all be pinned.
+	missingTop := specFor(topDir, UpdateInput{Source: "/abs/two", Path: "two"})
+	missingTop.InputBinding = build(dir("dir", "/abs/dir", 3, 1))
+	if err := missingTop.Validate(); err == nil {
+		t.Fatal("missing top-level binding accepted")
 	}
 }

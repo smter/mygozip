@@ -4,12 +4,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1637,6 +1640,640 @@ func TestUpdatePlanRejections(t *testing.T) {
 			t.Fatal("modify planned without GateModify")
 		} else if code, _ := ErrorCodeOf(err); code != CodeUnsupported {
 			t.Fatalf("modify without gate = %v (code %s), want Unsupported", err, code)
+		}
+	})
+}
+
+// --- frozen input content binding ------------------------------------------
+
+func updatePlanRequest(t *testing.T, e *Engine, arc, target string, upd *archive.UpdateRequest) archive.OperationPlan {
+	t.Helper()
+	ref := publishRef(t, arc)
+	plan, err := e.Plan(shortCtx(t), archive.Request{Operation: archive.OperationModify, Archive: &ref, TargetDir: target,
+		Overwrite: archive.OverwriteReplace, Update: upd})
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	return plan
+}
+
+func cloneUpdatePlan(plan archive.OperationPlan) archive.OperationPlan {
+	out := plan
+	if plan.Update != nil {
+		u := plan.Update.Clone()
+		out.Update = &u
+	}
+	return out
+}
+
+func updateBindingEntry(t *testing.T, b *archive.UpdateInputBinding, path string) archive.UpdateInputBindingEntry {
+	t.Helper()
+	if b == nil {
+		t.Fatalf("plan has no input binding")
+	}
+	for _, e := range b.Entries {
+		if e.Path == path {
+			return e
+		}
+	}
+	t.Fatalf("binding has no entry for %q: %+v", path, b.Entries)
+	return archive.UpdateInputBindingEntry{}
+}
+
+func updateBytesSHA(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestUpdateInputBindingPlanFreeze(t *testing.T) {
+	oracle7zz(t)
+	e := openUpdateEngine(t, nil)
+	future := time.Now().Add(10 * time.Second)
+	root, _, target, arc := updateFixture(t, archive.FormatZip)
+	input := updateNewInput(t, root, "c.txt", "charlie new", future)
+	req := func() *archive.UpdateRequest {
+		return &archive.UpdateRequest{Mode: archive.UpdateAddAndReplace,
+			Inputs: []archive.UpdateInput{{Source: input, Path: "c.txt"}}}
+	}
+	plan := updatePlanRequest(t, e, arc, target, req())
+	if plan.Update == nil || plan.Update.InputBinding == nil {
+		t.Fatalf("plan has no frozen input binding: %+v", plan.Update)
+	}
+	b := plan.Update.InputBinding
+	if len(b.Entries) != 1 {
+		t.Fatalf("binding entries = %+v", b.Entries)
+	}
+	entry := b.Entries[0]
+	if entry.Path != "c.txt" || entry.Source != input || entry.Directory || entry.Size != int64(len("charlie new")) {
+		t.Fatalf("binding entry = %+v", entry)
+	}
+	if entry.SHA256 != updateBytesSHA([]byte("charlie new")) {
+		t.Fatalf("binding SHA = %s, want %s", entry.SHA256, updateBytesSHA([]byte("charlie new")))
+	}
+	if !strings.HasPrefix(entry.Identity, "v1:") || !strings.HasPrefix(entry.ParentIdentity, "v1:") {
+		t.Fatalf("binding identities are missing: %+v", entry)
+	}
+	planJSON := plannerPlanJSON(t, plan)
+	for _, want := range []string{`"inputBinding"`, entry.SHA256, entry.Identity} {
+		if !strings.Contains(planJSON, want) {
+			t.Fatalf("plan JSON missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"password", "secret", "mygozip-update-old-", "mygozip-verify-"} {
+		if strings.Contains(strings.ToLower(planJSON), forbidden) {
+			t.Fatalf("plan JSON leaked %q: %s", forbidden, planJSON)
+		}
+	}
+	// Unchanged input: a second Plan has the same binding and the same PlanID.
+	again := updatePlanRequest(t, e, arc, target, req())
+	if again.PlanID != plan.PlanID || !reflect.DeepEqual(again.Update.InputBinding, b) {
+		t.Fatalf("unchanged input changed the plan: %s vs %s", plan.PlanID, again.PlanID)
+	}
+	before := updateFileSHA256(t, arc)
+	info, err := os.Stat(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Same size, same inode, restored mtime: content-only change.
+	if err := os.WriteFile(input, []byte("CHARLIE NEW"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(input, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if updateFileSHA256(t, input) == entry.SHA256 {
+		t.Fatal("fixture did not change input content")
+	}
+	changed := updatePlanRequest(t, e, arc, target, req())
+	if changed.PlanID == plan.PlanID || changed.Update.InputBinding.SHA256 == b.SHA256 {
+		t.Fatalf("content change did not change the PlanID/binding: %s", changed.PlanID)
+	}
+	if got := updateBindingEntry(t, changed.Update.InputBinding, "c.txt"); got.SHA256 != updateBytesSHA([]byte("CHARLIE NEW")) {
+		t.Fatalf("changed binding SHA = %s", got.SHA256)
+	}
+	_, rerr := e.Run(shortCtx(t), plan, archive.RunOptions{})
+	if code, _ := ErrorCodeOf(rerr); code != CodePlanStale {
+		t.Fatalf("old plan run after content change = %v (code %s), want PlanStale", rerr, code)
+	}
+	if updateFileSHA256(t, arc) != before {
+		t.Fatal("stale run changed the old archive")
+	}
+	updateAssertOnlyArchive(t, target, filepath.Base(arc))
+	// Restoring the exact approved content and mtime restores the PlanID.
+	if err := os.WriteFile(input, []byte("charlie new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(input, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	restored := updatePlanRequest(t, e, arc, target, req())
+	if restored.PlanID != plan.PlanID {
+		t.Fatalf("restored content changed the PlanID: %s vs %s", restored.PlanID, plan.PlanID)
+	}
+	// mtime-only change (same content) changes the PlanID and stales the old plan.
+	later := future.Add(5 * time.Second)
+	if err := os.Chtimes(input, later, later); err != nil {
+		t.Fatal(err)
+	}
+	moved := updatePlanRequest(t, e, arc, target, req())
+	if moved.PlanID == plan.PlanID {
+		t.Fatal("mtime-only change did not change the PlanID")
+	}
+	_, rerr = e.Run(shortCtx(t), plan, archive.RunOptions{})
+	if code, _ := ErrorCodeOf(rerr); code != CodePlanStale {
+		t.Fatalf("old plan run after mtime change = %v (code %s), want PlanStale", rerr, code)
+	}
+	if updateFileSHA256(t, arc) != before {
+		t.Fatal("mtime-stale run changed the old archive")
+	}
+	updateAssertOnlyArchive(t, target, filepath.Base(arc))
+}
+
+func TestUpdateInputBindingRejectsForgedBinding(t *testing.T) {
+	oracle7zz(t)
+	e := openUpdateEngine(t, nil)
+	future := time.Now().Add(10 * time.Second)
+	root, _, target, arc := updateFixture(t, archive.FormatZip)
+	input := updateNewInput(t, root, "c.txt", "charlie new", future)
+	upd := func() *archive.UpdateRequest {
+		return &archive.UpdateRequest{Mode: archive.UpdateAddAndReplace,
+			Inputs: []archive.UpdateInput{{Source: input, Path: "c.txt"}}}
+	}
+	plan := updatePlanRequest(t, e, arc, target, upd())
+	before := updateFileSHA256(t, arc)
+	runStale := func(t *testing.T, p archive.OperationPlan, want ErrorCode) {
+		t.Helper()
+		_, err := e.Run(shortCtx(t), p, archive.RunOptions{})
+		if code, _ := ErrorCodeOf(err); code != want {
+			t.Fatalf("forged binding run = %v (code %s), want %s", err, code, want)
+		}
+		if updateFileSHA256(t, arc) != before {
+			t.Fatal("forged binding run changed the old archive")
+		}
+		updateAssertOnlyArchive(t, target, filepath.Base(arc))
+	}
+	// A binding edited without a valid digest fails plan validation.
+	tampered := cloneUpdatePlan(plan)
+	tampered.Update.InputBinding.Entries[0].SHA256 = strings.Repeat("0", 64)
+	runStale(t, tampered, CodeInvalidRequest)
+	// A self-consistent forged binding (valid digest) breaks the PlanID.
+	forged, ferr := archive.UpdateInputBindingFromEntries([]archive.UpdateInputEntry{{
+		Path: "c.txt", Source: input, Size: int64(len("charlie new")), MTimeNano: future.UnixNano(),
+		CRC32: 1, SHA256: strings.Repeat("1", 64),
+		Identity: plan.Update.InputBinding.Entries[0].Identity, ParentIdentity: plan.Update.InputBinding.Entries[0].ParentIdentity,
+	}})
+	if ferr != nil {
+		t.Fatalf("forged binding: %v", ferr)
+	}
+	forgedPlan := cloneUpdatePlan(plan)
+	forgedPlan.Update.InputBinding = &forged
+	runStale(t, forgedPlan, CodeInvalidRequest)
+	// Even a recomputed PlanID can not attach the forged binding to the remembered plan state.
+	forgedPlan.PlanID = planDigest(forgedPlan)
+	runStale(t, forgedPlan, CodePlanStale)
+	// Forging the binding to match modified input bytes still goes stale.
+	if err := os.WriteFile(input, []byte("CHARLIE NEW"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(input, future, future); err != nil {
+		t.Fatal(err)
+	}
+	matched, merr := archive.UpdateInputBindingFromEntries([]archive.UpdateInputEntry{{
+		Path: "c.txt", Source: input, Size: int64(len("CHARLIE NEW")), MTimeNano: future.UnixNano(),
+		CRC32: 1, SHA256: updateBytesSHA([]byte("CHARLIE NEW")),
+		Identity: plan.Update.InputBinding.Entries[0].Identity, ParentIdentity: plan.Update.InputBinding.Entries[0].ParentIdentity,
+	}})
+	if merr != nil {
+		t.Fatalf("matched forged binding: %v", merr)
+	}
+	matchedPlan := cloneUpdatePlan(plan)
+	matchedPlan.Update.InputBinding = &matched
+	matchedPlan.PlanID = planDigest(matchedPlan)
+	runStale(t, matchedPlan, CodePlanStale)
+	// A caller-supplied inputBinding in the request JSON is ignored; Plan re-reads the real input.
+	raw, jerr := json.Marshal(map[string]any{
+		"operation": "modify",
+		"archive":   map[string]any{"path": arc},
+		"targetDir": target,
+		"overwrite": "replace",
+		"update": map[string]any{
+			"mode":         "addAndReplace",
+			"inputs":       []map[string]any{{"source": input, "path": "c.txt"}},
+			"inputBinding": map[string]any{"entries": []any{}, "sha256": strings.Repeat("0", 64)},
+		},
+	})
+	if jerr != nil {
+		t.Fatal(jerr)
+	}
+	var req archive.Request
+	if uerr := json.Unmarshal(raw, &req); uerr != nil {
+		t.Fatalf("unmarshal request: %v", uerr)
+	}
+	realPlan := updatePlanRequest(t, e, arc, target, req.Update)
+	got := updateBindingEntry(t, realPlan.Update.InputBinding, "c.txt")
+	if got.SHA256 != updateBytesSHA([]byte("CHARLIE NEW")) || got.SHA256 == strings.Repeat("0", 64) {
+		t.Fatalf("request binding was trusted: %+v", got)
+	}
+}
+
+func TestUpdateInputBindingDirectoryMembers(t *testing.T) {
+	oracle7zz(t)
+	e := openUpdateEngine(t, nil)
+	future := time.Now().Add(10 * time.Second)
+	emptySHA := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	type tc struct {
+		name  string
+		apply func(t *testing.T, dir string)
+	}
+	cases := []tc{
+		{"add nested file", func(t *testing.T, dir string) {
+			updateWriteFile(t, filepath.Join(dir, "sub", "added.txt"), []byte("added"))
+		}},
+		{"remove nested file", func(t *testing.T, dir string) {
+			if err := os.Remove(filepath.Join(dir, "sub", "nested.txt")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"add empty file", func(t *testing.T, dir string) {
+			updateWriteFile(t, filepath.Join(dir, "zero.txt"), nil)
+		}},
+		{"add empty directory", func(t *testing.T, dir string) {
+			if err := os.MkdirAll(filepath.Join(dir, "newempty"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"remove empty directory", func(t *testing.T, dir string) {
+			if err := os.Remove(filepath.Join(dir, "emptyDir")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"rename nested directory", func(t *testing.T, dir string) {
+			if err := os.Rename(filepath.Join(dir, "sub"), filepath.Join(dir, "sub2")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"same-name content change with restored mtime", func(t *testing.T, dir string) {
+			p := filepath.Join(dir, "sub", "nested.txt")
+			info, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte("NESTED v2"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(p, info.ModTime(), info.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"nested mtime only", func(t *testing.T, dir string) {
+			p := filepath.Join(dir, "sub", "nested.txt")
+			later := future.Add(5 * time.Second)
+			if err := os.Chtimes(p, later, later); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"empty file becomes non-empty", func(t *testing.T, dir string) {
+			updateWriteFile(t, filepath.Join(dir, "sub", "empty.txt"), []byte("x"))
+		}},
+		{"empty directory becomes non-empty", func(t *testing.T, dir string) {
+			updateWriteFile(t, filepath.Join(dir, "emptyDir", "inside.txt"), []byte("in"))
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			root, _, target, arc := updateFixture(t, archive.FormatZip)
+			dir := filepath.Join(root, "inputs", "dir")
+			updateWriteFile(t, filepath.Join(dir, "sub", "empty.txt"), nil)
+			updateWriteFile(t, filepath.Join(dir, "sub", "nested.txt"), []byte("nested v1"))
+			if err := os.MkdirAll(filepath.Join(dir, "emptyDir"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(filepath.Join(dir, "sub", "nested.txt"), future, future); err != nil {
+				t.Fatal(err)
+			}
+			upd := func() *archive.UpdateRequest {
+				return &archive.UpdateRequest{Mode: archive.UpdateSynchronize,
+					Inputs: []archive.UpdateInput{{Source: dir, Path: "dir"}}}
+			}
+			plan := updatePlanRequest(t, e, arc, target, upd())
+			b := plan.Update.InputBinding
+			for _, path := range []string{"dir", "dir/emptyDir", "dir/sub", "dir/sub/empty.txt", "dir/sub/nested.txt"} {
+				_ = updateBindingEntry(t, b, path)
+			}
+			empty := updateBindingEntry(t, b, "dir/sub/empty.txt")
+			if empty.Directory || empty.Size != 0 || empty.SHA256 != emptySHA {
+				t.Fatalf("empty file entry = %+v", empty)
+			}
+			emptyDir := updateBindingEntry(t, b, "dir/emptyDir")
+			if !emptyDir.Directory || emptyDir.Size != 0 || emptyDir.SHA256 != "" {
+				t.Fatalf("empty directory entry = %+v", emptyDir)
+			}
+			unchanged := updatePlanRequest(t, e, arc, target, upd())
+			if unchanged.PlanID != plan.PlanID {
+				t.Fatalf("unchanged directory input changed the PlanID")
+			}
+			before := updateFileSHA256(t, arc)
+			c.apply(t, dir)
+			changed := updatePlanRequest(t, e, arc, target, upd())
+			if changed.PlanID == plan.PlanID {
+				t.Fatalf("mutation %q did not change the PlanID", c.name)
+			}
+			if changed.Update.InputBinding.SHA256 == b.SHA256 {
+				t.Fatalf("mutation %q did not change the binding digest", c.name)
+			}
+			_, rerr := e.Run(shortCtx(t), plan, archive.RunOptions{})
+			if code, _ := ErrorCodeOf(rerr); code != CodePlanStale {
+				t.Fatalf("old plan run after %q = %v (code %s), want PlanStale", c.name, rerr, code)
+			}
+			if updateFileSHA256(t, arc) != before {
+				t.Fatalf("stale run after %q changed the old archive", c.name)
+			}
+			updateAssertOnlyArchive(t, target, filepath.Base(arc))
+		})
+	}
+}
+
+func TestUpdateInputBindingParentPathReplaced(t *testing.T) {
+	oracle7zz(t)
+	e := openUpdateEngine(t, nil)
+	future := time.Now().Add(10 * time.Second)
+	setup := func(t *testing.T) (root, target, arc, parent, input string) {
+		t.Helper()
+		root, _, target, arc = updateFixture(t, archive.FormatZip)
+		parent = filepath.Join(root, "inputs", "holder")
+		input = filepath.Join(parent, "c.txt")
+		updateWriteFile(t, input, []byte("charlie new"))
+		if err := os.Chtimes(input, future, future); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	planFor := func(t *testing.T, arc, target, input string) archive.OperationPlan {
+		t.Helper()
+		return updatePlanRequest(t, e, arc, target, &archive.UpdateRequest{Mode: archive.UpdateAddAndReplace,
+			Inputs: []archive.UpdateInput{{Source: input, Path: "c.txt"}}})
+	}
+	assertStale := func(t *testing.T, plan archive.OperationPlan, arc, target string, before string) {
+		t.Helper()
+		_, rerr := e.Run(shortCtx(t), plan, archive.RunOptions{})
+		if code, _ := ErrorCodeOf(rerr); code != CodePlanStale {
+			t.Fatalf("replaced input parent run = %v (code %s), want PlanStale", rerr, code)
+		}
+		if updateFileSHA256(t, arc) != before {
+			t.Fatal("replaced input parent run changed the old archive")
+		}
+		updateAssertOnlyArchive(t, target, filepath.Base(arc))
+	}
+	t.Run("parent replaced by symlink to unreadable foreign file", func(t *testing.T) {
+		root, target, arc, parent, input := setup(t)
+		plan := planFor(t, arc, target, input)
+		before := updateFileSHA256(t, arc)
+		approved := parent + "-approved"
+		if err := os.Rename(parent, approved); err != nil {
+			t.Fatal(err)
+		}
+		foreign := filepath.Join(root, "foreign")
+		updateWriteFile(t, filepath.Join(foreign, "c.txt"), []byte("FOREIGN DATA"))
+		if err := os.Chmod(filepath.Join(foreign, "c.txt"), 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(foreign, parent); err != nil {
+			t.Fatal(err)
+		}
+		assertStale(t, plan, arc, target, before)
+	})
+	t.Run("parent replaced by another real directory", func(t *testing.T) {
+		root, target, arc, parent, input := setup(t)
+		plan := planFor(t, arc, target, input)
+		before := updateFileSHA256(t, arc)
+		approved := parent + "-approved"
+		if err := os.Rename(parent, approved); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(parent, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		copyPath := filepath.Join(parent, "c.txt")
+		updateWriteFile(t, copyPath, []byte("charlie new"))
+		if err := os.Chtimes(copyPath, future, future); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(copyPath, 0); err != nil {
+			t.Fatal(err)
+		}
+		_ = root
+		assertStale(t, plan, arc, target, before)
+	})
+	t.Run("ancestor replaced by symlink", func(t *testing.T) {
+		root, target, arc, parent, input := setup(t)
+		plan := planFor(t, arc, target, input)
+		before := updateFileSHA256(t, arc)
+		inputs := filepath.Join(root, "inputs")
+		if err := os.Rename(inputs, inputs+"-approved"); err != nil {
+			t.Fatal(err)
+		}
+		foreignInputs := filepath.Join(root, "foreign-inputs")
+		foreignFile := filepath.Join(foreignInputs, "holder", "c.txt")
+		updateWriteFile(t, foreignFile, []byte("FOREIGN DATA"))
+		if err := os.Chmod(foreignFile, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(foreignInputs, inputs); err != nil {
+			t.Fatal(err)
+		}
+		_ = parent
+		assertStale(t, plan, arc, target, before)
+	})
+}
+
+func TestUpdateInputBindingScanErrorsAndCancel(t *testing.T) {
+	oracle7zz(t)
+	e := openUpdateEngine(t, nil)
+	future := time.Now().Add(10 * time.Second)
+	t.Run("plan rejects symlink input", func(t *testing.T) {
+		root, _, target, arc := updateFixture(t, archive.FormatZip)
+		real := filepath.Join(root, "real.txt")
+		updateWriteFile(t, real, []byte("real"))
+		link := filepath.Join(root, "c.txt")
+		if err := os.Symlink(real, link); err != nil {
+			t.Fatal(err)
+		}
+		before := updateFileSHA256(t, arc)
+		ref := publishRef(t, arc)
+		_, perr := e.Plan(shortCtx(t), archive.Request{Operation: archive.OperationModify, Archive: &ref, TargetDir: target,
+			Overwrite: archive.OverwriteReplace, Update: &archive.UpdateRequest{Mode: archive.UpdateAddAndReplace,
+				Inputs: []archive.UpdateInput{{Source: link, Path: "c.txt"}}}})
+		if code, _ := ErrorCodeOf(perr); code != CodeUnsupported {
+			t.Fatalf("symlink input plan = %v (code %s), want Unsupported", perr, code)
+		}
+		if updateFileSHA256(t, arc) != before {
+			t.Fatal("rejected symlink plan changed the archive")
+		}
+	})
+	t.Run("plan rejects symlink inside input directory", func(t *testing.T) {
+		root, _, target, arc := updateFixture(t, archive.FormatZip)
+		dir := filepath.Join(root, "inputs", "dir")
+		updateWriteFile(t, filepath.Join(dir, "c.txt"), []byte("charlie new"))
+		real := filepath.Join(root, "real.txt")
+		updateWriteFile(t, real, []byte("real"))
+		if err := os.Symlink(real, filepath.Join(dir, "link.txt")); err != nil {
+			t.Fatal(err)
+		}
+		before := updateFileSHA256(t, arc)
+		ref := publishRef(t, arc)
+		_, perr := e.Plan(shortCtx(t), archive.Request{Operation: archive.OperationModify, Archive: &ref, TargetDir: target,
+			Overwrite: archive.OverwriteReplace, Update: &archive.UpdateRequest{Mode: archive.UpdateSynchronize,
+				Inputs: []archive.UpdateInput{{Source: dir, Path: "dir"}}}})
+		if code, _ := ErrorCodeOf(perr); code != CodeUnsupported {
+			t.Fatalf("symlink in input dir plan = %v (code %s), want Unsupported", perr, code)
+		}
+		if updateFileSHA256(t, arc) != before {
+			t.Fatal("rejected symlink-in-dir plan changed the archive")
+		}
+	})
+	t.Run("plan missing input is unavailable", func(t *testing.T) {
+		root, _, target, arc := updateFixture(t, archive.FormatZip)
+		missing := filepath.Join(root, "inputs", "missing.txt")
+		before := updateFileSHA256(t, arc)
+		ref := publishRef(t, arc)
+		_, perr := e.Plan(shortCtx(t), archive.Request{Operation: archive.OperationModify, Archive: &ref, TargetDir: target,
+			Overwrite: archive.OverwriteReplace, Update: &archive.UpdateRequest{Mode: archive.UpdateAddAndReplace,
+				Inputs: []archive.UpdateInput{{Source: missing, Path: "missing.txt"}}}})
+		if code, _ := ErrorCodeOf(perr); code != CodeSourceUnavailable {
+			t.Fatalf("missing input plan = %v (code %s), want SourceUnavailable", perr, code)
+		}
+		if updateFileSHA256(t, arc) != before {
+			t.Fatal("missing input plan changed the archive")
+		}
+	})
+	t.Run("run stale after input removed", func(t *testing.T) {
+		root, _, target, arc := updateFixture(t, archive.FormatZip)
+		input := updateNewInput(t, root, "c.txt", "charlie new", future)
+		plan := updatePlanRequest(t, e, arc, target, &archive.UpdateRequest{Mode: archive.UpdateAddAndReplace,
+			Inputs: []archive.UpdateInput{{Source: input, Path: "c.txt"}}})
+		before := updateFileSHA256(t, arc)
+		if err := os.Remove(input); err != nil {
+			t.Fatal(err)
+		}
+		_, rerr := e.Run(shortCtx(t), plan, archive.RunOptions{})
+		if code, _ := ErrorCodeOf(rerr); code != CodePlanStale {
+			t.Fatalf("removed input run = %v (code %s), want PlanStale", rerr, code)
+		}
+		if updateFileSHA256(t, arc) != before {
+			t.Fatal("removed input run changed the archive")
+		}
+		updateAssertOnlyArchive(t, target, filepath.Base(arc))
+	})
+	t.Run("plan canceled before scan", func(t *testing.T) {
+		root, _, target, arc := updateFixture(t, archive.FormatZip)
+		input := updateNewInput(t, root, "c.txt", "charlie new", future)
+		before := updateFileSHA256(t, arc)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		ref := publishRef(t, arc)
+		_, perr := e.Plan(ctx, archive.Request{Operation: archive.OperationModify, Archive: &ref, TargetDir: target,
+			Overwrite: archive.OverwriteReplace, Update: &archive.UpdateRequest{Mode: archive.UpdateAddAndReplace,
+				Inputs: []archive.UpdateInput{{Source: input, Path: "c.txt"}}}})
+		if code, _ := ErrorCodeOf(perr); code != CodeCancelled {
+			t.Fatalf("canceled plan = %v (code %s), want Cancelled", perr, code)
+		}
+		if updateFileSHA256(t, arc) != before {
+			t.Fatal("canceled plan changed the archive")
+		}
+	})
+	t.Run("plan canceled during input read", func(t *testing.T) {
+		root, _, target, arc := updateFixture(t, archive.FormatZip)
+		input := updateNewInput(t, root, "big.bin", strings.Repeat("q", 16<<20), future)
+		before := updateFileSHA256(t, arc)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ref := publishRef(t, arc)
+		go func() {
+			time.Sleep(1 * time.Millisecond)
+			cancel()
+		}()
+		_, perr := e.Plan(ctx, archive.Request{Operation: archive.OperationModify, Archive: &ref, TargetDir: target,
+			Overwrite: archive.OverwriteReplace, Update: &archive.UpdateRequest{Mode: archive.UpdateAddAndReplace,
+				Inputs: []archive.UpdateInput{{Source: input, Path: "big.bin"}}}})
+		if perr == nil {
+			t.Fatal("canceled 16 MiB input plan succeeded before cancellation")
+		}
+		if code, _ := ErrorCodeOf(perr); code != CodeCancelled {
+			t.Fatalf("canceled input read plan = %v (code %s), want Cancelled", perr, code)
+		}
+		if updateFileSHA256(t, arc) != before {
+			t.Fatal("canceled input read plan changed the archive")
+		}
+	})
+	t.Run("plan listing quota", func(t *testing.T) {
+		policy := resourcebudget.Policy{MaxRunBytes: 1 << 20, SharedBytes: 1 << 20, MaxConcurrentRuns: 1, MaxEntries: 2, MaxListingBytes: 1 << 20}
+		eq := openUpdateEngine(t, &policy)
+		root, _, target, arc := updateFixtureWithSources(t, archive.FormatZip, "a.txt")
+		dir := filepath.Join(root, "inputs", "many")
+		updateWriteFile(t, filepath.Join(dir, "one.txt"), []byte("1"))
+		updateWriteFile(t, filepath.Join(dir, "two.txt"), []byte("2"))
+		before := updateFileSHA256(t, arc)
+		ref := publishRef(t, arc)
+		_, perr := eq.Plan(shortCtx(t), archive.Request{Operation: archive.OperationModify, Archive: &ref, TargetDir: target,
+			Overwrite: archive.OverwriteReplace, Update: &archive.UpdateRequest{Mode: archive.UpdateSynchronize,
+				Inputs: []archive.UpdateInput{{Source: dir, Path: "many"}}}})
+		if code, _ := ErrorCodeOf(perr); code != CodeQuotaExceeded {
+			t.Fatalf("quota plan = %v (code %s), want QuotaExceeded", perr, code)
+		}
+		if updateFileSHA256(t, arc) != before {
+			t.Fatal("quota plan changed the archive")
+		}
+	})
+	t.Run("scan rejects concurrent content change", func(t *testing.T) {
+		root, _, target, arc := updateFixture(t, archive.FormatZip)
+		contentA := []byte(strings.Repeat("A", 512<<10))
+		contentB := []byte(strings.Repeat("B", 512<<10))
+		input := filepath.Join(root, "inputs", "flip.bin")
+		updateWriteFile(t, input, contentA)
+		if err := os.Chtimes(input, future, future); err != nil {
+			t.Fatal(err)
+		}
+		before := updateFileSHA256(t, arc)
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		var flips int32
+		go func() {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				data := contentA
+				if i%2 == 1 {
+					data = contentB
+				}
+				_ = os.WriteFile(input, data, 0o644)
+				mt := future.Add(time.Duration(i+1) * time.Millisecond)
+				_ = os.Chtimes(input, mt, mt)
+				atomic.AddInt32(&flips, 1)
+			}
+		}()
+		ref := publishRef(t, arc)
+		plan, perr := e.Plan(shortCtx(t), archive.Request{Operation: archive.OperationModify, Archive: &ref, TargetDir: target,
+			Overwrite: archive.OverwriteReplace, Update: &archive.UpdateRequest{Mode: archive.UpdateAddAndReplace,
+				Inputs: []archive.UpdateInput{{Source: input, Path: "flip.bin"}}}})
+		close(stop)
+		wg.Wait()
+		if perr != nil {
+			if code, _ := ErrorCodeOf(perr); code != CodeSourceChanged {
+				t.Fatalf("concurrent change plan = %v (code %s), want SourceChanged", perr, code)
+			}
+		} else {
+			got := updateBindingEntry(t, plan.Update.InputBinding, "flip.bin")
+			if got.SHA256 != updateBytesSHA(contentA) && got.SHA256 != updateBytesSHA(contentB) {
+				t.Fatalf("plan froze mixed input content SHA %s", got.SHA256)
+			}
+		}
+		if updateFileSHA256(t, arc) != before {
+			t.Fatal("concurrent change plan changed the archive")
 		}
 	})
 }

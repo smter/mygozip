@@ -1562,3 +1562,53 @@ func TestParameterConstructorsDoNotEchoRawKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestModifyPlanInputBindingJSONRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	ref := archive.ArchiveRef{Path: filepath.Join(dir, "input.zip")}
+	binding, err := archive.UpdateInputBindingFromEntries([]archive.UpdateInputEntry{{
+		Path: "a.txt", Source: filepath.Join(dir, "a.txt"), Size: 3, MTimeNano: 11, CRC32: 7,
+		SHA256:         strings.Repeat("b", 64),
+		Identity:       "v1:0000000000000001:00000000000000000000000000000004",
+		ParentIdentity: "v1:0000000000000001:00000000000000000000000000000001",
+	}})
+	must(t, err)
+	plan := archive.OperationPlan{
+		PlanID: "plan-modify-binding", SnapshotID: testSnapshot, Build: testBuild(),
+		Operation: archive.OperationModify, Format: archive.FormatZip,
+		Source:    archive.Source{Archive: &ref, Inputs: []string{filepath.Join(dir, "a.txt")}, Fingerprint: "sha256:archive-fingerprint"},
+		Target:    archive.Target{Root: dir, Name: "input.zip"},
+		Overwrite: archive.OverwriteReplace,
+		Update: &archive.UpdateSpec{
+			Mode:         archive.UpdateAddAndReplace,
+			Inputs:       []archive.UpdateInput{{Source: filepath.Join(dir, "a.txt"), Path: "a.txt"}},
+			InputBinding: &binding,
+			SourceSHA256: strings.Repeat("a", 64), SourceSize: 10, SourceMTimeNano: 11,
+			TargetIdentity:     "v1:0000000000000001:00000000000000000000000000000002",
+			TargetRootIdentity: "v1:0000000000000001:00000000000000000000000000000003",
+		},
+	}
+	must(t, plan.Validate())
+	data, err := json.Marshal(plan)
+	must(t, err)
+	text := string(data)
+	for _, want := range []string{`"inputBinding"`, `"identity"`, `"parentIdentity"`, `"sha256"`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("modify plan JSON missing %s: %s", want, text)
+		}
+	}
+	if strings.Contains(strings.ToLower(text), "password") || strings.Contains(strings.ToLower(text), "secret") {
+		t.Fatalf("modify plan JSON leaked a credential-like field: %s", text)
+	}
+	var decoded archive.OperationPlan
+	must(t, json.Unmarshal(data, &decoded))
+	must(t, decoded.Validate())
+	if decoded.Update == nil || decoded.Update.InputBinding == nil ||
+		!reflect.DeepEqual(decoded.Update.InputBinding, plan.Update.InputBinding) {
+		t.Fatalf("decoded input binding = %+v, want %+v", decoded.Update, plan.Update)
+	}
+	decoded.Update.InputBinding = nil
+	if err := decoded.Validate(); err == nil {
+		t.Fatal("modify plan with inputs and no binding validated")
+	}
+}

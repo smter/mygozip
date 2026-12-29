@@ -867,31 +867,6 @@ func digestUpdateFile(ctx context.Context, path, stage string) (updateFileDigest
 	}, nil
 }
 
-func buildUpdateTopInputs(inputs []archive.UpdateInput) ([]archive.UpdateInputEntry, *Error) {
-	out := make([]archive.UpdateInputEntry, 0, len(inputs))
-	for _, in := range inputs {
-		info, err := os.Lstat(in.Source)
-		if err != nil {
-			return nil, &Error{Code: CodeSourceUnavailable, Stage: "source", Path: in.Source, Message: "an update input is unavailable", ExitCode: -1}
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, &Error{Code: CodeUnsupported, Stage: "source", Path: in.Source, Message: "update inputs must not be symbolic links", ExitCode: -1}
-		}
-		if !info.Mode().IsRegular() && !info.IsDir() {
-			return nil, &Error{Code: CodeUnsupported, Stage: "source", Path: in.Source, Message: "update inputs must be regular files or directories", ExitCode: -1}
-		}
-		entry := archive.UpdateInputEntry{
-			Path: in.Path, Source: in.Source, Directory: info.IsDir(), StatSize: info.Size(),
-			MTimeNano: info.ModTime().UnixNano(),
-		}
-		if info.Mode().IsRegular() {
-			entry.Size = info.Size()
-		}
-		out = append(out, entry)
-	}
-	return out, nil
-}
-
 func validateUpdateMetadataAlignment(raw rawListing, meta UpdateMetadata) *Error {
 	if meta.Summary.ItemCount != uint32(len(raw.Items)) || len(meta.Items) != len(raw.Items) {
 		return verificationError("plan", "", "item metadata item count does not match the archive listing")
@@ -1072,9 +1047,21 @@ func (e *Engine) planUpdate(ctx context.Context, req archive.Request, overwrite 
 		Renames:       append([]archive.UpdateRename(nil), req.Update.Renames...),
 		Comments:      append([]archive.UpdateComment(nil), req.Update.Comments...),
 	}
-	topInputs, tiErr := buildUpdateTopInputs(spec.Inputs)
-	if tiErr != nil {
-		return archive.OperationPlan{}, tiErr
+	var topInputs []archive.UpdateInputEntry
+	if len(spec.Inputs) > 0 {
+		// Freeze the approved input content: the same handle-pinned, no-follow,
+		// streaming scan Run uses reads every file and member now, and the
+		// canonical binding enters UpdateSpec (and therefore the PlanID digest).
+		fullInputs, scanErr := scanUpdateInputs(ctx, spec.Inputs, e.listingLimits(), nil, "plan")
+		if scanErr != nil {
+			return archive.OperationPlan{}, scanErr
+		}
+		topInputs = updateTopInputEntries(spec.Inputs, fullInputs)
+		binding, berr := archive.UpdateInputBindingFromEntries(fullInputs)
+		if berr != nil {
+			return archive.OperationPlan{}, updatePlanError("plan", ref.Path, berr)
+		}
+		spec.InputBinding = &binding
 	}
 	if verr := archive.ValidateUpdatePlan(oldEntries, topInputs, spec); verr != nil {
 		return archive.OperationPlan{}, updatePlanError("plan", ref.Path, verr)
@@ -1400,132 +1387,352 @@ func (e *Engine) updatePropertiesFromPlan(plan archive.OperationPlan) ([]archive
 	return properties, nil
 }
 
-// buildUpdateInputEntries expands and hashes the approved input tree. It never
-// follows a symbolic link and never writes an input copy; every file is read
-// through a fstat/lstat-bound handle and checked before and after reading.
-func buildUpdateInputEntries(ctx context.Context, inputs []archive.UpdateInput, limits *resourcebudget.ListingLimits) ([]archive.UpdateInputEntry, *Error) {
-	meter, merr := newListingMeter(limits)
-	if merr != nil {
-		return nil, quotaErrorFromBudget("run", "", merr)
-	}
-	out := make([]archive.UpdateInputEntry, 0, len(inputs)*2)
-	addCheck := func(p string) *Error {
-		if err := archive.ValidateUpdatePath(p); err != nil {
-			return &Error{Code: CodeUnsupported, Stage: "run", Path: p, Message: err.Error(), ExitCode: -1}
-		}
-		if meter != nil {
-			if err := meter.Add(p, "", ""); err != nil {
-				return quotaErrorFromBudget("run", p, err)
-			}
-		}
-		return nil
-	}
-	for _, in := range inputs {
-		linfo, lerr := os.Lstat(in.Source)
-		if lerr != nil {
-			return nil, &Error{Code: CodePlanStale, Stage: "run", Path: in.Source, Message: "plan is stale: an update input is unavailable (SourceChanged); re-plan", ExitCode: -1}
-		}
-		if linfo.Mode()&os.ModeSymlink != 0 {
-			return nil, &Error{Code: CodeUnsupported, Stage: "run", Path: in.Source, Message: "update inputs must not be symbolic links", ExitCode: -1}
-		}
-		if !linfo.Mode().IsRegular() && !linfo.IsDir() {
-			return nil, &Error{Code: CodeUnsupported, Stage: "run", Path: in.Source, Message: "update inputs must be regular files or directories", ExitCode: -1}
-		}
-		if arcErr := addCheck(in.Path); arcErr != nil {
-			return nil, arcErr
-		}
-		if linfo.IsDir() {
-			out = append(out, archive.UpdateInputEntry{
-				Path: in.Path, Source: in.Source, Directory: true, StatSize: linfo.Size(),
-				MTimeNano: linfo.ModTime().UnixNano(),
-			})
-			if werr := walkUpdateInputDir(ctx, &out, in.Source, in.Path, linfo, addCheck); werr != nil {
-				return nil, werr
-			}
-			after, aerr := os.Lstat(in.Source)
-			if aerr != nil || after.Mode()&os.ModeSymlink != 0 || !after.IsDir() || !os.SameFile(linfo, after) || !after.ModTime().Equal(linfo.ModTime()) {
-				return nil, &Error{Code: CodePlanStale, Stage: "run", Path: in.Source, Message: "plan is stale: an update input directory changed while it was read (SourceChanged); re-plan", ExitCode: -1}
-			}
-			continue
-		}
-		digest, herr := hashInputFile(ctx, in.Source, linfo)
-		if herr != nil {
-			if herr.Code == CodePlanStale {
-				herr.Path = in.Source
-			}
-			return nil, herr
-		}
-		out = append(out, archive.UpdateInputEntry{
-			Path: in.Path, Source: in.Source, Directory: false, Size: digest.Size, StatSize: linfo.Size(),
-			MTimeNano: linfo.ModTime().UnixNano(), CRC32: digest.CRC32, SHA256: digest.SHA256,
-		})
-	}
-	return out, nil
+// --- input tree scan --------------------------------------------------------
+
+// updateInputScan reads the approved update inputs without following links.
+// Every directory is pinned through safefs handles (OpenRoot + an inherited
+// stage handle) and every entry is inspected relative to its pinned parent
+// handle. A file is opened and read through Stage.OpenRead only after the
+// opened handle identity equals the identity observed in the pinned parent, so
+// a replaced path can never redirect a read to another directory. Plan uses
+// the scan to freeze the binding; Run uses it to re-verify the binding before
+// reading any bytes.
+type updateInputScan struct {
+	ctx      context.Context
+	stage    string
+	meter    *resourcebudget.ListingMeter
+	expected map[string]archive.UpdateInputBindingEntry
+	out      []archive.UpdateInputEntry
 }
 
-func walkUpdateInputDir(ctx context.Context, out *[]archive.UpdateInputEntry, root, base string, rootInfo os.FileInfo, addCheck func(string) *Error) *Error {
-	walkErr := filepath.WalkDir(root, func(p string, d os.DirEntry, werr error) error {
-		if werr != nil {
-			return werr
+func (s *updateInputScan) changed(path, why string) *Error {
+	if s.stage == "plan" {
+		return &Error{Code: CodeSourceChanged, Stage: "plan", Path: path, Message: "an update input changed while the plan was computed (" + why + "); re-plan", ExitCode: -1}
+	}
+	return &Error{Code: CodePlanStale, Stage: "run", Path: path, Message: "plan is stale: an update input changed after the plan was approved (" + why + "); re-plan", ExitCode: -1}
+}
+
+func (s *updateInputScan) unavailable(path string, err error) *Error {
+	if s.stage == "run" {
+		return s.changed(path, "the input is unavailable or its parent is no longer a real directory")
+	}
+	if errors.Is(err, safefs.ErrPathChanged) || errors.Is(err, safefs.ErrInvalidPath) {
+		return &Error{Code: CodeUnsupported, Stage: "source", Path: path, Message: "an update input path contains a symbolic link or a non-directory parent", ExitCode: -1}
+	}
+	return &Error{Code: CodeSourceUnavailable, Stage: "source", Path: path, Message: "an update input is unavailable", ExitCode: -1}
+}
+
+func (s *updateInputScan) kindError(path string, kind safefs.OutputKind) *Error {
+	if s.stage == "run" {
+		return s.changed(path, "the input entry kind changed")
+	}
+	message := "update inputs must be regular files or directories"
+	switch kind {
+	case safefs.OutputSymlink:
+		message = "update inputs must not be symbolic links"
+	case safefs.OutputOther:
+		message = "update inputs must not contain special files"
+	}
+	return &Error{Code: CodeUnsupported, Stage: "source", Path: path, Message: message, ExitCode: -1}
+}
+
+func (s *updateInputScan) addPath(arcPath, source string) *Error {
+	if err := archive.ValidateUpdatePath(arcPath); err != nil {
+		if s.stage == "run" {
+			return s.changed(source, "an input name is not a safe archive path")
 		}
-		if p == root {
-			return nil
+		return &Error{Code: CodeUnsupported, Stage: "source", Path: source, Message: err.Error(), ExitCode: -1}
+	}
+	if s.meter != nil {
+		if err := s.meter.Add(arcPath, "", ""); err != nil {
+			return quotaErrorFromBudget(s.stage, source, err)
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return &Error{Code: CodeUnsupported, Stage: "run", Path: p, Message: "update inputs must not contain symbolic links", ExitCode: -1}
-		}
-		rel, rerr := filepath.Rel(root, p)
-		if rerr != nil {
-			return rerr
-		}
-		arcPath := base + "/" + filepath.ToSlash(rel)
-		if arcErr := addCheck(arcPath); arcErr != nil {
-			return arcErr
-		}
-		info, ierr := d.Info()
-		if ierr != nil {
-			return ierr
-		}
-		switch {
-		case info.IsDir():
-			*out = append(*out, archive.UpdateInputEntry{
-				Path: arcPath, Source: p, Directory: true, StatSize: info.Size(),
-				MTimeNano: info.ModTime().UnixNano(),
-			})
-			return nil
-		case info.Mode().IsRegular():
-			digest, herr := hashInputFile(ctx, p, info)
-			if herr != nil {
-				if herr.Code == CodePlanStale {
-					herr.Path = p
-				}
-				return herr
-			}
-			*out = append(*out, archive.UpdateInputEntry{
-				Path: arcPath, Source: p, Directory: false, Size: digest.Size, StatSize: info.Size(),
-				MTimeNano: info.ModTime().UnixNano(), CRC32: digest.CRC32, SHA256: digest.SHA256,
-			})
-			return nil
-		default:
-			return &Error{Code: CodeUnsupported, Stage: "run", Path: p, Message: "update inputs must not contain special files", ExitCode: -1}
-		}
-	})
-	if walkErr == nil {
+	}
+	return nil
+}
+
+func (s *updateInputScan) checkExpected(arcPath, source string, entry safefs.StageEntry, parentID string) *Error {
+	if s.expected == nil {
 		return nil
 	}
-	if errors.Is(walkErr, context.DeadlineExceeded) {
-		return &Error{Code: CodeTimeout, Stage: "run", Path: root, Message: "update input verification timed out", ExitCode: -1}
+	exp, ok := s.expected[arcPath]
+	if !ok {
+		return s.changed(source, "a new input member appeared")
 	}
-	if errors.Is(walkErr, context.Canceled) {
-		return contextError("run", root, walkErr)
+	if exp.Source != source || exp.Directory != (entry.Kind == safefs.OutputDir) ||
+		exp.Identity != entry.Identity.String() || exp.ParentIdentity != parentID {
+		return s.changed(source, "an input member was replaced")
 	}
-	if ee, ok := walkErr.(*Error); ok {
-		return ee
+	return nil
+}
+
+// pinUpdateInputDir opens a real directory without following a final link and
+// returns a stage handle over the same directory inode plus its identity text.
+func pinUpdateInputDir(path string) (*safefs.Stage, string, error) {
+	root, err := safefs.OpenRoot(path, safefs.RootOptions{})
+	if err != nil {
+		return nil, "", err
 	}
-	return &Error{Code: CodeIO, Stage: "run", Path: root, Message: "can't read an update input directory", ExitCode: -1}
+	id := root.Identity()
+	handle, herr := root.InheritHandle()
+	if herr != nil {
+		_ = root.Close()
+		return nil, "", herr
+	}
+	stage, serr := safefs.StageFromInheritedHandle(handle.Fd(), id)
+	_ = handle.Close()
+	_ = root.Close()
+	if serr != nil {
+		return nil, "", serr
+	}
+	return stage, id.String(), nil
+}
+
+func (s *updateInputScan) verifyParentPath(source, parentID string) *Error {
+	check, checkID, err := pinUpdateInputDir(filepath.Dir(source))
+	if err != nil || checkID != parentID {
+		if check != nil {
+			check.Close()
+		}
+		return s.changed(source, "the input parent directory was replaced")
+	}
+	check.Close()
+	return nil
+}
+
+func (s *updateInputScan) scanTop(in archive.UpdateInput) *Error {
+	parent := filepath.Dir(in.Source)
+	base := filepath.Base(in.Source)
+	rel, rerr := safefs.ParseRelativePath(base)
+	if rerr != nil {
+		if s.stage == "run" {
+			return s.changed(in.Source, "the input name is not a safe path segment")
+		}
+		return &Error{Code: CodeUnsupported, Stage: "source", Path: in.Source, Message: "an update input name is not a safe path segment", ExitCode: -1}
+	}
+	parentStage, parentID, perr := pinUpdateInputDir(parent)
+	if perr != nil {
+		return s.unavailable(in.Source, perr)
+	}
+	defer parentStage.Close()
+	entry, ierr := parentStage.Inspect(rel)
+	if ierr != nil {
+		if errors.Is(ierr, safefs.ErrNotFound) {
+			return s.unavailable(in.Source, ierr)
+		}
+		if s.stage == "run" {
+			return s.changed(in.Source, "the input entry is unavailable")
+		}
+		return &Error{Code: CodeSourceChanged, Stage: "plan", Path: in.Source, Message: "an update input changed while the plan was computed; re-plan", ExitCode: -1}
+	}
+	if err := s.checkExpected(in.Path, in.Source, entry, parentID); err != nil {
+		return err
+	}
+	switch entry.Kind {
+	case safefs.OutputFile:
+		return s.scanFile(parentStage, rel, in.Path, in.Source, entry, parentID)
+	case safefs.OutputDir:
+		return s.scanDir(rel, in.Path, in.Source, entry, parentID)
+	default:
+		return s.kindError(in.Source, entry.Kind)
+	}
+}
+
+func (s *updateInputScan) scanFile(parentStage *safefs.Stage, rel safefs.RelativePath, arcPath, source string, inspected safefs.StageEntry, parentID string) *Error {
+	info, lerr := os.Lstat(source)
+	if lerr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() != inspected.Size {
+		return s.changed(source, "the input file metadata changed")
+	}
+	if perr := s.verifyParentPath(source, parentID); perr != nil {
+		return perr
+	}
+	readFile, oerr := parentStage.OpenRead(rel)
+	if oerr != nil {
+		if errors.Is(oerr, safefs.ErrPathChanged) || errors.Is(oerr, safefs.ErrNotFound) {
+			return s.changed(source, "the input file was replaced")
+		}
+		if s.stage == "run" {
+			return s.changed(source, "the input file is unavailable")
+		}
+		return &Error{Code: CodeIO, Stage: "source", Path: source, Message: "can't open an update input file", ExitCode: -1}
+	}
+	defer readFile.Close()
+	if readFile.Identity() != inspected.Identity || readFile.Size() != inspected.Size {
+		return s.changed(source, "the input file identity changed")
+	}
+	digest, derr := digestUpdateInputReader(s.ctx, readFile, source, s.stage)
+	if derr != nil {
+		return derr
+	}
+	info2, lerr2 := os.Lstat(source)
+	if lerr2 != nil || info2.Mode()&os.ModeSymlink != 0 || !info2.Mode().IsRegular() || !os.SameFile(info, info2) ||
+		info2.Size() != info.Size() || !info2.ModTime().Equal(info.ModTime()) {
+		return s.changed(source, "the input file changed while it was read")
+	}
+	if digest.Size != inspected.Size {
+		return s.changed(source, "the input file size changed while it was read")
+	}
+	if perr := s.verifyParentPath(source, parentID); perr != nil {
+		return perr
+	}
+	s.out = append(s.out, archive.UpdateInputEntry{
+		Path: arcPath, Source: source, Directory: false, Size: digest.Size, StatSize: info.Size(),
+		MTimeNano: info.ModTime().UnixNano(), CRC32: digest.CRC32, SHA256: digest.SHA256,
+		Identity: inspected.Identity.String(), ParentIdentity: parentID,
+	})
+	return nil
+}
+
+func (s *updateInputScan) scanDir(rel safefs.RelativePath, arcPath, source string, inspected safefs.StageEntry, parentID string) *Error {
+	info, lerr := os.Lstat(source)
+	if lerr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return s.changed(source, "the input directory metadata changed")
+	}
+	if perr := s.verifyParentPath(source, parentID); perr != nil {
+		return perr
+	}
+	dirStage, dirID, derr := pinUpdateInputDir(source)
+	if derr != nil {
+		return s.changed(source, "the input directory can not be opened")
+	}
+	defer dirStage.Close()
+	if dirID != inspected.Identity.String() {
+		return s.changed(source, "the input directory identity changed")
+	}
+	s.out = append(s.out, archive.UpdateInputEntry{
+		Path: arcPath, Source: source, Directory: true, StatSize: info.Size(),
+		MTimeNano: info.ModTime().UnixNano(), Identity: dirID, ParentIdentity: parentID,
+	})
+	handle, herr := dirStage.InheritHandle()
+	if herr != nil {
+		return s.changed(source, "the input directory handle is unavailable")
+	}
+	children, rerr := handle.ReadDir(-1)
+	_ = handle.Close()
+	if rerr != nil {
+		if s.stage == "run" {
+			return s.changed(source, "the input directory is unreadable")
+		}
+		return &Error{Code: CodeIO, Stage: "source", Path: source, Message: "can't read an update input directory", ExitCode: -1}
+	}
+	sort.Slice(children, func(i, j int) bool { return children[i].Name() < children[j].Name() })
+	for _, child := range children {
+		if err := s.ctx.Err(); err != nil {
+			return contextError(s.stage, source, err)
+		}
+		name := child.Name()
+		childArc := arcPath + "/" + name
+		childPath := filepath.Join(source, name)
+		if aerr := s.addPath(childArc, childPath); aerr != nil {
+			return aerr
+		}
+		childRel, perr := safefs.ParseRelativePath(name)
+		if perr != nil {
+			return s.kindError(childPath, safefs.OutputOther)
+		}
+		childEntry, ierr := dirStage.Inspect(childRel)
+		if ierr != nil {
+			if s.stage == "run" {
+				return s.changed(childPath, "the input member is unavailable")
+			}
+			return &Error{Code: CodeSourceChanged, Stage: "plan", Path: childPath, Message: "an update input changed while the plan was computed; re-plan", ExitCode: -1}
+		}
+		if err := s.checkExpected(childArc, childPath, childEntry, dirID); err != nil {
+			return err
+		}
+		switch childEntry.Kind {
+		case safefs.OutputFile:
+			if err := s.scanFile(dirStage, childRel, childArc, childPath, childEntry, dirID); err != nil {
+				return err
+			}
+		case safefs.OutputDir:
+			if err := s.scanDir(childRel, childArc, childPath, childEntry, dirID); err != nil {
+				return err
+			}
+		default:
+			return s.kindError(childPath, childEntry.Kind)
+		}
+	}
+	infoAfter, aerr := os.Lstat(source)
+	if aerr != nil || infoAfter.Mode()&os.ModeSymlink != 0 || !infoAfter.IsDir() || !os.SameFile(info, infoAfter) || !infoAfter.ModTime().Equal(info.ModTime()) {
+		return s.changed(source, "the input directory changed while it was scanned")
+	}
+	if perr := s.verifyParentPath(source, parentID); perr != nil {
+		return perr
+	}
+	check, checkID, cerr := pinUpdateInputDir(source)
+	if cerr != nil || checkID != dirID {
+		if check != nil {
+			check.Close()
+		}
+		return s.changed(source, "the input directory was replaced while it was scanned")
+	}
+	check.Close()
+	return nil
+}
+
+// digestUpdateInputReader streams one already-verified input handle with the
+// shared constant-buffer reader; context cancellation and timeouts keep their
+// own codes instead of being reported as a stale plan.
+func digestUpdateInputReader(ctx context.Context, r io.Reader, path, stage string) (stagedDigest, *Error) {
+	digest, err := digestReader(ctx, r, "an update input")
+	if err == nil {
+		return digest, nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return stagedDigest{}, &Error{Code: CodeTimeout, Stage: stage, Path: path, Message: "update input verification timed out", ExitCode: -1}
+	}
+	if errors.Is(err, context.Canceled) {
+		return stagedDigest{}, contextError(stage, path, err)
+	}
+	return stagedDigest{}, &Error{Code: CodeIO, Stage: stage, Path: path, Message: "can't read an update input", ExitCode: -1}
+}
+
+// scanUpdateInputs expands and hashes the update input tree. Plan passes a nil
+// expected binding to compute and freeze one; Run passes the frozen binding so
+// each member is verified before its bytes are read. stage selects Plan
+// (SourceChanged) or Run (PlanStale) change errors; ctx and quota errors keep
+// their own codes.
+func scanUpdateInputs(ctx context.Context, inputs []archive.UpdateInput, limits *resourcebudget.ListingLimits, expected *archive.UpdateInputBinding, stage string) ([]archive.UpdateInputEntry, *Error) {
+	meter, merr := newListingMeter(limits)
+	if merr != nil {
+		return nil, quotaErrorFromBudget(stage, "", merr)
+	}
+	scan := &updateInputScan{ctx: ctx, stage: stage, meter: meter, out: make([]archive.UpdateInputEntry, 0, len(inputs)*2)}
+	if expected != nil {
+		scan.expected = make(map[string]archive.UpdateInputBindingEntry, len(expected.Entries))
+		for _, e := range expected.Entries {
+			scan.expected[e.Path] = e
+		}
+	}
+	for _, in := range inputs {
+		if err := ctx.Err(); err != nil {
+			return nil, contextError(stage, in.Source, err)
+		}
+		if err := scan.addPath(in.Path, in.Source); err != nil {
+			return nil, err
+		}
+		if err := scan.scanTop(in); err != nil {
+			return nil, err
+		}
+	}
+	return scan.out, nil
+}
+
+// updateTopInputEntries picks the top-level entries for the pure plan-time
+// structural validation.
+func updateTopInputEntries(inputs []archive.UpdateInput, entries []archive.UpdateInputEntry) []archive.UpdateInputEntry {
+	byPath := make(map[string]archive.UpdateInputEntry, len(entries))
+	for _, e := range entries {
+		byPath[e.Path] = e
+	}
+	out := make([]archive.UpdateInputEntry, 0, len(inputs))
+	for _, in := range inputs {
+		if e, ok := byPath[in.Path]; ok && e.Source == in.Source {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 func updateStageInputs(spec archive.UpdateSpec, entries []archive.UpdateInputEntry) ([]UpdateStageInput, *Error) {
@@ -1729,12 +1936,20 @@ func (e *Engine) runUpdate(ctx context.Context, plan archive.OperationPlan, opts
 	if oeErr != nil {
 		return archive.RunResult{}, oeErr
 	}
-	inputEntries, ierr2 := buildUpdateInputEntries(runCtx, update.Inputs, e.listingLimits())
+	inputEntries, ierr2 := scanUpdateInputs(runCtx, update.Inputs, e.listingLimits(), update.InputBinding, "run")
 	if ierr2 != nil {
 		if ee := asEngineError(ierr2, "run"); ee.Code == CodeCancelled {
 			return canceledRunResult(plan), nil
 		}
 		return archive.RunResult{}, asEngineError(ierr2, "run")
+	}
+	if len(update.Inputs) > 0 {
+		// Re-verify the freshly hashed real input tree item by item against the
+		// frozen plan binding. The frozen binding is never accepted as proof: a
+		// mismatch is PlanStale and nothing is staged or published.
+		if berr := archive.CheckUpdateInputBinding(update.InputBinding, inputEntries); berr != nil {
+			return archive.RunResult{}, &Error{Code: CodePlanStale, Stage: "run", Path: finalPath, Message: "plan is stale: " + berr.Error() + "; re-plan", ExitCode: -1}
+		}
 	}
 	resolved, rerr2 := archive.ResolveUpdate(oldEntries, inputEntries, *update)
 	if rerr2 != nil {

@@ -1,7 +1,9 @@
 package archive
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -47,6 +49,11 @@ const (
 // stable sentinel so the host can map it to its PathConflict code without
 // parsing plugin-side error text.
 var ErrUpdatePathConflict = errors.New("archive: update path conflict")
+
+// ErrUpdateInputChanged marks a freshly re-read input tree that no longer
+// matches the content binding frozen into the approved plan. The host maps it
+// to CodePlanStale: the old archive is not touched and nothing is published.
+var ErrUpdateInputChanged = errors.New("archive: update input content changed")
 
 // Valid reports whether m is one of the four supported update modes.
 func (m UpdateMode) Valid() bool {
@@ -94,17 +101,45 @@ type UpdateRequest struct {
 // UpdateSpec is the frozen, serializable update portion of OperationPlan. Every
 // field is included in the plan digest. It contains no password or secret.
 type UpdateSpec struct {
-	Mode               UpdateMode      `json:"mode,omitempty"`
-	Inputs             []UpdateInput   `json:"inputs,omitempty"`
-	DeleteIndices      []uint32        `json:"deleteIndices,omitempty"`
-	Renames            []UpdateRename  `json:"renames,omitempty"`
-	Comments           []UpdateComment `json:"comments,omitempty"`
-	SourceSHA256       string          `json:"sourceSha256"`
-	SourceSize         int64           `json:"sourceSize"`
-	SourceMTimeNano    int64           `json:"sourceMTimeNano"`
-	TargetIdentity     string          `json:"targetIdentity"`
-	TargetRootIdentity string          `json:"targetRootIdentity"`
-	SourceEncrypted    bool            `json:"sourceEncrypted"`
+	Mode          UpdateMode      `json:"mode,omitempty"`
+	Inputs        []UpdateInput   `json:"inputs,omitempty"`
+	DeleteIndices []uint32        `json:"deleteIndices,omitempty"`
+	Renames       []UpdateRename  `json:"renames,omitempty"`
+	Comments      []UpdateComment `json:"comments,omitempty"`
+	// InputBinding freezes the full approved input tree: canonical source
+	// paths, archive mapping paths, kinds, sizes, mtimes and content SHA-256.
+	// It is computed by Plan from the real filesystem and is part of the plan
+	// digest; Run re-reads the inputs and requires an exact match. It never
+	// carries content bytes, passwords or private snapshot paths.
+	InputBinding       *UpdateInputBinding `json:"inputBinding,omitempty"`
+	SourceSHA256       string              `json:"sourceSha256"`
+	SourceSize         int64               `json:"sourceSize"`
+	SourceMTimeNano    int64               `json:"sourceMTimeNano"`
+	TargetIdentity     string              `json:"targetIdentity"`
+	TargetRootIdentity string              `json:"targetRootIdentity"`
+	SourceEncrypted    bool                `json:"sourceEncrypted"`
+}
+
+// UpdateInputBindingEntry is one frozen member of the approved input tree.
+// Files carry Size, CRC32 and SHA256; directories carry no content digest.
+type UpdateInputBindingEntry struct {
+	Path           string `json:"path"`
+	Source         string `json:"source"`
+	Directory      bool   `json:"directory,omitempty"`
+	Size           int64  `json:"size"`
+	MTimeNano      int64  `json:"mtimeNano"`
+	CRC32          uint32 `json:"crc32,omitempty"`
+	SHA256         string `json:"sha256,omitempty"`
+	Identity       string `json:"identity"`
+	ParentIdentity string `json:"parentIdentity"`
+}
+
+// UpdateInputBinding is the canonical frozen content binding of the approved
+// update input tree. Entries are sorted by archive path and SHA256 is the
+// SHA-256 of the canonical JSON encoding of Entries.
+type UpdateInputBinding struct {
+	Entries []UpdateInputBindingEntry `json:"entries"`
+	SHA256  string                    `json:"sha256"`
 }
 
 // Clone deep-copies the mutable slices of an UpdateSpec. Directories/values
@@ -115,6 +150,11 @@ func (s UpdateSpec) Clone() UpdateSpec {
 	out.DeleteIndices = append([]uint32(nil), s.DeleteIndices...)
 	out.Renames = append([]UpdateRename(nil), s.Renames...)
 	out.Comments = append([]UpdateComment(nil), s.Comments...)
+	if s.InputBinding != nil {
+		binding := *s.InputBinding
+		binding.Entries = append([]UpdateInputBindingEntry(nil), s.InputBinding.Entries...)
+		out.InputBinding = &binding
+	}
 	return out
 }
 
@@ -184,6 +224,12 @@ type UpdateInputEntry struct {
 	MTimeNano int64
 	CRC32     uint32
 	SHA256    string
+	// Identity is the host stable identity of the entry (safefs.FileIdentity
+	// text). ParentIdentity is the identity of the directory that contains it
+	// (for a top-level input, the pinned parent directory). Run verifies both
+	// before reading any bytes so a replaced path can not redirect reads.
+	Identity       string
+	ParentIdentity string
 }
 
 // UpdateExpectedEntry is one entry of the expected final content tree. FromOld
@@ -427,11 +473,190 @@ func validLowerHex64(s string) bool {
 	return err == nil
 }
 
+// validUpdateIdentity checks the stable text form of safefs.FileIdentity
+// (v1:<16 hex volume>:<32 hex id>) without importing the filesystem package
+// into the pure archive model.
+func validUpdateIdentity(s string) bool {
+	if len(s) != 3+16+1+32 || !strings.HasPrefix(s, "v1:") || s[19] != ':' || strings.ToLower(s) != s {
+		return false
+	}
+	_, err := hex.DecodeString(s[3:19] + s[20:])
+	return err == nil
+}
+
+func updateInputBindingDigest(entries []UpdateInputBindingEntry) string {
+	// Stream one canonical JSON object per entry into the hasher instead of
+	// materializing the whole tree as one extra JSON buffer. Entries are
+	// sorted, newline-delimited JSON values are unambiguous, and the encoder
+	// escapes control characters inside strings.
+	h := sha256.New()
+	enc := json.NewEncoder(h)
+	for _, e := range entries {
+		if err := enc.Encode(e); err != nil {
+			return ""
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// UpdateInputBindingFromEntries canonicalizes a freshly scanned input tree
+// into the frozen binding shape: entries sorted by archive path, each pinning
+// the canonical source path, the mapping path, the kind, size, mtime and
+// content digest. Files must carry a valid SHA-256; directories carry none.
+func UpdateInputBindingFromEntries(entries []UpdateInputEntry) (UpdateInputBinding, error) {
+	out := UpdateInputBinding{Entries: make([]UpdateInputBindingEntry, 0, len(entries))}
+	for _, e := range entries {
+		if err := ValidateUpdatePath(e.Path); err != nil {
+			return UpdateInputBinding{}, err
+		}
+		if err := validateAbsPath("update input", e.Source); err != nil {
+			return UpdateInputBinding{}, err
+		}
+		if !validUpdateIdentity(e.Identity) {
+			return UpdateInputBinding{}, fmt.Errorf("%w: an update input has no valid stable identity", ErrInvalid)
+		}
+		if !validUpdateIdentity(e.ParentIdentity) {
+			return UpdateInputBinding{}, fmt.Errorf("%w: an update input has no valid parent identity", ErrInvalid)
+		}
+		be := UpdateInputBindingEntry{
+			Path: e.Path, Source: e.Source, Directory: e.Directory, Size: e.Size,
+			MTimeNano: e.MTimeNano, CRC32: e.CRC32, SHA256: e.SHA256,
+			Identity: e.Identity, ParentIdentity: e.ParentIdentity,
+		}
+		if e.Directory {
+			be.Size, be.CRC32, be.SHA256 = 0, 0, ""
+		} else if e.Size < 0 || !validLowerHex64(e.SHA256) {
+			return UpdateInputBinding{}, fmt.Errorf("%w: an update input file has no valid content digest", ErrInvalid)
+		}
+		out.Entries = append(out.Entries, be)
+	}
+	sort.Slice(out.Entries, func(i, j int) bool { return out.Entries[i].Path < out.Entries[j].Path })
+	for i := 1; i < len(out.Entries); i++ {
+		if out.Entries[i].Path == out.Entries[i-1].Path {
+			return UpdateInputBinding{}, fmt.Errorf("%w: duplicate update input binding path", ErrInvalid)
+		}
+	}
+	out.SHA256 = updateInputBindingDigest(out.Entries)
+	return out, nil
+}
+
+// CheckUpdateInputBinding re-derives the canonical binding from freshly read
+// input entries and requires it to equal the frozen plan binding item by item.
+// It never skips hashing: callers must pass entries re-read from the real
+// inputs. A mismatch returns ErrUpdateInputChanged.
+func CheckUpdateInputBinding(binding *UpdateInputBinding, entries []UpdateInputEntry) error {
+	if binding == nil {
+		return fmt.Errorf("%w: update input binding is missing", ErrInvalid)
+	}
+	actual, err := UpdateInputBindingFromEntries(entries)
+	if err != nil {
+		return err
+	}
+	if binding.SHA256 != actual.SHA256 || len(binding.Entries) != len(actual.Entries) {
+		return fmt.Errorf("%w: update input tree changed after the plan was approved", ErrUpdateInputChanged)
+	}
+	for i := range actual.Entries {
+		if binding.Entries[i] != actual.Entries[i] {
+			return fmt.Errorf("%w: update input %q changed after the plan was approved", ErrUpdateInputChanged, actual.Entries[i].Path)
+		}
+	}
+	return nil
+}
+
+// validateUpdateInputBinding checks the frozen binding's pure invariants: it
+// is required exactly when the spec carries inputs, its digest matches its
+// entries, every top-level input is pinned verbatim and every recursive member
+// maps under exactly one top-level directory input with the same relative
+// suffix in both the source tree and the archive mapping.
+func validateUpdateInputBinding(b *UpdateInputBinding, inputs []UpdateInput) error {
+	if len(inputs) == 0 {
+		if b != nil {
+			return fmt.Errorf("%w: an update without inputs must not carry an input binding", ErrInvalid)
+		}
+		return nil
+	}
+	if b == nil {
+		return fmt.Errorf("%w: update inputs require a frozen input binding", ErrInvalid)
+	}
+	if len(b.Entries) < len(inputs) {
+		return fmt.Errorf("%w: the input binding does not cover every update input", ErrInvalid)
+	}
+	if !validLowerHex64(b.SHA256) {
+		return fmt.Errorf("%w: update input binding digest is invalid", ErrInvalid)
+	}
+	if updateInputBindingDigest(b.Entries) != b.SHA256 {
+		return fmt.Errorf("%w: update input binding digest does not match its entries", ErrInvalid)
+	}
+	byPath := make(map[string]UpdateInputBindingEntry, len(b.Entries))
+	for i, e := range b.Entries {
+		if i > 0 && b.Entries[i-1].Path >= e.Path {
+			return fmt.Errorf("%w: update input binding entries are not strictly sorted by path", ErrInvalid)
+		}
+		if err := ValidateUpdatePath(e.Path); err != nil {
+			return fmt.Errorf("update input binding: %w", err)
+		}
+		if err := validateAbsPath("update input", e.Source); err != nil {
+			return fmt.Errorf("update input binding: %w", err)
+		}
+		if !validUpdateIdentity(e.Identity) {
+			return fmt.Errorf("%w: an update input binding entry has no valid stable identity", ErrInvalid)
+		}
+		if !validUpdateIdentity(e.ParentIdentity) {
+			return fmt.Errorf("%w: an update input binding entry has no valid parent identity", ErrInvalid)
+		}
+		if e.Directory {
+			if e.Size != 0 || e.CRC32 != 0 || e.SHA256 != "" {
+				return fmt.Errorf("%w: a directory input binding entry must not carry content", ErrInvalid)
+			}
+		} else if e.Size < 0 || !validLowerHex64(e.SHA256) {
+			return fmt.Errorf("%w: an update input binding file has an invalid size or digest", ErrInvalid)
+		}
+		byPath[e.Path] = e
+	}
+	top := make(map[string]UpdateInputBindingEntry, len(inputs))
+	for _, in := range inputs {
+		e, ok := byPath[in.Path]
+		if !ok || e.Source != in.Source {
+			return fmt.Errorf("%w: the input binding does not pin the top-level input %q", ErrInvalid, in.Path)
+		}
+		top[in.Path] = e
+	}
+	for _, e := range b.Entries {
+		if _, isTop := top[e.Path]; isTop {
+			continue
+		}
+		matched := false
+		for _, in := range inputs {
+			t := top[in.Path]
+			if !t.Directory {
+				continue
+			}
+			pathPrefix := in.Path + "/"
+			srcPrefix := in.Source + string(filepath.Separator)
+			if !strings.HasPrefix(e.Path, pathPrefix) || !strings.HasPrefix(e.Source, srcPrefix) {
+				continue
+			}
+			if strings.TrimPrefix(e.Path, pathPrefix) != filepath.ToSlash(strings.TrimPrefix(e.Source, srcPrefix)) {
+				return fmt.Errorf("%w: the input binding maps %q to a different archive member", ErrInvalid, e.Source)
+			}
+			matched = true
+			break
+		}
+		if !matched {
+			return fmt.Errorf("%w: the input binding contains a member %q outside the top-level inputs", ErrInvalid, e.Path)
+		}
+	}
+	return nil
+}
+
 // Validate checks the frozen update spec's pure invariants. Source and target
 // identities are opaque pinned strings validated for basic shape here; the
 // enginehost Plan computes and verifies them.
 func (s UpdateSpec) Validate() error {
 	if err := validateUpdateActions(s.Mode, s.Inputs, s.DeleteIndices, s.Renames, s.Comments); err != nil {
+		return err
+	}
+	if err := validateUpdateInputBinding(s.InputBinding, s.Inputs); err != nil {
 		return err
 	}
 	if !validLowerHex64(s.SourceSHA256) {

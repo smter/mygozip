@@ -253,6 +253,15 @@ func TestCloneOperationPlanDeepCopiesUpdate(t *testing.T) {
 			TargetIdentity:     "v1:0000000000000001:00000000000000000000000000000002",
 			TargetRootIdentity: "v1:0000000000000001:00000000000000000000000000000003",
 			SourceEncrypted:    true,
+			InputBinding: &archive.UpdateInputBinding{
+				Entries: []archive.UpdateInputBindingEntry{{
+					Path: "a.txt", Source: "/abs/a.txt", Size: 3, MTimeNano: 11, CRC32: 7,
+					SHA256:         strings.Repeat("c", 64),
+					Identity:       "v1:0000000000000001:00000000000000000000000000000004",
+					ParentIdentity: "v1:0000000000000001:00000000000000000000000000000001",
+				}},
+				SHA256: strings.Repeat("e", 64),
+			},
 		},
 	}
 	clone := cloneOperationPlan(plan)
@@ -271,10 +280,22 @@ func TestCloneOperationPlanDeepCopiesUpdate(t *testing.T) {
 	clone.Update.Renames[0].Path = "tampered.txt"
 	clone.Update.Comments[0].Comment = "tampered"
 	clone.Update.SourceSHA256 = strings.Repeat("b", 64)
+	if clone.Update.InputBinding == nil || clone.Update.InputBinding == plan.Update.InputBinding {
+		t.Fatalf("clone did not copy the input binding pointer: %+v", clone.Update.InputBinding)
+	}
+	clone.Update.InputBinding.Entries[0].Path = "tampered.txt"
+	clone.Update.InputBinding.Entries[0].SHA256 = strings.Repeat("f", 64)
+	clone.Update.InputBinding.Entries[0].Identity = "v1:0000000000000001:00000000000000000000000000000009"
+	clone.Update.InputBinding.SHA256 = strings.Repeat("f", 64)
 	if plan.Update.Mode != archive.UpdateAddAndReplace || plan.Update.Inputs[0].Source != "/abs/a.txt" ||
 		plan.Update.DeleteIndices[0] != 1 || plan.Update.Renames[0].Path != "renamed.txt" ||
 		plan.Update.Comments[0].Comment != "note" || plan.Update.SourceSHA256 != strings.Repeat("a", 64) {
 		t.Fatalf("mutating clone changed original Update: %+v", plan.Update)
+	}
+	if plan.Update.InputBinding.Entries[0].Path != "a.txt" || plan.Update.InputBinding.Entries[0].SHA256 != strings.Repeat("c", 64) ||
+		plan.Update.InputBinding.Entries[0].Identity != "v1:0000000000000001:00000000000000000000000000000004" ||
+		plan.Update.InputBinding.SHA256 != strings.Repeat("e", 64) {
+		t.Fatalf("mutating clone changed original input binding: %+v", plan.Update.InputBinding)
 	}
 }
 

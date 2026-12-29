@@ -10,22 +10,30 @@
 # SHA256SUMS.
 #
 # What it does, in order:
-#   1. fetches the pinned official x64 MSIX (fetch-windows-release-deps.sh) and
+#   1. makes sure node_modules/mygo-cli exists: mygo.config.ts imports
+#      defineConfig from mygo-cli, which a clean checkout does not have. When
+#      it is missing the script runs `bun install --frozen-lockfile` if Bun is
+#      available and fails with a clear message otherwise;
+#   2. fetches the pinned official x64 MSIX (fetch-windows-release-deps.sh) and
 #      verifies the pinned hashes; never the source-built win-experiment Core;
-#   2. builds native/worker as engine-worker.exe (CGO_ENABLED=0, GOOS=windows,
+#   3. builds native/worker as engine-worker.exe (CGO_ENABLED=0, GOOS=windows,
 #      GOARCH=amd64, -trimpath) and stages it beside the Core DLLs;
-#   3. writes the basic engine-build.json (write-windows-manifest.mjs, origin
+#   4. writes the basic engine-build.json (write-windows-manifest.mjs, origin
 #      official-msix-amd64, adapter readOnly), dumps the live capabilities from
 #      the worker itself (Wine off Windows, native on Windows) and merges the
 #      full host-Hello fields (source/patches/artifacts/capabilities);
-#   4. stages resources/windows-amd64/bin (which mygo installs next to the
+#   5. stages resources/windows-amd64/bin (which mygo installs next to the
 #      executable as bin/), builds MyGoZip.exe with mygo, and removes the
 #      staged resources again;
-#   5. assembles the zip, SHA256SUMS, an outer .sha256 and prints PE info.
+#   6. assembles the zip, SHA256SUMS, an outer .sha256 and prints PE info.
 #
 # The Windows host write gate is closed, so the adapter is readOnly
 # (inspect/test only). The build is unsigned: no Authenticode, installer or
 # MSIX.
+#
+# Requires Go 1.27.3, Node.js 22.6 or later, Bun (to install the locked Node
+# dependencies when node_modules/mygo-cli is missing), Python 3, and network
+# access to github.com and the npm registry on a clean checkout.
 #
 # All private state stays under --work (default tmp/volce-release-windows/work)
 # and --out (default tmp/volce-release-windows/out). HOME/TMPDIR/GOCACHE/GOPATH
@@ -56,7 +64,7 @@ while [ $# -gt 0 ]; do
     --work) [ $# -ge 2 ] || { echo "package-windows: --work needs a value" >&2; exit 2; }; WORK=$2; shift 2 ;;
     --core-dir) [ $# -ge 2 ] || { echo "package-windows: --core-dir needs a value" >&2; exit 2; }; CORE_DIR=$2; shift 2 ;;
     --commit) [ $# -ge 2 ] || { echo "package-windows: --commit needs a value" >&2; exit 2; }; COMMIT=$2; shift 2 ;;
-    -h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,51p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "package-windows: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -98,6 +106,20 @@ go version
 node --version
 "$PY" --version
 echo "root=$ROOT version=$VERSION commit=$COMMIT windows=$IS_WINDOWS"
+
+# mygo.config.ts imports defineConfig from mygo-cli, which a clean checkout
+# does not have. Node resolves node_modules upward, so a clean tree inside a
+# parent that has node_modules can hide the missing dependency; check the
+# repository root explicitly and install the locked dependencies with Bun.
+if [ ! -d "$ROOT/node_modules/mygo-cli" ]; then
+  if command -v bun >/dev/null 2>&1; then
+    say "installing locked Node dependencies (bun install --frozen-lockfile)"
+    ( cd "$ROOT" && bun install --frozen-lockfile )
+  else
+    die "node_modules/mygo-cli is missing and Bun is not available; install Bun and run 'bun install --frozen-lockfile' in the repository root"
+  fi
+fi
+[ -d "$ROOT/node_modules/mygo-cli" ] || die "node_modules/mygo-cli is still missing after bun install"
 
 SHARED_GOMODCACHE=${GOMODCACHE:-$(go env GOMODCACHE)}
 rm -rf "$WORK"
@@ -295,11 +317,12 @@ This package was built from the MyGoZip source repository
 
 ## Rebuild from source
 
-Prerequisites: Go 1.27.3, Node.js 22.6 or later, Python 3, Git, and network
-access to github.com (NanaZip release asset and Go modules). On Windows run in
-Git Bash; on non-Windows hosts a working Wine is needed to execute
-`engine-worker.exe --dump-capabilities` (on a Windows host, for example a
-windows-latest CI runner, the worker runs natively).
+Prerequisites: Go 1.27.3, Node.js 22.6 or later, Bun (to install the locked
+Node dependencies on a clean checkout), Python 3, Git, and network access to
+github.com and the npm registry (NanaZip release asset, Go modules and
+mygo-cli). On Windows run in Git Bash; on non-Windows hosts a working Wine is
+needed to execute `engine-worker.exe --dump-capabilities` (on a Windows host,
+for example a windows-latest CI runner, the worker runs natively).
 
 ```sh
 git clone https://github.com/smter/mygozip
@@ -308,8 +331,9 @@ git checkout __COMMIT__
 bash native/scripts/package-windows.sh --out <dir>
 ```
 
-The script fetches the pinned official NanaZip 7.0.1935.0 MSIX and verifies
-its SHA-256 and byte size against `native/windows/release-pin.json`, builds the
+The script runs `bun install --frozen-lockfile` when `node_modules/mygo-cli` is
+missing, fetches the pinned official NanaZip 7.0.1935.0 MSIX and verifies its
+SHA-256 and byte size against `native/windows/release-pin.json`, builds the
 worker and the app, dumps the live capabilities from the worker, writes the
 full `engine-build.json`, and assembles the zip and `SHA256SUMS`.
 

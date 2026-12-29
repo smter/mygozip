@@ -257,8 +257,10 @@ func TestSfxWindowsRealExtractSmartAndDefaultGates(t *testing.T) {
 	_ = writer.Close()
 	if cleanup, err := root.Cleanup(stage); err != nil {
 		t.Fatalf("Cleanup: %v", err)
-	} else if cleanup != (safefs.Cleanup{}) {
-		t.Logf("cleanup result: %+v", cleanup)
+	} else if cleanup.Files != 0 || cleanup.Links != 0 || cleanup.Dirs > 1 {
+		// Cleanup counts the stage directory itself as one directory; no
+		// rejected operation may have created files, links or extra dirs.
+		t.Fatalf("SFX rejected writes left staged entries: %+v", cleanup)
 	}
 }
 
@@ -543,6 +545,127 @@ func TestSfxWindowsStageInheritIdentityAndPrivateDACL(t *testing.T) {
 	if r, err := safefs.OpenRoot(link, safefs.RootOptions{}); err == nil {
 		_ = r.Close()
 		t.Fatal("safefs.OpenRoot accepted a reparse-point target")
+	}
+}
+
+func TestSfxWindowsResidentReaderHashRejected(t *testing.T) {
+	bin, moduleDir := sfxWindowsWorker(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	sfx := sfxOpenEngine(t, SfxEngineOptions{WorkerPath: bin, ModuleDir: moduleDir})
+	if sfx.client == nil {
+		t.Fatal("SFX engine has no resident reader client")
+	}
+	if sfx.client.stageInherited {
+		t.Fatal("SFX resident reader inherited a stage")
+	}
+	input := filepath.Join(t.TempDir(), "reader-hash.txt")
+	if err := os.WriteFile(input, []byte("reader-mode\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// The SFX resident reader must reject package-internal hashing before any
+	// request is sent; a missing mode would make this real worker compute it.
+	before := sfxClientNextSeq(sfx.client)
+	res, err := sfx.client.Hash(ctx, HashRequest{Inputs: []string{input}, Algorithms: []string{"CRC32"}}, nil)
+	if err == nil {
+		t.Fatalf("SFX resident reader hash succeeded: %+v; want Unsupported", res)
+	}
+	if sfxErrCode(t, err) != CodeUnsupported {
+		t.Fatalf("SFX resident reader hash = %v; want Unsupported", err)
+	}
+	if after := sfxClientNextSeq(sfx.client); after != before {
+		t.Fatalf("SFX resident reader hash sent a request: nextSeq %d -> %d", before, after)
+	}
+	if len(res.Files) != 0 || len(res.Failures) != 0 {
+		t.Fatalf("SFX resident reader hash returned data: %+v", res)
+	}
+	if sfx.client.mode != engineModeSFX {
+		t.Fatalf("SFX resident reader mode = %v; want SFX", sfx.client.mode)
+	}
+
+	// The default engine keeps the normal reader mode and can hash the same
+	// input through the same package-internal entry point.
+	def, err := OpenEngine(ctx, EngineOptions{WorkerPath: bin, ModuleDir: moduleDir})
+	if err != nil {
+		t.Fatalf("OpenEngine(default): %v", err)
+	}
+	defer def.Close()
+	if def.client.mode != engineModeNormal {
+		t.Fatalf("default resident reader mode = %v; want normal", def.client.mode)
+	}
+	defRes, derr := def.client.Hash(ctx, HashRequest{Inputs: []string{input}, Algorithms: []string{"CRC32"}}, nil)
+	if derr != nil {
+		t.Fatalf("default resident reader hash: %v", derr)
+	}
+	if len(defRes.Files) != 1 || defRes.Files[0].Path != input || len(defRes.Files[0].Digests) == 0 ||
+		defRes.Files[0].Digests[0].Algorithm != "CRC32" || defRes.Files[0].Digests[0].Hex == "" {
+		t.Fatalf("default resident reader hash result = %+v", defRes)
+	}
+}
+
+func TestSfxWindowsReaderModePerInstance(t *testing.T) {
+	bin, moduleDir := sfxWindowsWorker(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	sfxA := sfxOpenEngine(t, SfxEngineOptions{WorkerPath: bin, ModuleDir: moduleDir})
+	sfxB := sfxOpenEngine(t, SfxEngineOptions{WorkerPath: bin, ModuleDir: moduleDir})
+	normal, err := OpenEngine(ctx, EngineOptions{WorkerPath: bin, ModuleDir: moduleDir})
+	if err != nil {
+		t.Fatalf("OpenEngine(default): %v", err)
+	}
+	defer normal.Close()
+
+	input := filepath.Join(t.TempDir(), "per-instance.txt")
+	if err := os.WriteFile(input, []byte("per-instance\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	clients := []*Client{sfxA.client, sfxB.client, normal.client}
+	before := make([]uint64, len(clients))
+	for i, c := range clients {
+		before[i] = sfxClientNextSeq(c)
+	}
+	type outcome struct {
+		res HashResult
+		err error
+		seq uint64
+	}
+	outcomes := make([]outcome, len(clients))
+	var wg sync.WaitGroup
+	for i, c := range clients {
+		wg.Add(1)
+		go func(i int, c *Client) {
+			defer wg.Done()
+			outcomes[i].res, outcomes[i].err = c.Hash(ctx, HashRequest{Inputs: []string{input}, Algorithms: []string{"CRC32"}}, nil)
+			outcomes[i].seq = sfxClientNextSeq(c)
+		}(i, c)
+	}
+	wg.Wait()
+
+	for i := 0; i < 2; i++ {
+		if outcomes[i].err == nil {
+			t.Fatalf("SFX instance %d hash succeeded: %+v; want Unsupported", i, outcomes[i].res)
+		}
+		if sfxErrCode(t, outcomes[i].err) != CodeUnsupported {
+			t.Fatalf("SFX instance %d hash = %v; want Unsupported", i, outcomes[i].err)
+		}
+		if outcomes[i].seq != before[i] {
+			t.Fatalf("SFX instance %d hash sent a request: nextSeq %d -> %d", i, before[i], outcomes[i].seq)
+		}
+		if len(outcomes[i].res.Files) != 0 || len(outcomes[i].res.Failures) != 0 {
+			t.Fatalf("SFX instance %d hash returned data: %+v", i, outcomes[i].res)
+		}
+	}
+	if outcomes[2].err != nil {
+		t.Fatalf("default instance hash: %v", outcomes[2].err)
+	}
+	if len(outcomes[2].res.Files) != 1 || len(outcomes[2].res.Files[0].Digests) == 0 {
+		t.Fatalf("default instance hash result = %+v", outcomes[2].res)
+	}
+	if sfxA.client.mode != engineModeSFX || sfxB.client.mode != engineModeSFX || normal.client.mode != engineModeNormal {
+		t.Fatalf("reader modes leaked: sfxA=%v sfxB=%v normal=%v", sfxA.client.mode, sfxB.client.mode, normal.client.mode)
 	}
 }
 

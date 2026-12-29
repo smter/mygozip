@@ -103,7 +103,11 @@ func openEngine(ctx context.Context, opts EngineOptions, mode engineMode) (*Engi
 	if perr != nil {
 		return nil, perr
 	}
-	client, err := Start(opts.WorkerPath, opts.ModuleDir)
+	// The resident reader inherits the immutable engine mode. Default
+	// OpenEngine still starts a normal client; an SFX engine's reader is an
+	// SFX client, so package-internal hashing cannot bypass the extract-only
+	// admission.
+	client, err := startWorkerMode(opts.WorkerPath, opts.ModuleDir, nil, mode)
 	if err != nil {
 		return nil, err
 	}

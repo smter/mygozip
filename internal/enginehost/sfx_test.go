@@ -90,13 +90,26 @@ func TestSfxClientStageWriteAllowedIsPerModeAndOperation(t *testing.T) {
 
 func TestSfxClientHashIsRejected(t *testing.T) {
 	c := &Client{mode: engineModeSFX}
-	_, err := c.Hash(context.Background(), HashRequest{Inputs: []string{"/tmp/a"}, Algorithms: []string{"CRC32"}}, nil)
+	before := sfxClientNextSeq(c)
+	res, err := c.Hash(context.Background(), HashRequest{Inputs: []string{"/tmp/a"}, Algorithms: []string{"CRC32"}}, nil)
 	if err == nil {
 		t.Fatal("SFX client hash must be rejected")
 	}
 	if ee, ok := err.(*Error); !ok || ee.Code != CodeUnsupported {
 		t.Fatalf("SFX client hash error = %v; want Unsupported", err)
 	}
+	if after := sfxClientNextSeq(c); after != before {
+		t.Fatalf("SFX client hash sent a request: nextSeq %d -> %d", before, after)
+	}
+	if len(res.Files) != 0 || len(res.Failures) != 0 {
+		t.Fatalf("SFX client hash returned data: %+v", res)
+	}
+}
+
+func sfxClientNextSeq(c *Client) uint64 {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	return c.nextSeq
 }
 
 func TestSfxEnginePlanAndRunRejectNonReadExtractOperations(t *testing.T) {

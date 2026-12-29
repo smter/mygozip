@@ -27,6 +27,9 @@ type createForm struct {
 	commandID command.ID
 	inputs    []string
 	dir       string
+	// sel is the explicit path selection for a shell-triggered create; nil
+	// means the active pane's selection is the source.
+	sel *command.Selection
 
 	archivePath      *ui.Signal[string]
 	format           *ui.Signal[string]
@@ -401,6 +404,14 @@ func (c *Controller) openCreateDialog(p *Pane, commandID command.ID) {
 	if dir == "" && len(inputs) > 0 {
 		dir = filepath.Dir(inputs[0])
 	}
+	c.openCreateDialogWithInputs(p, commandID, inputs, dir, nil)
+}
+
+// openCreateDialogWithInputs builds the create dialog for explicit inputs.
+// A non-nil sel is used for command resolution so a shell request never
+// depends on, or changes, the active pane's selection.
+func (c *Controller) openCreateDialogWithInputs(p *Pane, commandID command.ID, inputs []string, dir string, sel *command.Selection) {
+	inputs = append([]string(nil), inputs...)
 	formats, previewOnly := c.createFormatOptions()
 	if len(formats) == 0 {
 		formats = []archive.Format{archive.Format7z}
@@ -418,6 +429,7 @@ func (c *Controller) openCreateDialog(p *Pane, commandID command.ID) {
 		commandID:        commandID,
 		inputs:           inputs,
 		dir:              dir,
+		sel:              sel,
 		archivePath:      ui.NewSignal(""),
 		format:           ui.NewSignal(""),
 		level:            ui.NewSignal(""),
@@ -627,13 +639,19 @@ func (c *Controller) submitCreate() {
 				return
 			}
 			if form.previewOnly {
-				reason := c.createUnavailableReason(p, cmdID)
+				reason := c.createUnavailableReasonFor(p, form.sel, cmdID)
 				form.err.Set(c.trPeek("create.unavailableReason", reason))
 				return
 			}
 			// Resolve the exact command the user's action maps to; an
 			// unverified share or create gate must never be bypassed.
-			inv, rerr := c.resolve(p, cmdID, command.Params{}, c.baseOptions())
+			var inv command.Invocation
+			var rerr error
+			if form.sel != nil {
+				inv, rerr = c.resolveSelection(*form.sel, cmdID, command.Params{}, c.baseOptions())
+			} else {
+				inv, rerr = c.resolve(p, cmdID, command.Params{}, c.baseOptions())
+			}
 			if rerr != nil || !inv.Present || !inv.Availability.Available {
 				reason := c.trPeek("reason.unavailable")
 				if rerr == nil {
@@ -706,7 +724,17 @@ func (c *Controller) planErrText(err error) string {
 // createUnavailableReason resolves the create command for the current
 // selection to name the real reason the gate is not open.
 func (c *Controller) createUnavailableReason(p *Pane, cmdID command.ID) string {
-	inv, err := c.resolve(p, cmdID, command.Params{}, c.baseOptions())
+	return c.createUnavailableReasonFor(p, nil, cmdID)
+}
+
+func (c *Controller) createUnavailableReasonFor(p *Pane, sel *command.Selection, cmdID command.ID) string {
+	var inv command.Invocation
+	var err error
+	if sel != nil {
+		inv, err = c.resolveSelection(*sel, cmdID, command.Params{}, c.baseOptions())
+	} else {
+		inv, err = c.resolve(p, cmdID, command.Params{}, c.baseOptions())
+	}
 	if err == nil && !inv.Availability.Available {
 		return c.trPeek(reasonKey(inv.Availability.Reason))
 	}

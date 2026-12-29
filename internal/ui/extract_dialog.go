@@ -35,6 +35,7 @@ type extractRun struct {
 	password   []byte
 	reuseBatch bool
 	openAfter  bool
+	sel        *command.Selection
 }
 
 // extractForm holds the extract dialog's transient state.
@@ -42,6 +43,9 @@ type extractForm struct {
 	p         *Pane
 	commandID command.ID
 	paths     []string
+	// sel is the explicit path selection for a shell-triggered extract; nil
+	// means the active pane's selection is the source.
+	sel *command.Selection
 
 	target     *ui.Signal[string]
 	uniform    *ui.Signal[bool]
@@ -95,10 +99,23 @@ func (c *Controller) openExtractDialog(p *Pane) {
 		c.showAlert("reason.noArchive", "")
 		return
 	}
+	c.openExtractDialogPaths(p, paths, nil)
+}
+
+// openExtractDialogPaths builds the extract dialog for explicit archive paths.
+// A non-nil sel is used for command resolution so a shell request never
+// depends on, or changes, the active pane's selection.
+func (c *Controller) openExtractDialogPaths(p *Pane, paths []string, sel *command.Selection) {
+	if len(paths) == 0 {
+		c.showAlert("reason.noArchive", "")
+		return
+	}
+	paths = append([]string(nil), paths...)
 	form := &extractForm{
 		p:          p,
 		commandID:  command.IDArchiveExtract,
 		paths:      paths,
+		sel:        sel,
 		single:     len(paths) == 1,
 		target:     ui.NewSignal(""),
 		uniform:    ui.NewSignal(false),
@@ -327,7 +344,13 @@ func (c *Controller) submitExtractDialog() {
 	// The gate is resolved on the UI thread before planning: a planning
 	// success never bypasses an unverified safe-write gate, and signals are
 	// only read on the main thread.
-	inv, rerr := c.resolve(form.p, command.IDArchiveExtract, command.Params{}, c.baseOptions())
+	var inv command.Invocation
+	var rerr error
+	if form.sel != nil {
+		inv, rerr = c.resolveSelection(*form.sel, command.IDArchiveExtract, command.Params{}, c.baseOptions())
+	} else {
+		inv, rerr = c.resolve(form.p, command.IDArchiveExtract, command.Params{}, c.baseOptions())
+	}
 	if rerr != nil || !inv.Present || !inv.Availability.Available {
 		reason := c.trPeek("reason.unavailable")
 		if rerr == nil {
@@ -353,7 +376,7 @@ func (c *Controller) submitExtractDialog() {
 		}
 		c.post(func() {
 			form.busy.Set(false)
-			run := extractRun{p: form.p, commandID: command.IDArchiveExtract, jobs: jobs, layout: layout, overwrite: overwrite, openAfter: openAfter}
+			run := extractRun{p: form.p, commandID: command.IDArchiveExtract, jobs: jobs, layout: layout, overwrite: overwrite, openAfter: openAfter, sel: form.sel}
 			if !c.finishExtractPlans(form, run, plans, cred, pw, reuse, true) {
 				return
 			}
@@ -424,7 +447,13 @@ func (c *Controller) finishExtractPlans(form *extractForm, run extractRun, plans
 func (c *Controller) startExtractJobs(run extractRun) {
 	p := run.p
 	// The gate is resolved on the UI thread before planning.
-	inv, rerr := c.resolve(p, run.commandID, command.Params{}, c.baseOptions())
+	var inv command.Invocation
+	var rerr error
+	if run.sel != nil {
+		inv, rerr = c.resolveSelection(*run.sel, run.commandID, command.Params{}, c.baseOptions())
+	} else {
+		inv, rerr = c.resolve(p, run.commandID, command.Params{}, c.baseOptions())
+	}
 	if rerr != nil || !inv.Present || !inv.Availability.Available {
 		reason := c.trPeek("reason.unavailable")
 		if rerr == nil {
@@ -598,6 +627,9 @@ func (c *Controller) extractDialog() {
 			})
 			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 				ui.Show(func() bool {
+					if form.sel != nil {
+						return !c.anyAvailableSelection(*form.sel, []command.ID{command.IDArchiveExtract, command.IDArchiveExtractHere, command.IDArchiveExtractSmart, command.IDArchiveExtractTo})
+					}
 					return !c.anyAvailable(form.p, []command.ID{command.IDArchiveExtract, command.IDArchiveExtractHere, command.IDArchiveExtractSmart, command.IDArchiveExtractTo})
 				}, func() {
 					ui.Text(c.trPeek("extract.gateHint")).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))

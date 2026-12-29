@@ -150,13 +150,22 @@ func (c *Controller) startHashOperation(p *Pane, id command.ID, algorithm archiv
 		c.showAlert("reason.stageDeferred", c.hiPeek("hash.archiveGuard"))
 		return
 	}
-	req, spec, ok := buildHashRequest(algorithm, p.chosenItems())
+	c.startHashOperationFor(p, id, algorithm, p.chosenItems(), p.selection())
+}
+
+// startHashOperationFor plans and submits one catalog hash command for an
+// explicit path selection. It never reads the active pane's selection; the
+// caller has already resolved the command against the same selection.
+func (c *Controller) startHashOperationFor(p *Pane, id command.ID, algorithm archive.HashAlgorithm, items []item, sel command.Selection) {
+	if p == nil || !isHashCommand(id) {
+		return
+	}
+	req, spec, ok := buildHashRequest(algorithm, items)
 	if !ok {
 		c.showAlert("reason.unavailable", c.trPeek("reason.selection"))
 		return
 	}
 	batch := c.newBatchID()
-	sel := p.selection()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()

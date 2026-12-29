@@ -23,6 +23,9 @@ type settingsForm struct {
 	// opens; nothing here is effective until SaveSettings persists it and a
 	// new process starts.
 	ResourcesEditor *resourceEditor
+	// Integration is the system integration page state created when the
+	// dialog opens; it is nil only for hand-built forms in focused tests.
+	Integration *integrationSettings
 }
 
 func (c *Controller) openSettings() {
@@ -37,8 +40,12 @@ func (c *Controller) openSettings() {
 		tab:             ui.NewSignal("general"),
 		language:        ui.NewSignal(lang),
 		ResourcesEditor: newResourceEditor(st.Resources),
+		Integration:     newIntegrationSettings(c, c.opts.Integration),
 	}
 	c.settingsOpen.Set(true)
+	if c.opts.Integration != nil {
+		c.startIntegrationInspect(c.settings.Integration, true)
+	}
 }
 
 // applySettings saves the persisted choices the dialog edits: the UI language
@@ -115,6 +122,7 @@ func (c *Controller) settingsDialog() {
 		}
 		ui.OnCleanup(func() {
 			if c.settings == form {
+				c.closeIntegrationSettings(form.Integration)
 				c.settings = nil
 			}
 		})
@@ -236,18 +244,7 @@ func (c *Controller) settingsFolders() {
 }
 
 func (c *Controller) settingsIntegration() {
-	ui.Column().Style(s.Gap(8)).Children(func() {
-		ui.Text(c.trPeek("settings.integration.note")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.MaxLines(4))
-		ui.Checkbox(ui.NewSignal(false), c.trPeek("settings.integration.enable")).Disabled(true)
-		ui.Checkbox(ui.NewSignal(false), c.trPeek("settings.integration.openWith")).Disabled(true)
-		ui.Checkbox(ui.NewSignal(false), c.trPeek("settings.integration.contextMenu")).Disabled(true)
-		ui.Button(c.tf("settings.integration.defaultHow")).Disabled(true)
-		ui.Text(c.trPeek("settings.integration.defaultNote")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.MaxLines(3))
-		ui.Checkbox(ui.NewSignal(false), c.trPeek("settings.integration.extractOnOpen")).Disabled(true)
-		ui.Text(c.trPeek("settings.integration.zone")).Style(s.FontWeight(s.Medium))
-		ui.Text(c.trPeek("settings.integration.zoneNote")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-		ui.Text(c.trPeek("settings.integration.unavailable")).Style(s.FontSize(12), s.TextColor(s.Palette.Warning))
-	})
+	c.integrationSettingsView()
 }
 
 func (c *Controller) settingsTools() {

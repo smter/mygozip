@@ -18,6 +18,7 @@ import (
 	"mygozip/internal/archive"
 	"mygozip/internal/command"
 	"mygozip/internal/settings"
+	"mygozip/internal/shellbridge"
 	"mygozip/internal/task"
 )
 
@@ -44,6 +45,15 @@ type Options struct {
 	PickSave func(mygo.SaveDialogOptions) (string, error)
 	// Quit defaults to mygo.App.Quit; tests inject a recorder.
 	Quit func()
+	// Integration is the optional typed platform integration facade. Nil means
+	// this build has no configured adapter: the settings page shows the
+	// unconfigured reason and offers no apply/cleanup path.
+	Integration *app.Integration
+	// TrustedPolicy optionally supplies the live trusted shell policy
+	// projection for legacy-only shell commands. When nil, the UI tries the
+	// Integration facade's read-only getter; if neither is available the
+	// legacy-only commands are refused (fail closed).
+	TrustedPolicy trustedPolicyFunc
 }
 
 // Controller owns the single main window's native UI state. All state changes
@@ -128,8 +138,18 @@ type Controller struct {
 	closedFlag   atomic.Bool
 	approvedQuit bool
 	pendingOpen  []string
-	nextBat      int
-	nextTok      int
+	// pendingShell holds decoded shell requests that arrived before the first
+	// frame (for example from OnOpenURL or a second-instance argv). They are
+	// delivered in arrival order after startWork; a closed controller drops
+	// them without touching the window.
+	shellMu      sync.Mutex
+	pendingShell []shellbridge.Request
+	// trustedPolicy is an optional trusted policy reader injected by tests or
+	// the composition root; Options.Integration can also implement the narrow
+	// reader interface.
+	trustedPolicy trustedPolicyFunc
+	nextBat       int
+	nextTok       int
 
 	// Auto Refresh state (view.autoRefresh), all touched on the UI thread.
 	// autoRefresh drives the menu check and whether auto refresh runs; the
@@ -375,7 +395,11 @@ func (c *Controller) startWork() {
 	if c.started || c.closed {
 		return
 	}
+	c.shellMu.Lock()
 	c.started = true
+	shellPending := c.pendingShell
+	c.pendingShell = nil
+	c.shellMu.Unlock()
 	c.subscribeTasks()
 	for _, p := range c.panes {
 		snap := p.snap.Peek()
@@ -392,6 +416,9 @@ func (c *Controller) startWork() {
 	c.pendingOpen = nil
 	if len(pending) > 0 {
 		c.openPaths(pending)
+	}
+	for _, req := range shellPending {
+		c.handleShellRequest(req)
 	}
 }
 
@@ -528,11 +555,16 @@ func (c *Controller) Close() {
 		c.taskSub = nil
 	}
 	for _, p := range c.panes {
-		p.cancelLoad()
+		if p != nil {
+			p.cancelLoad()
+		}
 	}
 	c.clearBatchPasswords()
 	c.clearDialogPasswords()
 	c.closeHashState()
+	if c.settings != nil {
+		c.closeIntegrationSettings(c.settings.Integration)
+	}
 }
 
 // HandleOpenFiles opens paths delivered by an OS open-file event or the

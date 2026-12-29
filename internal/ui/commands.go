@@ -168,6 +168,28 @@ func (c *Controller) baseOptions() command.Options {
 	return command.Options{}
 }
 
+// resolveSelection resolves one command against an explicit filesystem
+// selection. It never reads or mutates the active pane; the live platform,
+// capabilities and gates still come from the app service.
+func (c *Controller) resolveSelection(sel command.Selection, id command.ID, params command.Params, opts command.Options) (command.Invocation, error) {
+	return c.svc.ResolveCommand(id, command.Context{
+		Selection: sel,
+		Params:    params,
+		Options:   opts,
+		Config:    command.Config{UpdatesEnabled: false, UpdatesSupported: false},
+	})
+}
+
+func (c *Controller) anyAvailableSelection(sel command.Selection, ids []command.ID) bool {
+	for _, id := range ids {
+		inv, err := c.resolveSelection(sel, id, command.Params{}, c.baseOptions())
+		if err == nil && inv.Present && inv.Availability.Available {
+			return true
+		}
+	}
+	return false
+}
+
 // perform resolves and executes one command against the active panel. A
 // command whose resolved availability is false never runs; the user sees its
 // reason instead of a fake result.
@@ -315,17 +337,24 @@ func archiveExtensions() []string {
 }
 
 func (c *Controller) executeOpenWith(p *Pane, openType string) {
-	format, ok := openTypeFormat(openType)
-	if !ok {
-		c.showAlert("err.unsupported", openType)
-		return
-	}
 	chosen := p.chosenItems()
 	if len(chosen) != 1 {
 		c.showAlert("reason.selection", "")
 		return
 	}
-	c.openArchiveTyped(p, chosen[0].Path, format)
+	c.openArchiveWithPath(p, chosen[0].Path, openType)
+}
+
+// openArchiveWithPath applies the verified legacy open-type mapping to one
+// explicit archive path. It never invokes an external program or executes any
+// payload from the request.
+func (c *Controller) openArchiveWithPath(p *Pane, archivePath, openType string) {
+	format, ok := openTypeFormat(openType)
+	if !ok {
+		c.showAlert("reason.unavailable", c.trPeek("reason.selection"))
+		return
+	}
+	c.openArchiveTyped(p, archivePath, format)
 }
 
 // openTypeFormat maps the verified legacy open types to archive formats.
@@ -449,6 +478,13 @@ func (c *Controller) startTestPaths(paths []string, password []byte) {
 // a dialog: Smart/Here/To.
 func (c *Controller) startDirectExtract(p *Pane, id command.ID, layout archive.ExtractLayout) {
 	paths := c.selectionArchivePaths(p)
+	c.startDirectExtractPaths(p, id, layout, paths, nil)
+}
+
+// startDirectExtractPaths runs a direct extract for explicit archive paths.
+// A non-nil sel is used for command resolution so a shell request never
+// depends on, or changes, the active pane's selection.
+func (c *Controller) startDirectExtractPaths(p *Pane, id command.ID, layout archive.ExtractLayout, paths []string, sel *command.Selection) {
 	if len(paths) == 0 {
 		c.showAlert("reason.noArchive", "")
 		return
@@ -468,6 +504,7 @@ func (c *Controller) startDirectExtract(p *Pane, id command.ID, layout archive.E
 		jobs:      jobs,
 		layout:    layout,
 		overwrite: archive.OverwriteAsk,
+		sel:       sel,
 	})
 }
 
@@ -480,7 +517,32 @@ func (c *Controller) executeCreate(p *Pane, id command.ID) {
 		c.showAlert("reason.selection", "")
 		return
 	}
-	c.openCreateDialog(p, id)
+	chosen := p.chosenItems()
+	inputs := make([]string, 0, len(chosen))
+	for _, it := range chosen {
+		inputs = append(inputs, it.Path)
+	}
+	dir := p.snapPeek().Loc.fsPath
+	if dir == "" && len(inputs) > 0 {
+		dir = filepath.Dir(inputs[0])
+	}
+	c.executeCreateWithInputs(p, id, inputs, dir, nil)
+}
+
+// executeCreatePaths opens the create flow for explicit filesystem inputs.
+// The command is resolved against the explicit selection, so a shell request
+// never depends on, or changes, the active pane's selection.
+func (c *Controller) executeCreatePaths(p *Pane, id command.ID, paths []string, sel *command.Selection) {
+	if len(paths) == 0 {
+		c.showAlert("reason.selection", "")
+		return
+	}
+	dir := filepath.Dir(paths[0])
+	c.executeCreateWithInputs(p, id, paths, dir, sel)
+}
+
+func (c *Controller) executeCreateWithInputs(p *Pane, id command.ID, inputs []string, dir string, sel *command.Selection) {
+	c.openCreateDialogWithInputs(p, id, inputs, dir, sel)
 	form := c.create
 	if form == nil {
 		return

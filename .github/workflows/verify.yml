@@ -10,6 +10,8 @@ permissions:
 jobs:
   go-verify:
     # Go-layer checks only; native engine/worker builds are not wired into CI yet.
+    # The host codecs test skips explicitly when MYGOZIP_WORKER_BIN and
+    # MYGOZIP_CODECS_FIXTURES are not set (see native/codecs-port/README.md).
     strategy:
       fail-fast: false
       matrix:

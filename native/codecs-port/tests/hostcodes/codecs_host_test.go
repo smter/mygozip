@@ -42,7 +42,7 @@ func codecsHostEnv(t *testing.T) (worker, moduleDir, fixtures string) {
 	t.Helper()
 	worker = os.Getenv("MYGOZIP_WORKER_BIN")
 	if worker == "" {
-		t.Fatal("MYGOZIP_WORKER_BIN must point at the private production engine-worker")
+		t.Skip("MYGOZIP_WORKER_BIN is not set; this host test needs a built production engine-worker and the Codecs fixtures (see native/codecs-port/README.md)")
 	}
 	moduleDir = os.Getenv("MYGOZIP_MODULE_DIR")
 	if moduleDir == "" {
@@ -50,7 +50,7 @@ func codecsHostEnv(t *testing.T) (worker, moduleDir, fixtures string) {
 	}
 	fixtures = os.Getenv("MYGOZIP_CODECS_FIXTURES")
 	if fixtures == "" {
-		t.Fatal("MYGOZIP_CODECS_FIXTURES must point at the Codecs fixture directory")
+		t.Skip("MYGOZIP_CODECS_FIXTURES is not set; this host test needs the Codecs fixture directory and a built production engine-worker (see native/codecs-port/README.md)")
 	}
 	for _, p := range []string{worker, moduleDir, fixtures} {
 		if _, err := os.Stat(p); err != nil {

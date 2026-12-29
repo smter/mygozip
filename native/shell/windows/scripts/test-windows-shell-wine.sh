@@ -236,9 +236,9 @@ const cleanLines = [
   ";; All keys relative to REGISTRY" + S(2) + "User" + S(2) + "S-1-5-21-0-0-0-1000",
   "",
   "[Software" + S(2) + "Wine" + S(2) + "FileOpenAssociations" + S(2) + ".chm] 1",
-  "DesktopFile=" + Q + S(4) + "?" + S(2) + "Z:" + S(2) + "Users" + S(2) + "smterc" + S(2) + "Project" + S(2) + "mygozip" + S(2) + "tmp" + S(2) + "windows-shell-policy-refresh" + S(2) + "a.desktop" + Q,
+  "DesktopFile=" + Q + S(4) + "?" + S(2) + "Z:" + S(2) + "Users" + S(2) + "fixture" + S(2) + "Project" + S(2) + "mygozip" + S(2) + "tmp" + S(2) + "windows-shell-policy-refresh" + S(2) + "a.desktop" + Q,
   "[Software" + S(2) + "Wine" + S(2) + "FileOpenAssociations" + S(2) + ".crt] 1",
-  Q + "DesktopFile" + Q + "=" + Q + S(4) + "?" + S(2) + "Z:" + S(2) + "Users" + S(2) + "smterc" + S(2) + "Project" + S(2) + "mygozip" + S(2) + "tmp" + S(2) + "windows-shell-policy-refresh" + S(2) + "b.desktop" + Q,
+  Q + "DesktopFile" + Q + "=" + Q + S(4) + "?" + S(2) + "Z:" + S(2) + "Users" + S(2) + "fixture" + S(2) + "Project" + S(2) + "mygozip" + S(2) + "tmp" + S(2) + "windows-shell-policy-refresh" + S(2) + "b.desktop" + Q,
   "[Software" + S(2) + "Classes" + S(2) + ".7z" + S(2) + "OpenWithProgids] 1",
   Q + "Other.App.7z" + Q + "=hex:00",
 ];

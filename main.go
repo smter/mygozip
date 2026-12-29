@@ -273,9 +273,21 @@ func locateWorker() (string, string, error) {
 	if err != nil {
 		return "", "", fmt.Errorf("the app resources folder is unavailable: %w", err)
 	}
+	name := "engine-worker"
+	if runtime.GOOS == "windows" {
+		name = "engine-worker.exe"
+	}
 	candidates := []string{
-		filepath.Join(resources, runtime.GOOS+"-"+runtime.GOARCH, "bin", "engine-worker"),
-		filepath.Join(resources, "bin", "engine-worker"),
+		filepath.Join(resources, runtime.GOOS+"-"+runtime.GOARCH, "bin", name),
+		filepath.Join(resources, "bin", name),
+	}
+	if runtime.GOOS == "windows" {
+		// Keep the extensionless names as fallbacks for older layouts; the
+		// .exe candidates above are what Windows can execute directly.
+		candidates = append(candidates,
+			filepath.Join(resources, runtime.GOOS+"-"+runtime.GOARCH, "bin", "engine-worker"),
+			filepath.Join(resources, "bin", "engine-worker"),
+		)
 	}
 	var tried []string
 	for _, bin := range candidates {
@@ -298,7 +310,9 @@ func workerExecutable(path string) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("%s is not a regular file", path)
 	}
-	if info.Mode()&0o111 == 0 {
+	// Windows regular files report mode 0666 (no execute bits), so the
+	// executable bit is a Unix-only check.
+	if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
 		return fmt.Errorf("%s is not executable", path)
 	}
 	return nil

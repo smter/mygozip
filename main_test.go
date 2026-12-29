@@ -675,3 +675,22 @@ func TestRunMainStartErrorReportsWithoutWindowAndClosesQueue(t *testing.T) {
 		t.Fatalf("failed start still delivered an event: %+v", start.sink.snapshot())
 	}
 }
+
+func TestWorkerExecutableRequiresExecutableBitOnNonWindows(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows regular files have no execute bits; covered by main_windows_test.go")
+	}
+	path := filepath.Join(t.TempDir(), "engine-worker")
+	if err := os.WriteFile(path, []byte("worker"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := workerExecutable(path); err == nil {
+		t.Fatalf("workerExecutable(non-executable) = nil; want error on %s", runtime.GOOS)
+	}
+	if err := os.Chmod(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := workerExecutable(path); err != nil {
+		t.Fatalf("workerExecutable(executable) = %v; want nil", err)
+	}
+}
